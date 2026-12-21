@@ -1,0 +1,244 @@
+diff --git a/vita3k/modules/SceMp4/guest_io_table.h b/vita3k/modules/SceMp4/guest_io_table.h
+new file mode 100644
+index 0000000000..8672a36747
+--- /dev/null
++++ b/vita3k/modules/SceMp4/guest_io_table.h
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "guest_avio.h"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <optional>
++
++namespace mp4_guest {
++struct IoTable {
++    uint32_t user = 0, open = 0, close = 0, read = 0, size = 0;
++
++    static IoTable from_words(const uint32_t *words) {
++        return { words[0], words[1], words[2], words[3], words[4] };
++    }
++    bool usable() const { return open && read && size; }
++};
++
++using GuestCall = std::function<std::optional<uint64_t>(uint32_t function, std::array<uint32_t, 5> args)>;
++
++class IoTableSource {
++public:
++    IoTableSource(const IoTable &table, uint32_t buffer, uint8_t *host_buffer, uint32_t buffer_size)
++        : table(table), buffer(buffer), host_buffer(host_buffer), buffer_size(buffer_size) {}
++
++    GuestCall call;
++
++    bool open(uint32_t path) {
++        const auto opened = call(table.open, { table.user, path, 0, 0, 0 });
++        if (!opened || static_cast<int32_t>(*opened) <= 0)
++            return false;
++        const auto bytes = call(table.size, { table.user, 0, 0, 0, 0 });
++        if (!bytes || static_cast<int64_t>(*bytes) <= 0)
++            return false;
++        length = static_cast<int64_t>(*bytes);
++        return true;
++    }
++    int64_t size() const { return length; }
++    int read(int64_t position, uint8_t *destination, int count) {
++        if (position < 0 || count < 0)
++            return AVERROR(EINVAL);
++        const int64_t wanted = std::min<int64_t>({ count, buffer_size, length - position });
++        if (wanted <= 0)
++            return 0;
++        const auto r = call(table.read, { table.user, buffer, static_cast<uint32_t>(position),
++                                            static_cast<uint32_t>(uint64_t(position) >> 32), static_cast<uint32_t>(wanted) });
++        const auto got = r ? static_cast<int32_t>(*r) : -1;
++        if (got < 0 || got > wanted)
++            return AVERROR(EIO);
++        std::memcpy(destination, host_buffer, size_t(got));
++        return got;
++    }
++
++private:
++    IoTable table;
++    uint32_t buffer;
++    uint8_t *host_buffer;
++    uint32_t buffer_size;
++    int64_t length = 0;
++};
++
++class IoTableFile final : public Mp4SeekableInput {
++    std::shared_ptr<IoTableSource> source;
++    int64_t position = 0;
++
++public:
++    explicit IoTableFile(std::shared_ptr<IoTableSource> source)
++        : source(std::move(source)) {}
++    int read(uint8_t *destination, int count) override {
++        const int n = source->read(position, destination, count);
++        if (n > 0)
++            position += n;
++        return n;
++    }
++    int64_t seek(int64_t offset, int whence) override {
++        const int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? position : whence == SEEK_END ? source->size() : -1;
++        if (base < 0 || base + offset < 0)
++            return AVERROR(EINVAL);
++        return position = base + offset;
++    }
++    int64_t size() override { return source->size(); }
++};
++}
+diff --git a/vita3k/modules/SceMp4/title_mp4.h b/vita3k/modules/SceMp4/title_mp4.h
+index b1046965c2..26b84b3b3d 100644
+--- a/vita3k/modules/SceMp4/title_mp4.h
++++ b/vita3k/modules/SceMp4/title_mp4.h
+@@ -1,10 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
+ #include <cpu/common.h>
++#include <util/types.h>
+ #include <optional>
+ struct EmuEnvState;
+ struct CPUState;
+ namespace title_mp4 {
+ void activate(EmuEnvState &env);
+-std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid);
++std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid, SceUID thread_id);
+ }
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+index ba73c57ff4..feee6003ec 100644
+--- a/vita3k/modules/SceMp4/title_mp4.inc
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "title_mp4.h"
+ #include "guest_descriptor.h"
++#include "guest_io_table.h"
+ #include "movie_time.h"
+ #include "stream_info.h"
+ #include "track_descriptor.h"
+@@ -10,6 +11,7 @@
+ #include <io/functions.h>
+ #include <io/io.h>
+ #include <kernel/state.h>
++#include <kernel/thread/thread_state.h>
+ #include <map>
+ #include <mem/functions.h>
+ #include <mutex>
+@@ -65,6 +67,8 @@ public:
+ struct Movie {
+     std::mutex guard;
+     std::string path;
++    std::shared_ptr<mp4_guest::IoTableSource> source;
++    Address source_buffer = 0;
+     std::unique_ptr<Mp4AccessUnitReader> reader;
+     Mp4AccessUnit unit{};
+     uint64_t duration = 0, delivered = 0;
+@@ -85,9 +89,16 @@ struct Movie {
+             LOG_DEBUG("SceMp4 HLE interrupted {} after {} deliveries", path, delivered);
+         if (buffer)
+             free(mem, buffer);
++        if (source_buffer)
++            free(mem, source_buffer);
++    }
++    std::unique_ptr<Mp4SeekableInput> input(EmuEnvState &env) {
++        if (source)
++            return std::make_unique<mp4_guest::IoTableFile>(source);
++        return GuestFile::open(env, path);
+     }
+     bool rewind(EmuEnvState &env) {
+-        auto file = GuestFile::open(env, path);
++        auto file = input(env);
+         if (!file)
+             return false;
+         auto next = std::make_unique<Mp4AccessUnitReader>();
+@@ -97,7 +108,7 @@ struct Movie {
+         for (int i = 0; const AVStream *stream = next->stream(i); ++i) {
+             auto &entry = rates.emplace_back();
+             if (stream->codecpar->codec_id == AV_CODEC_ID_AAC && stream->id > 0) {
+-                if (auto metadata = GuestFile::open(env, path))
++                if (auto metadata = input(env))
+                     entry = mp4_guest::aac_esds_bitrates(*metadata, static_cast<uint32_t>(stream->id));
+             }
+         }
+@@ -175,12 +186,36 @@ uint32_t known_capacity(const Movie &movie) {
+         return *movie.read_span;
+     return movie.capacity;
+ }
+-uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a, Address b, Address c, Address d) {
++mp4_guest::GuestCall guest_call(EmuEnvState &env, SceUID thread_id) {
++    return [thread = env.kernel.get_thread(thread_id)](uint32_t function, std::array<uint32_t, 5> r) -> std::optional<uint64_t> {
++        if (!thread)
++            return std::nullopt;
++        return thread->call_guest64(function, { r[0], r[1], r[2], r[3], r[4] });
++    };
++}
++bool open_through_table(EmuEnvState &env, SceUID thread_id, Movie &movie, Address path, Address table) {
++    constexpr uint32_t buffer_size = 0x10000;
++    if (!table || table % alignof(uint32_t) || !is_valid_addr_len(env.mem, table, 20))
++        return false;
++    const auto io = mp4_guest::IoTable::from_words(Ptr<const uint32_t>(table).get(env.mem));
++    if (!io.usable())
++        return false;
++    movie.path.clear();
++    for (Address i = path; i - path < 256 && is_valid_addr_len(env.mem, i, 1) && *Ptr<const char>(i).get(env.mem); ++i)
++        movie.path.push_back(*Ptr<const char>(i).get(env.mem));
++    movie.source_buffer = alloc(env.mem, buffer_size, label);
++    if (!movie.source_buffer)
++        return false;
++    movie.source = std::make_shared<mp4_guest::IoTableSource>(io, movie.source_buffer, Ptr<uint8_t>(movie.source_buffer).get(env.mem), buffer_size);
++    movie.source->call = guest_call(env, thread_id);
++    return movie.source->open(path) && movie.rewind(env);
++}
++uint32_t dispatch(Registry &registry, EmuEnvState &env, SceUID thread_id, uint32_t nid, Address a, Address b, Address c, Address d) {
+     if (nid == open_file_nid) {
+         if (!d || d > UINT32_MAX - 0x3c0 || !is_valid_addr_len(env.mem, d, 0x3c4))
+             return 0;
+         auto movie = std::make_shared<Movie>(env.mem);
+-        if (!get_path(env.mem, a, movie->path) || !movie->rewind(env))
++        if (!(get_path(env.mem, a, movie->path) && movie->rewind(env)) && !open_through_table(env, thread_id, *movie, a, b))
+             return 0;
+         for (int i = 0; movie->reader->stream(i); ++i) {
+             movie->enabled.push_back(false);
+@@ -233,6 +268,8 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+         movie = it->second;
+     }
+     const std::lock_guard lock(movie->guard);
++    if (movie->source)
++        movie->source->call = guest_call(env, thread_id);
+     const auto retire = [&] {
+         if (!movie->closed || movie->buffer)
+             return;
+@@ -375,7 +412,7 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+ }
+ 
+ void activate(EmuEnvState &env) { env.kernel.obj_store.create<Registry>(); }
+-std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid) {
++std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid, SceUID thread_id) {
+     if (!unit_call(nid))
+         return {};
+     auto *registry = env.kernel.obj_store.find<Registry>();
+@@ -391,7 +428,7 @@ std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid) {
+             LOG_WARN("SceMp4 HLE has no verified behaviour for NID {}, returning an error", log_hex(nid));
+         return CallResult{ .regs = { unsupported }, .count = 1 };
+     }
+-    const uint32_t rc = dispatch(*registry, env, nid, cpu.get_reg(0), cpu.get_reg(1), cpu.get_reg(2), cpu.get_reg(3));
++    const uint32_t rc = dispatch(*registry, env, thread_id, nid, cpu.get_reg(0), cpu.get_reg(1), cpu.get_reg(2), cpu.get_reg(3));
+     return CallResult{ .regs = { rc }, .count = 1 };
+ }
+ }
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 6f64bfc21f..24d503cd8f 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -193,7 +193,7 @@ void configure_offline_web(EmuEnvState &emuenv) {
+ 
+ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id) {
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    if (const auto result = title_mp4::call(emuenv, cpu, nid)) return *result;
++    if (const auto result = title_mp4::call(emuenv, cpu, nid, thread_id)) return *result;
+ #endif
+     // HLE - call our C++ function
+     if (emuenv.kernel.debugger.watch_import_calls) {

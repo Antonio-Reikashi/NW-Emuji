@@ -1,0 +1,49 @@
+diff --git a/vita3k/modules/SceMp4/guest_io_table.h b/vita3k/modules/SceMp4/guest_io_table.h
+index 7d6cc6aaf9..aaeb7d850c 100644
+--- a/vita3k/modules/SceMp4/guest_io_table.h
++++ b/vita3k/modules/SceMp4/guest_io_table.h
+@@ -39,12 +39,16 @@ public:
+         return true;
+     }
+     int64_t size() const { return length; }
++    void allow_jumps() { in_order = false; }
+     int read(int64_t position, uint8_t *destination, int count) {
+         if (position < 0 || count < 0)
+             return AVERROR(EINVAL);
+         const int64_t wanted = std::min<int64_t>({ count, buffer_size, length - position });
+         if (wanted <= 0)
+             return 0;
++        if (in_order && position > reached + in_order_window)
++            return 0;
++        reached = std::max(reached, position + wanted);
+         const auto r = call(table.read, { table.user, buffer, static_cast<uint32_t>(position),
+                                             static_cast<uint32_t>(uint64_t(position) >> 32), static_cast<uint32_t>(wanted) });
+         const auto got = r ? static_cast<int32_t>(*r) : -1;
+@@ -60,6 +64,9 @@ private:
+     uint8_t *host_buffer;
+     uint32_t buffer_size;
+     int64_t length = 0;
++    static constexpr int64_t in_order_window = 1 << 20;
++    int64_t reached = 0;
++    bool in_order = true;
+ };
+ 
+ class IoTableFile final : public Mp4SeekableInput {
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+index feee6003ec..ee34851a37 100644
+--- a/vita3k/modules/SceMp4/title_mp4.inc
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -208,7 +208,12 @@ bool open_through_table(EmuEnvState &env, SceUID thread_id, Movie &movie, Addres
+         return false;
+     movie.source = std::make_shared<mp4_guest::IoTableSource>(io, movie.source_buffer, Ptr<uint8_t>(movie.source_buffer).get(env.mem), buffer_size);
+     movie.source->call = guest_call(env, thread_id);
+-    return movie.source->open(path) && movie.rewind(env);
++    if (!movie.source->open(path))
++        return false;
++    if (movie.rewind(env))
++        return true;
++    movie.source->allow_jumps();
++    return movie.rewind(env);
+ }
+ uint32_t dispatch(Registry &registry, EmuEnvState &env, SceUID thread_id, uint32_t nid, Address a, Address b, Address c, Address d) {
+     if (nid == open_file_nid) {

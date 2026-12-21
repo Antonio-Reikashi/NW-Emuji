@@ -1,0 +1,246 @@
+diff --git a/Source/Core/AudioCommon/CMakeLists.txt b/Source/Core/AudioCommon/CMakeLists.txt
+index 1cce297e02..1e5c9d955f 100644
+--- a/Source/Core/AudioCommon/CMakeLists.txt
++++ b/Source/Core/AudioCommon/CMakeLists.txt
+@@ -76,9 +76,12 @@ endif()
+ 
+ if(IOS)
+   target_sources(audiocommon PRIVATE
++    CoreAudioSession.h
++    CoreAudioSession.mm
+     CoreAudioSoundStream.cpp
+     CoreAudioSoundStream.h
+   )
++  set_source_files_properties(CoreAudioSession.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+   target_link_libraries(audiocommon PRIVATE ${AUDIOTOOLBOX_LIBRARY})
+ endif()
+ 
+diff --git a/Source/Core/AudioCommon/CoreAudioSession.h b/Source/Core/AudioCommon/CoreAudioSession.h
+new file mode 100644
+index 0000000000..b38996f458
+--- /dev/null
++++ b/Source/Core/AudioCommon/CoreAudioSession.h
+@@ -0,0 +1,18 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <functional>
++
++namespace CoreAudioSession
++{
++enum class Event
++{
++  Resume,
++  Reset,
++};
++
++void* Observe(std::function<void(Event)> handler);
++void Unobserve(void* token);
++}
+diff --git a/Source/Core/AudioCommon/CoreAudioSession.mm b/Source/Core/AudioCommon/CoreAudioSession.mm
+new file mode 100644
+index 0000000000..e14b50172b
+--- /dev/null
++++ b/Source/Core/AudioCommon/CoreAudioSession.mm
+@@ -0,0 +1,88 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "AudioCommon/CoreAudioSession.h"
++
++#import <AVFoundation/AVFoundation.h>
++
++#include <memory>
++#include <mutex>
++
++namespace CoreAudioSession
++{
++namespace
++{
++struct Handler
++{
++  std::mutex lock;
++  std::function<void(Event)> call;
++  void Run(Event event)
++  {
++    std::lock_guard guard(lock);
++    if (call)
++      call(event);
++  }
++};
++
++struct Observation
++{
++  std::shared_ptr<Handler> handler;
++  NSArray* observers;
++};
++
++void Resume(const std::shared_ptr<Handler>& handler)
++{
++  [AVAudioSession.sharedInstance setActive:YES error:nil];
++  handler->Run(Event::Resume);
++}
++}
++
++void* Observe(std::function<void(Event)> handler)
++{
++  auto shared = std::make_shared<Handler>();
++  shared->call = std::move(handler);
++  NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
++  NSArray* observers = @[
++    [center addObserverForName:AVAudioSessionInterruptionNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification* note) {
++                      if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] ==
++                          AVAudioSessionInterruptionTypeEnded)
++                        Resume(shared);
++                    }],
++    [center addObserverForName:AVAudioSessionRouteChangeNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification* note) {
++                      const auto reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey]
++                          unsignedIntegerValue];
++                      if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
++                          reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable)
++                        Resume(shared);
++                    }],
++    [center addObserverForName:AVAudioSessionMediaServicesWereResetNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification*) {
++                      [AVAudioSession.sharedInstance setActive:YES error:nil];
++                      shared->Run(Event::Reset);
++                    }],
++  ];
++  return new Observation{shared, observers};
++}
++
++void Unobserve(void* token)
++{
++  auto* observation = static_cast<Observation*>(token);
++  if (!observation)
++    return;
++  for (id observer in observation->observers)
++    [NSNotificationCenter.defaultCenter removeObserver:observer];
++  {
++    std::lock_guard guard(observation->handler->lock);
++    observation->handler->call = nullptr;
++  }
++  delete observation;
++}
++}
+diff --git a/Source/Core/AudioCommon/CoreAudioSoundStream.cpp b/Source/Core/AudioCommon/CoreAudioSoundStream.cpp
+index f91d93595b..444c5c1d36 100644
+--- a/Source/Core/AudioCommon/CoreAudioSoundStream.cpp
++++ b/Source/Core/AudioCommon/CoreAudioSoundStream.cpp
+@@ -6,6 +6,7 @@
+ #ifdef IPHONEOS
+ #include <algorithm>
+ 
++#include "AudioCommon/CoreAudioSession.h"
+ #include "AudioCommon/Mixer.h"
+ #include "Common/Logging/Log.h"
+ 
+@@ -43,15 +44,23 @@ OSStatus CoreAudioSound::Render(void* context, AudioUnitRenderActionFlags*, cons
+ }
+ 
+ CoreAudioSound::~CoreAudioSound()
++{
++  CoreAudioSession::Unobserve(m_session);
++  std::lock_guard guard(m_lock);
++  DestroyUnit();
++}
++
++void CoreAudioSound::DestroyUnit()
+ {
+   if (!m_unit)
+     return;
+   AudioOutputUnitStop(m_unit);
+   AudioUnitUninitialize(m_unit);
+   AudioComponentInstanceDispose(m_unit);
++  m_unit = nullptr;
+ }
+ 
+-bool CoreAudioSound::Init()
++bool CoreAudioSound::CreateUnit()
+ {
+   const AudioComponentDescription description{
+       .componentType = kAudioUnitType_Output,
+@@ -85,8 +94,35 @@ bool CoreAudioSound::Init()
+          Check(AudioUnitInitialize(m_unit), "initialize");
+ }
+ 
++bool CoreAudioSound::Init()
++{
++  {
++    std::lock_guard guard(m_lock);
++    if (!CreateUnit())
++      return false;
++  }
++  m_session = CoreAudioSession::Observe([this](CoreAudioSession::Event event) {
++    std::lock_guard guard(m_lock);
++    if (event == CoreAudioSession::Event::Reset)
++    {
++      DestroyUnit();
++      if (!CreateUnit())
++        return;
++    }
++    else if (m_unit)
++    {
++      AudioOutputUnitStop(m_unit);
++    }
++    if (m_running && m_unit)
++      Check(AudioOutputUnitStart(m_unit), "restart");
++  });
++  return true;
++}
++
+ bool CoreAudioSound::SetRunning(bool running)
+ {
++  std::lock_guard guard(m_lock);
++  m_running = running;
+   if (!m_unit)
+     return false;
+   if (running)
+diff --git a/Source/Core/AudioCommon/CoreAudioSoundStream.h b/Source/Core/AudioCommon/CoreAudioSoundStream.h
+index 7384a7fa79..ded41efcdd 100644
+--- a/Source/Core/AudioCommon/CoreAudioSoundStream.h
++++ b/Source/Core/AudioCommon/CoreAudioSoundStream.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <mutex>
+ 
+ #ifdef IPHONEOS
+ #include <AudioUnit/AudioUnit.h>
+@@ -26,8 +27,13 @@ private:
+   static OSStatus Render(void* context, AudioUnitRenderActionFlags* flags,
+                          const AudioTimeStamp* time, UInt32 bus, UInt32 frame_count,
+                          AudioBufferList* buffers);
++  bool CreateUnit();
++  void DestroyUnit();
+ 
++  std::mutex m_lock;
+   AudioUnit m_unit = nullptr;
++  bool m_running = false;
++  void* m_session = nullptr;
+   std::atomic<int> m_gain{1 << 15};
+ #else
+ public:
+diff --git a/Source/Core/NWDolphin/CMakeLists.txt b/Source/Core/NWDolphin/CMakeLists.txt
+index 33c1830083..47ad605c47 100644
+--- a/Source/Core/NWDolphin/CMakeLists.txt
++++ b/Source/Core/NWDolphin/CMakeLists.txt
+@@ -13,6 +13,7 @@ target_link_libraries(DolphinCore PRIVATE
+   "-framework Metal"
+   "-framework QuartzCore"
+   "-framework AudioToolbox"
++  "-framework AVFoundation"
+   "-framework UIKit"
+   "-framework Security"
+   "-framework SystemConfiguration"

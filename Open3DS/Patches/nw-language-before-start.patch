@@ -1,0 +1,62 @@
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 4954b44994..10bc3ff7f8 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -43,6 +43,7 @@
+ #include "core/hle/service/apt/applet_manager.h"
+ #include "core/hle/service/apt/apt.h"
+ #include "core/hle/service/cam/cam.h"
++#include "core/hle/service/cfg/cfg.h"
+ #include "core/hle/service/fs/archive.h"
+ #include "core/hle/service/gsp/gsp.h"
+ #include "core/hle/service/gsp/gsp_gpu.h"
+@@ -525,6 +526,10 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
+                   static_cast<u32>(load_result));
+     }
+ 
++    if (auto cfg = Service::CFG::GetModule(*this)) {
++        cfg->ApplyLanguageOption();
++    }
++
+     cheat_engine.LoadCheatFile(title_id);
+     cheat_engine.Connect(process->process_id);
+ 
+diff --git a/src/core/hle/service/cfg/cfg.cpp b/src/core/hle/service/cfg/cfg.cpp
+index 354618408c..857e2e79e3 100644
+--- a/src/core/hle/service/cfg/cfg.cpp
++++ b/src/core/hle/service/cfg/cfg.cpp
+@@ -1211,6 +1211,21 @@ SystemLanguage Module::GetSystemLanguage() {
+     return GetRawSystemLanguage();
+ }
+ 
++void Module::ApplyLanguageOption() {
++#ifdef HAVE_LIBRETRO
++    const s32 region = Settings::values.region_value.GetValue();
++    if (region == Settings::REGION_VALUE_AUTO_SELECT) {
++        UpdatePreferredRegionCode();
++        return;
++    }
++    const std::array<u32, 1> regions{static_cast<u32>(region)};
++    const SystemLanguage language = LibRetro::settings.language_value;
++    if (std::get<1>(AdjustLanguageInfoBlock(regions, language)) == language) {
++        SetSystemLanguage(language);
++    }
++#endif
++}
++
+ SystemLanguage Module::GetRawSystemLanguage() {
+     u8 block{};
+     GetConfigBlock(LanguageBlockID, sizeof(block), AccessFlag::SystemRead, &block);
+diff --git a/src/core/hle/service/cfg/cfg.h b/src/core/hle/service/cfg/cfg.h
+index 7ce1a5524b..50d2819910 100644
+--- a/src/core/hle/service/cfg/cfg.h
++++ b/src/core/hle/service/cfg/cfg.h
+@@ -539,6 +539,8 @@ public:
+      */
+     SystemLanguage GetSystemLanguage();
+ 
++    void ApplyLanguageOption();
++
+     /**
+      * Sets the sound output mode in config savegame.
+      * @param mode the sound output mode to set

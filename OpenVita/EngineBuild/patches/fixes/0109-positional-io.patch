@@ -1,0 +1,157 @@
+diff --git a/vita3k/io/include/io/functions.h b/vita3k/io/include/io/functions.h
+index 4e48f01282..1170f470cd 100644
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -63,6 +63,8 @@ bool copy_path(const fs::path &src_path, const fs::path &vita_fs_path, const std
+ SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name);
+ int read_file(void *data, IOState &io, SceUID fd, SceSize size, const char *export_name);
+ int write_file(SceUID fd, const void *data, SceSize size, const IOState &io, const char *export_name);
++int pread_file(void *data, IOState &io, SceUID fd, SceSize size, SceOff offset, const char *export_name);
++int pwrite_file(SceUID fd, const void *data, SceSize size, SceOff offset, const IOState &io, const char *export_name);
+ int truncate_file(SceUID fd, unsigned long long length, const IOState &io, const char *export_name);
+ SceOff seek_file(SceUID fd, SceOff offset, SceIoSeekMode whence, IOState &io, const char *export_name);
+ SceOff tell_file(IOState &io, const SceUID fd, const char *export_name);
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index c6dd4426db..43c45e63e6 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -621,6 +621,103 @@ int write_file(SceUID fd, const void *data, const SceSize size, const IOState &i
+     return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
+ }
+ 
++constexpr int ERRNO_EINVAL = 0x80010016;
++
++static int host_descriptor(FILE *stream) {
++#ifdef _WIN32
++    (void)stream;
++    return -1;
++#else
++    return stream ? fileno(stream) : -1;
++#endif
++}
++
++int pread_file(void *data, IOState &io, const SceUID fd, const SceSize size, const SceOff offset, const char *export_name) {
++    assert(data != nullptr);
++    if (fd < 0)
++        return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
++    if (offset < 0)
++        return IO_ERROR(ERRNO_EINVAL);
++    const auto file = find_file(io, fd);
++    if (!file)
++        return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
++    std::unique_lock lock(file->mutex);
++    if (file->closed)
++        return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
++    FILE *const stream = file->get_file_pointer();
++    const int descriptor = host_descriptor(stream);
++    SceOff read = 0;
++#ifndef _WIN32
++    if (descriptor >= 0) {
++        if (file->can_write_file())
++            std::fflush(stream);
++        else
++            lock.unlock();
++        for (SceSize done = 0; done < size;) {
++            const ssize_t n = ::pread(descriptor, static_cast<uint8_t *>(data) + done, size - done, offset + done);
++            if (n < 0 && errno == EINTR)
++                continue;
++            if (n < 0)
++                return IO_ERROR(SCE_ERROR_ERRNO_EIO);
++            if (n == 0)
++                break;
++            done += static_cast<SceSize>(n);
++            read = done;
++        }
++    } else
++#endif
++    {
++        const SceOff position = file->tell();
++        if (!file->seek(offset, SCE_SEEK_SET))
++            return IO_ERROR(ERRNO_EINVAL);
++        read = file->read(data, 1, size);
++        file->seek(position, SCE_SEEK_SET);
++    }
++    LOG_TRACE_IF(log_file_op && log_file_read, "{}: Reading {} bytes of fd {} at {}", export_name, read, log_hex(fd), log_hex(offset));
++    return static_cast<int>(read);
++}
++
++int pwrite_file(const SceUID fd, const void *data, const SceSize size, const SceOff offset, const IOState &io, const char *export_name) {
++    assert(data != nullptr);
++    if (fd < 0)
++        return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
++    if (offset < 0)
++        return IO_ERROR(ERRNO_EINVAL);
++    const auto file = find_file(io, fd);
++    if (!file || !file->can_write_file())
++        return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
++    std::lock_guard lock(file->mutex);
++    if (file->closed)
++        return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
++    FILE *const stream = file->get_file_pointer();
++    const int descriptor = host_descriptor(stream);
++    SceOff written = 0;
++#ifndef _WIN32
++    if (descriptor >= 0) {
++        std::fflush(stream);
++        for (SceSize done = 0; done < size;) {
++            const ssize_t n = ::pwrite(descriptor, static_cast<const uint8_t *>(data) + done, size - done, offset + done);
++            if (n < 0 && errno == EINTR)
++                continue;
++            if (n <= 0)
++                break;
++            done += static_cast<SceSize>(n);
++            written = done;
++        }
++        std::fseek(stream, std::ftell(stream), SEEK_SET);
++    } else
++#endif
++    {
++        const SceOff position = file->tell();
++        if (!file->seek(offset, SCE_SEEK_SET))
++            return IO_ERROR(ERRNO_EINVAL);
++        written = file->write(data, 1, size);
++        file->seek(position, SCE_SEEK_SET);
++    }
++    LOG_TRACE_IF(log_file_op, "{}: Writing {} bytes to fd {} at {}", export_name, written, log_hex(fd), log_hex(offset));
++    return static_cast<int>(written);
++}
++
+ int truncate_file(const SceUID fd, unsigned long long length, const IOState &io, const char *export_name) {
+     if (fd < 0)
+         return IO_ERROR(SCE_ERROR_ERRNO_EBADFD);
+diff --git a/vita3k/modules/SceLibKernel/SceLibKernel.cpp b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+index 7a49d940f2..6b319a5ccf 100644
+--- a/vita3k/modules/SceLibKernel/SceLibKernel.cpp
++++ b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+@@ -652,14 +652,7 @@ EXPORT(int, sceIoOpenAsync) {
+ 
+ EXPORT(SceSSize, sceIoPread, SceUID fd, void *buf, SceSize nbyte, SceOff offset) {
+     TRACY_FUNC(sceIoPread, fd, buf, nbyte, offset);
+-    auto pos = tell_file(emuenv.io, fd, export_name);
+-    if (pos < 0) {
+-        return static_cast<SceSSize>(pos);
+-    }
+-    seek_file(fd, offset, SCE_SEEK_SET, emuenv.io, export_name);
+-    const auto res = read_file(buf, emuenv.io, fd, nbyte, export_name);
+-    seek_file(fd, pos, SCE_SEEK_SET, emuenv.io, export_name);
+-    return res;
++    return pread_file(buf, emuenv.io, fd, nbyte, offset, export_name);
+ }
+ 
+ EXPORT(int, sceIoPreadAsync) {
+@@ -669,14 +662,7 @@ EXPORT(int, sceIoPreadAsync) {
+ 
+ EXPORT(SceSSize, sceIoPwrite, SceUID fd, const void *buf, SceSize nbyte, SceOff offset) {
+     TRACY_FUNC(sceIoPwrite, fd, buf, nbyte, offset);
+-    auto pos = tell_file(emuenv.io, fd, export_name);
+-    if (pos < 0) {
+-        return static_cast<SceSSize>(pos);
+-    }
+-    seek_file(fd, offset, SCE_SEEK_SET, emuenv.io, export_name);
+-    const auto res = write_file(fd, buf, nbyte, emuenv.io, export_name);
+-    seek_file(fd, pos, SCE_SEEK_SET, emuenv.io, export_name);
+-    return res;
++    return pwrite_file(fd, buf, nbyte, offset, emuenv.io, export_name);
+ }
+ 
+ EXPORT(int, sceIoPwriteAsync) {

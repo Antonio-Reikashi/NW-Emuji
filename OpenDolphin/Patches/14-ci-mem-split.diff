@@ -1,0 +1,251 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index 6d3ac40303..cbbc507d26 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -194,7 +194,9 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+ {
+   ppc_state.pc = ppc_state.npc;
+   ppc_state.downcount -= operands.downcount;
+-#if NW_CI_ENDBLOCK_FAST
++#if NW_CI_ENDBLOCK_FAST && NW_CI_MEM_SPLIT
++  if ((static_cast<u32>(ppc_state.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
++#elif NW_CI_ENDBLOCK_FAST
+   if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
+ #endif
+     PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
+@@ -211,7 +213,9 @@ void CachedInterpreter::EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u
+       *reinterpret_cast<const EndBlockLinkedOperands*>(self + sizeof(AnyCallback));
+   ppc_state.pc = ppc_state.npc;
+   ppc_state.downcount -= operands.downcount;
+-#if NW_CI_ENDBLOCK_FAST
++#if NW_CI_ENDBLOCK_FAST && NW_CI_MEM_SPLIT
++  if ((static_cast<u32>(ppc_state.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
++#elif NW_CI_ENDBLOCK_FAST
+   if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
+ #endif
+     PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index 267d47aad0..bd170c45da 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -49,6 +49,9 @@ struct NWMemCtx
+   u32 exram_size;
+   bool memchk;
+ #endif
++#if NW_CI_MEM_SPLIT
++  bool fast_ok;
++#endif
+ };
+ 
+ template <typename T>
+@@ -70,7 +73,18 @@ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32
+     w = (b & PowerPC::BAT_WI_BIT) != 0;
+   }
+   u8* host;
+-#if NW_CI_CTX_CACHE
++#if NW_CI_MEM_SPLIT
++  if (!c.fast_ok)
++    return false;
++  if ((pa & 0xF8000000) == 0)
++    host = c.ram + (pa & c.ram_mask);
++#if NW_CI_FAST_MEM2
++  else if (c.mem2 && c.exram != nullptr && (pa >> 28) == 0x1 && (pa & 0x0FFFFFFF) < c.exram_size)
++    host = c.exram + (pa & 0x0FFFFFFF);
++#endif
++  else
++    return false;
++#elif NW_CI_CTX_CACHE
+   if ((pa & 0xF8000000) == 0 && c.ram != nullptr)
+     host = c.ram + (pa & c.ram_mask);
+ #if NW_CI_FAST_MEM2
+@@ -100,6 +114,26 @@ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32
+   return true;
+ }
+ 
++#if NW_CI_MEM_SPLIT
++template <typename T>
++[[gnu::noinline, gnu::cold]] T ReadMemSlow(const NWMemCtx& c, u32 address)
++{
++  return c.mmu->Read<T>(address);
++}
++template <typename T>
++[[gnu::noinline, gnu::cold]] void WriteMemSlow(const NWMemCtx& c, u64 value, u32 address)
++{
++#if NW_CI_MEM_SPLIT
++  WriteMemSlow<T>(c, value, address);
++#else
++  if constexpr (sizeof(T) == 8)
++    c.mmu->Write<u64>(value, address);
++  else
++    c.mmu->Write<T>(static_cast<u32>(value), address);
++#endif
++}
++#endif
++
+ template <typename T>
+ inline T ReadMem(const NWMemCtx& c, const PowerPCState& ps, u32 address)
+ {
+@@ -112,10 +146,20 @@ inline T ReadMem(const NWMemCtx& c, const PowerPCState& ps, u32 address)
+     std::memcpy(&v, host, sizeof(T));
+     return Common::FromBigEndian(v);
+   }
++#if NW_CI_MEM_SPLIT
++  return ReadMemSlow<T>(c, address);
++#else
+   return c.mmu->Read<T>(address);
++#endif
+ }
+ 
+ #if NW_CI_GP_FAST
++#if NW_CI_MEM_SPLIT
++[[gnu::noinline]] void NWCheckGatherPipeSlow(const NWMemCtx& c)
++{
++  c.gpfifo->CheckGatherPipe();
++}
++#endif
+ template <typename T>
+ inline void NWGatherPipeWrite(const NWMemCtx& c, const PowerPCState& cps, T value)
+ {
+@@ -124,7 +168,13 @@ inline void NWGatherPipeWrite(const NWMemCtx& c, const PowerPCState& cps, T valu
+   std::memcpy(ps.gather_pipe_ptr, &v, sizeof(T));
+   ps.gather_pipe_ptr += sizeof(T);
+   if (static_cast<size_t>(ps.gather_pipe_ptr - ps.gather_pipe_base_ptr) >= GPFifo::GATHER_PIPE_SIZE)
++  {
++#if NW_CI_MEM_SPLIT
++    NWCheckGatherPipeSlow(c);
++#else
+     c.gpfifo->CheckGatherPipe();
++#endif
++  }
+ }
+ #endif
+ 
+@@ -298,6 +348,28 @@ inline u32 EA(const PowerPCState& ps, const MemOp& o)
+   return (o.a ? ps.gpr[o.a] : 0) + o.imm;
+ }
+ 
++template <bool has_a>
++inline u32 EAT(const PowerPCState& ps, const MemOp& o)
++{
++  if constexpr (has_a)
++    return ps.gpr[o.a] + o.imm;
++  else
++    return o.imm;
++}
++template <typename T, bool has_a = true>
++s32 LoadIntA(PowerPCState& ps, const MemOp& o)
++{
++  const u32 v = ReadMem<T>(*o.ctx, ps, EAT<has_a>(ps, o));
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++    ps.gpr[o.r] = v;
++  return kSlot + sizeof(o);
++}
++template <typename T, bool has_a = true>
++s32 StoreIntA(PowerPCState& ps, const MemOp& o)
++{
++  WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], EAT<has_a>(ps, o));
++  return kSlot + sizeof(o);
++}
+ template <typename T>
+ s32 LoadInt(PowerPCState& ps, const MemOp& o)
+ {
+@@ -617,6 +689,10 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     s_ctx.exram_size = mem.GetExRamSizeReal();
+     s_ctx.memchk = m_system.GetPowerPC().GetMemChecks().HasAny();
+   }
++#endif
++#if NW_CI_MEM_SPLIT
++  s_ctx.fast_ok = m_system.GetMemory().GetRAM() != nullptr &&
++                  !m_system.GetPowerPC().GetMemChecks().HasAny();
+ #endif
+   s_ctx.bcspec = [] {
+     const char* e = getenv("NW_BCSPEC");
+@@ -747,22 +823,64 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+       return false;
+     }
+   case 32:
++#if NW_CI_MEM_SPLIT
++    if (inst.RA != 0)
++      WriteT<CallbackCast(LoadIntA<u32, true>)>(mem(u8(inst.RD)));
++    else
++      WriteT<CallbackCast(LoadIntA<u32, false>)>(mem(u8(inst.RD)));
++#else
+     WriteT<CallbackCast(LoadInt<u32>)>(mem(u8(inst.RD)));
++#endif
+     return true;
+   case 34:
++#if NW_CI_MEM_SPLIT
++    if (inst.RA != 0)
++      WriteT<CallbackCast(LoadIntA<u8, true>)>(mem(u8(inst.RD)));
++    else
++      WriteT<CallbackCast(LoadIntA<u8, false>)>(mem(u8(inst.RD)));
++#else
+     WriteT<CallbackCast(LoadInt<u8>)>(mem(u8(inst.RD)));
++#endif
+     return true;
+   case 40:
++#if NW_CI_MEM_SPLIT
++    if (inst.RA != 0)
++      WriteT<CallbackCast(LoadIntA<u16, true>)>(mem(u8(inst.RD)));
++    else
++      WriteT<CallbackCast(LoadIntA<u16, false>)>(mem(u8(inst.RD)));
++#else
+     WriteT<CallbackCast(LoadInt<u16>)>(mem(u8(inst.RD)));
++#endif
+     return true;
+   case 36:
++#if NW_CI_MEM_SPLIT
++    if (inst.RA != 0)
++      WriteT<CallbackCast(StoreIntA<u32, true>)>(mem(u8(inst.RS)));
++    else
++      WriteT<CallbackCast(StoreIntA<u32, false>)>(mem(u8(inst.RS)));
++#else
+     WriteT<CallbackCast(StoreInt<u32>)>(mem(u8(inst.RS)));
++#endif
+     return true;
+   case 38:
++#if NW_CI_MEM_SPLIT
++    if (inst.RA != 0)
++      WriteT<CallbackCast(StoreIntA<u8, true>)>(mem(u8(inst.RS)));
++    else
++      WriteT<CallbackCast(StoreIntA<u8, false>)>(mem(u8(inst.RS)));
++#else
+     WriteT<CallbackCast(StoreInt<u8>)>(mem(u8(inst.RS)));
++#endif
+     return true;
+   case 44:
++#if NW_CI_MEM_SPLIT
++    if (inst.RA != 0)
++      WriteT<CallbackCast(StoreIntA<u16, true>)>(mem(u8(inst.RS)));
++    else
++      WriteT<CallbackCast(StoreIntA<u16, false>)>(mem(u8(inst.RS)));
++#else
+     WriteT<CallbackCast(StoreInt<u16>)>(mem(u8(inst.RS)));
++#endif
+     return true;
+   case 37:
+     WriteT<CallbackCast(Stwu)>(mem(u8(inst.RS)));
+@@ -887,6 +1005,9 @@ int NWPsqSelfTest(u64 iterations, u64 seed)
+   ctx.ram_mask = memory.GetRamMask();
+   ctx.exram_size = memory.GetExRamSizeReal();
+   ctx.memchk = false;
++#if NW_CI_MEM_SPLIT
++  ctx.fast_ok = ctx.ram != nullptr;
++#endif
+ #endif
+   std::mt19937_64 rng(seed);
+   struct Entry
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index a00bb8335b..37fdd31d1a 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -69,6 +69,9 @@
+ #ifndef NW_CI_BC_SPEC
+ #define NW_CI_BC_SPEC 1
+ #endif
++#ifndef NW_CI_MEM_SPLIT
++#define NW_CI_MEM_SPLIT 1
++#endif
+ #ifndef NW_CI_CTX_CACHE
+ #define NW_CI_CTX_CACHE 1
+ #endif

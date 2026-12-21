@@ -1,0 +1,81 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+index de55f3e3df..0c84c9bccf 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+@@ -114,6 +114,24 @@ inline void NWClearFI(PowerPCState& ps)
+ #endif
+   ps.fpscr.FI = 0;
+ }
++inline void NWSetFI(PowerPCState& ps, u32 fi)
++{
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fp_exceptions)
++    return;
++#endif
++  if (fi != 0)
++    SetFPException(ps, FPSCR_XX);
++  ps.fpscr.FI = fi;
++}
++inline void NWSetFR(PowerPCState& ps, u32 fr)
++{
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fp_exceptions)
++    return;
++#endif
++  ps.fpscr.FR = fr;
++}
+ inline void NWClearFR(PowerPCState& ps)
+ {
+ #if NW_CI_FP_CONFIG
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+index a594d629c6..d84ecaefac 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+@@ -328,6 +328,39 @@ s32 NWFp_fabsx(PowerPCState& ppc_state, const FpOp& o)
+   return kSlot + sizeof(o);
+ }
+ 
++s32 NWFp_frspx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const double b = ppc_state.ps[o.b].PS0AsDouble();
++  const float rounded = ForceSingle(ppc_state.fpscr, b);
++
++  if (std::isnan(b))
++  {
++    const bool is_snan = Common::IsSNAN(b);
++
++    if (is_snan)
++      NWSetFPException(ppc_state, FPSCR_VXSNAN);
++
++    if (!is_snan || ppc_state.fpscr.VE == 0)
++    {
++      ppc_state.ps[o.d].Fill(rounded);
++      NWFPRFSingle(ppc_state, rounded);
++    }
++
++    NWClearFIFR(ppc_state);
++  }
++  else
++  {
++    NWSetFI(ppc_state, b != rounded);
++    NWSetFR(ppc_state, fabs(rounded) > fabs(b));
++    NWFPRFSingle(ppc_state, rounded);
++    ppc_state.ps[o.d].Fill(rounded);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
+ s32 NWFp_fresx(PowerPCState& ppc_state, const FpOp& o)
+ {
+   const double b = ppc_state.ps[o.b].PS0AsDouble();
+@@ -933,6 +966,7 @@ s32 NWFp_ps_sel(PowerPCState& ppc_state, const FpOp& o)
+   X(fmrx) \
+   X(fnegx) \
+   X(fabsx) \
++  X(frspx) \
+   X(fresx) \
+   X(frsqrtex) \
+   X(fdivsx) \

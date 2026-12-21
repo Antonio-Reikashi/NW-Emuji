@@ -1,0 +1,874 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 023b667f59..2b6d953454 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -511,6 +511,7 @@ add_library(core
+   PowerPC/BreakPoints.cpp
+   PowerPC/BreakPoints.h
+   PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
++  PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.h
+   PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWDirectOps.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWDirectOps.inc
+new file mode 100644
+index 0000000000..1de8c34f83
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWDirectOps.inc
+@@ -0,0 +1,224 @@
++NW_DIRECT_OP(addcx)
++NW_DIRECT_OP(addex)
++NW_DIRECT_OP(addi)
++NW_DIRECT_OP(addic)
++NW_DIRECT_OP(addic_rc)
++NW_DIRECT_OP(addis)
++NW_DIRECT_OP(addmex)
++NW_DIRECT_OP(addx)
++NW_DIRECT_OP(addzex)
++NW_DIRECT_OP(andcx)
++NW_DIRECT_OP(andi_rc)
++NW_DIRECT_OP(andis_rc)
++NW_DIRECT_OP(andx)
++NW_DIRECT_OP(bcctrx)
++NW_DIRECT_OP(bclrx)
++NW_DIRECT_OP(bcx)
++NW_DIRECT_OP(bx)
++NW_DIRECT_OP(cmp)
++NW_DIRECT_OP(cmpi)
++NW_DIRECT_OP(cmpl)
++NW_DIRECT_OP(cmpli)
++NW_DIRECT_OP(cntlzwx)
++NW_DIRECT_OP(crand)
++NW_DIRECT_OP(crandc)
++NW_DIRECT_OP(creqv)
++NW_DIRECT_OP(crnand)
++NW_DIRECT_OP(crnor)
++NW_DIRECT_OP(cror)
++NW_DIRECT_OP(crorc)
++NW_DIRECT_OP(crxor)
++NW_DIRECT_OP(dcba)
++NW_DIRECT_OP(dcbf)
++NW_DIRECT_OP(dcbi)
++NW_DIRECT_OP(dcbst)
++NW_DIRECT_OP(dcbt)
++NW_DIRECT_OP(dcbtst)
++NW_DIRECT_OP(dcbz)
++NW_DIRECT_OP(dcbz_l)
++NW_DIRECT_OP(divwux)
++NW_DIRECT_OP(divwx)
++NW_DIRECT_OP(eciwx)
++NW_DIRECT_OP(ecowx)
++NW_DIRECT_OP(eieio)
++NW_DIRECT_OP(eqvx)
++NW_DIRECT_OP(extsbx)
++NW_DIRECT_OP(extshx)
++NW_DIRECT_OP(fabsx)
++NW_DIRECT_OP(faddsx)
++NW_DIRECT_OP(faddx)
++NW_DIRECT_OP(fcmpo)
++NW_DIRECT_OP(fcmpu)
++NW_DIRECT_OP(fctiwx)
++NW_DIRECT_OP(fctiwzx)
++NW_DIRECT_OP(fdivsx)
++NW_DIRECT_OP(fdivx)
++NW_DIRECT_OP(fmaddsx)
++NW_DIRECT_OP(fmaddx)
++NW_DIRECT_OP(fmrx)
++NW_DIRECT_OP(fmsubsx)
++NW_DIRECT_OP(fmsubx)
++NW_DIRECT_OP(fmulsx)
++NW_DIRECT_OP(fmulx)
++NW_DIRECT_OP(fnabsx)
++NW_DIRECT_OP(fnegx)
++NW_DIRECT_OP(fnmaddsx)
++NW_DIRECT_OP(fnmaddx)
++NW_DIRECT_OP(fnmsubsx)
++NW_DIRECT_OP(fnmsubx)
++NW_DIRECT_OP(fresx)
++NW_DIRECT_OP(frspx)
++NW_DIRECT_OP(frsqrtex)
++NW_DIRECT_OP(fselx)
++NW_DIRECT_OP(fsubsx)
++NW_DIRECT_OP(fsubx)
++NW_DIRECT_OP(icbi)
++NW_DIRECT_OP(isync)
++NW_DIRECT_OP(lbz)
++NW_DIRECT_OP(lbzu)
++NW_DIRECT_OP(lbzux)
++NW_DIRECT_OP(lbzx)
++NW_DIRECT_OP(lfd)
++NW_DIRECT_OP(lfdu)
++NW_DIRECT_OP(lfdux)
++NW_DIRECT_OP(lfdx)
++NW_DIRECT_OP(lfs)
++NW_DIRECT_OP(lfsu)
++NW_DIRECT_OP(lfsux)
++NW_DIRECT_OP(lfsx)
++NW_DIRECT_OP(lha)
++NW_DIRECT_OP(lhau)
++NW_DIRECT_OP(lhaux)
++NW_DIRECT_OP(lhax)
++NW_DIRECT_OP(lhbrx)
++NW_DIRECT_OP(lhz)
++NW_DIRECT_OP(lhzu)
++NW_DIRECT_OP(lhzux)
++NW_DIRECT_OP(lhzx)
++NW_DIRECT_OP(lmw)
++NW_DIRECT_OP(lswi)
++NW_DIRECT_OP(lswx)
++NW_DIRECT_OP(lwarx)
++NW_DIRECT_OP(lwbrx)
++NW_DIRECT_OP(lwz)
++NW_DIRECT_OP(lwzu)
++NW_DIRECT_OP(lwzux)
++NW_DIRECT_OP(lwzx)
++NW_DIRECT_OP(mcrf)
++NW_DIRECT_OP(mcrfs)
++NW_DIRECT_OP(mcrxr)
++NW_DIRECT_OP(mfcr)
++NW_DIRECT_OP(mffsx)
++NW_DIRECT_OP(mfmsr)
++NW_DIRECT_OP(mfspr)
++NW_DIRECT_OP(mfsr)
++NW_DIRECT_OP(mfsrin)
++NW_DIRECT_OP(mftb)
++NW_DIRECT_OP(mtcrf)
++NW_DIRECT_OP(mtfsb0x)
++NW_DIRECT_OP(mtfsb1x)
++NW_DIRECT_OP(mtfsfix)
++NW_DIRECT_OP(mtfsfx)
++NW_DIRECT_OP(mtmsr)
++NW_DIRECT_OP(mtspr)
++NW_DIRECT_OP(mtsr)
++NW_DIRECT_OP(mtsrin)
++NW_DIRECT_OP(mulhwux)
++NW_DIRECT_OP(mulhwx)
++NW_DIRECT_OP(mulli)
++NW_DIRECT_OP(mullwx)
++NW_DIRECT_OP(nandx)
++NW_DIRECT_OP(negx)
++NW_DIRECT_OP(norx)
++NW_DIRECT_OP(orcx)
++NW_DIRECT_OP(ori)
++NW_DIRECT_OP(oris)
++NW_DIRECT_OP(orx)
++NW_DIRECT_OP(ps_abs)
++NW_DIRECT_OP(ps_add)
++NW_DIRECT_OP(ps_cmpo0)
++NW_DIRECT_OP(ps_cmpo1)
++NW_DIRECT_OP(ps_cmpu0)
++NW_DIRECT_OP(ps_cmpu1)
++NW_DIRECT_OP(ps_div)
++NW_DIRECT_OP(ps_madd)
++NW_DIRECT_OP(ps_madds0)
++NW_DIRECT_OP(ps_madds1)
++NW_DIRECT_OP(ps_merge00)
++NW_DIRECT_OP(ps_merge01)
++NW_DIRECT_OP(ps_merge10)
++NW_DIRECT_OP(ps_merge11)
++NW_DIRECT_OP(ps_mr)
++NW_DIRECT_OP(ps_msub)
++NW_DIRECT_OP(ps_mul)
++NW_DIRECT_OP(ps_muls0)
++NW_DIRECT_OP(ps_muls1)
++NW_DIRECT_OP(ps_nabs)
++NW_DIRECT_OP(ps_neg)
++NW_DIRECT_OP(ps_nmadd)
++NW_DIRECT_OP(ps_nmsub)
++NW_DIRECT_OP(ps_res)
++NW_DIRECT_OP(ps_rsqrte)
++NW_DIRECT_OP(ps_sel)
++NW_DIRECT_OP(ps_sub)
++NW_DIRECT_OP(ps_sum0)
++NW_DIRECT_OP(ps_sum1)
++NW_DIRECT_OP(psq_l)
++NW_DIRECT_OP(psq_lu)
++NW_DIRECT_OP(psq_lux)
++NW_DIRECT_OP(psq_lx)
++NW_DIRECT_OP(psq_st)
++NW_DIRECT_OP(psq_stu)
++NW_DIRECT_OP(psq_stux)
++NW_DIRECT_OP(psq_stx)
++NW_DIRECT_OP(rfi)
++NW_DIRECT_OP(rlwimix)
++NW_DIRECT_OP(rlwinmx)
++NW_DIRECT_OP(rlwnmx)
++NW_DIRECT_OP(sc)
++NW_DIRECT_OP(slwx)
++NW_DIRECT_OP(srawix)
++NW_DIRECT_OP(srawx)
++NW_DIRECT_OP(srwx)
++NW_DIRECT_OP(stb)
++NW_DIRECT_OP(stbu)
++NW_DIRECT_OP(stbux)
++NW_DIRECT_OP(stbx)
++NW_DIRECT_OP(stfd)
++NW_DIRECT_OP(stfdu)
++NW_DIRECT_OP(stfdux)
++NW_DIRECT_OP(stfdx)
++NW_DIRECT_OP(stfiwx)
++NW_DIRECT_OP(stfs)
++NW_DIRECT_OP(stfsu)
++NW_DIRECT_OP(stfsux)
++NW_DIRECT_OP(stfsx)
++NW_DIRECT_OP(sth)
++NW_DIRECT_OP(sthbrx)
++NW_DIRECT_OP(sthu)
++NW_DIRECT_OP(sthux)
++NW_DIRECT_OP(sthx)
++NW_DIRECT_OP(stmw)
++NW_DIRECT_OP(stswi)
++NW_DIRECT_OP(stswx)
++NW_DIRECT_OP(stw)
++NW_DIRECT_OP(stwbrx)
++NW_DIRECT_OP(stwcxd)
++NW_DIRECT_OP(stwu)
++NW_DIRECT_OP(stwux)
++NW_DIRECT_OP(stwx)
++NW_DIRECT_OP(subfcx)
++NW_DIRECT_OP(subfex)
++NW_DIRECT_OP(subfic)
++NW_DIRECT_OP(subfmex)
++NW_DIRECT_OP(subfx)
++NW_DIRECT_OP(subfzex)
++NW_DIRECT_OP(sync)
++NW_DIRECT_OP(tlbie)
++NW_DIRECT_OP(tlbsync)
++NW_DIRECT_OP(tw)
++NW_DIRECT_OP(twi)
++NW_DIRECT_OP(unknown_instruction)
++NW_DIRECT_OP(xori)
++NW_DIRECT_OP(xoris)
++NW_DIRECT_OP(xorx)
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+new file mode 100644
+index 0000000000..f4450f9eb4
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -0,0 +1,626 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++
++#if NW_CI_SPECIALIZED || NW_CI_DIRECT
++
++#include <bit>
++#include <unordered_map>
++#include <cstring>
++
++#include "Common/Swap.h"
++#include "Core/Debugger/BranchWatch.h"
++#include "Core/HLE/HLE.h"
++#include "Core/HW/GPFifo.h"
++#include "Core/HW/Memmap.h"
++#include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/Interpreter/ExceptionUtils.h"
++#include "Core/PowerPC/Interpreter/Interpreter.h"
++#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
++#include "Core/PowerPC/MMU.h"
++#include "Core/PowerPC/PowerPC.h"
++#include "Core/System.h"
++
++namespace
++{
++using PowerPC::PowerPCState;
++
++struct NWMemCtx
++{
++  PowerPC::MMU* mmu;
++  Memory::MemoryManager* memory;
++  const MemChecks* memchecks;
++  const u32* dbat;
++  GPFifo::GPFifoManager* gpfifo;
++};
++
++template <typename T>
++inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32* phys, bool* wi)
++{
++  if ((address & PowerPC::HW_PAGE_MASK) > PowerPC::HW_PAGE_SIZE - sizeof(T))
++    return false;
++  if (ps.m_enable_dcache)
++    return false;
++  u32 pa = address;
++  bool w = false;
++  if (ps.msr.DR)
++  {
++    const u32 b = c.dbat[address >> PowerPC::BAT_INDEX_SHIFT];
++    if ((b & PowerPC::BAT_MAPPED_BIT) == 0)
++      return false;
++    pa = (b & PowerPC::BAT_RESULT_MASK) | (address & (PowerPC::BAT_PAGE_SIZE - 1));
++    w = (b & PowerPC::BAT_WI_BIT) != 0;
++  }
++  if ((pa & 0xF8000000) != 0 || c.memory->GetRAM() == nullptr)
++    return false;
++  if (c.memchecks->HasAny())
++    return false;
++  *phys = pa & c.memory->GetRamMask();
++  *wi = w;
++  return true;
++}
++
++template <typename T>
++inline T ReadMem(const NWMemCtx& c, const PowerPCState& ps, u32 address)
++{
++  u32 pa;
++  bool wi;
++  if (FastPhys<T>(c, ps, address, &pa, &wi)) [[likely]]
++  {
++    T v;
++    std::memcpy(&v, c.memory->GetRAM() + pa, sizeof(T));
++    return Common::FromBigEndian(v);
++  }
++  return c.mmu->Read<T>(address);
++}
++
++template <typename T>
++inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 address)
++{
++  u32 pa;
++  bool wi;
++  if (FastPhys<T>(c, ps, address, &pa, &wi) && !(wi && (sizeof(T) < 4 || (pa & 3)))) [[likely]]
++  {
++    const T v = Common::FromBigEndian(static_cast<T>(value));
++    std::memcpy(c.memory->GetRAM() + pa, &v, sizeof(T));
++    return;
++  }
++#if NW_CI_GP_STORE
++  if constexpr (sizeof(T) <= 4)
++  {
++    if ((address & PowerPC::HW_PAGE_MASK) <= PowerPC::HW_PAGE_SIZE - sizeof(T) &&
++        !c.memchecks->HasAny())
++    {
++      u32 pa = address;
++      bool ok = true;
++      if (ps.msr.DR)
++      {
++        const u32 b = c.dbat[address >> PowerPC::BAT_INDEX_SHIFT];
++        ok = (b & PowerPC::BAT_MAPPED_BIT) != 0;
++        pa = (b & PowerPC::BAT_RESULT_MASK) | (address & (PowerPC::BAT_PAGE_SIZE - 1));
++      }
++      if (ok && (pa & 0xFFFFF000) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
++      {
++        if constexpr (sizeof(T) == 1)
++          c.gpfifo->Write8(static_cast<u8>(value));
++        else if constexpr (sizeof(T) == 2)
++          c.gpfifo->Write16(static_cast<u16>(value));
++        else
++          c.gpfifo->Write32(static_cast<u32>(value));
++        return;
++      }
++    }
++  }
++#endif
++  if constexpr (sizeof(T) == 8)
++    c.mmu->Write<u64>(value, address);
++  else
++    c.mmu->Write<T>(static_cast<u32>(value), address);
++}
++
++constexpr s32 kSlot = sizeof(void*);
++
++struct RegImm
++{
++  u8 d, a, crf, pad;
++  u32 imm;
++};
++struct RegReg
++{
++  u8 d, a, b, crf;
++  u32 pad;
++};
++struct RotImm
++{
++  u8 a, s, sh, pad;
++  u32 mask;
++};
++
++s32 Li(PowerPCState& ps, const RegImm& o)
++{
++  ps.gpr[o.d] = o.imm;
++  return kSlot + sizeof(o);
++}
++s32 AddImm(PowerPCState& ps, const RegImm& o)
++{
++  ps.gpr[o.d] = ps.gpr[o.a] + o.imm;
++  return kSlot + sizeof(o);
++}
++s32 OrImm(PowerPCState& ps, const RegImm& o)
++{
++  ps.gpr[o.d] = ps.gpr[o.a] | o.imm;
++  return kSlot + sizeof(o);
++}
++s32 Or(PowerPCState& ps, const RegReg& o)
++{
++  ps.gpr[o.d] = ps.gpr[o.a] | ps.gpr[o.b];
++  return kSlot + sizeof(o);
++}
++s32 Add(PowerPCState& ps, const RegReg& o)
++{
++  ps.gpr[o.d] = ps.gpr[o.a] + ps.gpr[o.b];
++  return kSlot + sizeof(o);
++}
++s32 Rlwinm(PowerPCState& ps, const RotImm& o)
++{
++  ps.gpr[o.a] = std::rotl(ps.gpr[o.s], o.sh) & o.mask;
++  return kSlot + sizeof(o);
++}
++
++template <typename T>
++inline void IntCompare(PowerPCState& ps, u32 crf, T a, T b)
++{
++  u32 cr_field;
++  if (a < b)
++    cr_field = PowerPC::CR_LT;
++  else if (a > b)
++    cr_field = PowerPC::CR_GT;
++  else
++    cr_field = PowerPC::CR_EQ;
++  if (ps.GetXER_SO())
++    cr_field |= PowerPC::CR_SO;
++  ps.cr.SetField(crf, cr_field);
++}
++s32 Cmpi(PowerPCState& ps, const RegImm& o)
++{
++  IntCompare<s32>(ps, o.crf, s32(ps.gpr[o.a]), s32(o.imm));
++  return kSlot + sizeof(o);
++}
++s32 Cmpli(PowerPCState& ps, const RegImm& o)
++{
++  IntCompare<u32>(ps, o.crf, ps.gpr[o.a], o.imm);
++  return kSlot + sizeof(o);
++}
++s32 Cmp(PowerPCState& ps, const RegReg& o)
++{
++  IntCompare<s32>(ps, o.crf, s32(ps.gpr[o.a]), s32(ps.gpr[o.b]));
++  return kSlot + sizeof(o);
++}
++s32 Cmpl(PowerPCState& ps, const RegReg& o)
++{
++  IntCompare<u32>(ps, o.crf, ps.gpr[o.a], ps.gpr[o.b]);
++  return kSlot + sizeof(o);
++}
++
++struct MemOp
++{
++  const NWMemCtx* ctx;
++  u8 r, a, pad0, pad1;
++  u32 imm;
++};
++inline u32 EA(const PowerPCState& ps, const MemOp& o)
++{
++  return (o.a ? ps.gpr[o.a] : 0) + o.imm;
++}
++
++template <typename T>
++s32 LoadInt(PowerPCState& ps, const MemOp& o)
++{
++  const u32 v = ReadMem<T>(*o.ctx, ps, EA(ps, o));
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++    ps.gpr[o.r] = v;
++  return kSlot + sizeof(o);
++}
++template <typename T>
++s32 StoreInt(PowerPCState& ps, const MemOp& o)
++{
++  WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], EA(ps, o));
++  return kSlot + sizeof(o);
++}
++s32 Stwu(PowerPCState& ps, const MemOp& o)
++{
++  const u32 address = ps.gpr[o.a] + o.imm;
++  WriteMem<u32>(*o.ctx, ps, ps.gpr[o.r], address);
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++    ps.gpr[o.a] = address;
++  return kSlot + sizeof(o);
++}
++s32 Lfs(PowerPCState& ps, const MemOp& o)
++{
++  const u32 address = EA(ps, o);
++  if ((address & 0b11) != 0)
++  {
++    GenerateAlignmentException(ps, address);
++    return kSlot + sizeof(o);
++  }
++  const u32 temp = ReadMem<u32>(*o.ctx, ps, address);
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++    ps.ps[o.r].Fill(ConvertToDouble(temp));
++  return kSlot + sizeof(o);
++}
++s32 Lfd(PowerPCState& ps, const MemOp& o)
++{
++  const u32 address = EA(ps, o);
++  if ((address & 0b11) != 0)
++  {
++    GenerateAlignmentException(ps, address);
++    return kSlot + sizeof(o);
++  }
++  const u64 temp = ReadMem<u64>(*o.ctx, ps, address);
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++    ps.ps[o.r].SetPS0(temp);
++  return kSlot + sizeof(o);
++}
++s32 Stfs(PowerPCState& ps, const MemOp& o)
++{
++  const u32 address = EA(ps, o);
++  if ((address & 0b11) != 0)
++  {
++    GenerateAlignmentException(ps, address);
++    return kSlot + sizeof(o);
++  }
++  WriteMem<u32>(*o.ctx, ps, ConvertToSingle(ps.ps[o.r].PS0AsU64()), address);
++  return kSlot + sizeof(o);
++}
++s32 Stfd(PowerPCState& ps, const MemOp& o)
++{
++  const u32 address = EA(ps, o);
++  if ((address & 0b11) != 0)
++  {
++    GenerateAlignmentException(ps, address);
++    return kSlot + sizeof(o);
++  }
++  WriteMem<u64>(*o.ctx, ps, ps.ps[o.r].PS0AsU64(), address);
++  return kSlot + sizeof(o);
++}
++
++struct BranchOp
++{
++  Interpreter* interpreter;
++  void (*generic)(Interpreter&, UGeckoInstruction);
++  const Core::BranchWatch* branch_watch;
++  u32 current_pc;
++  u32 target;
++  UGeckoInstruction inst;
++  u8 bo, bi, lk, pad;
++};
++
++s32 B(PowerPCState& ps, const BranchOp& o)
++{
++  ps.pc = o.current_pc;
++  ps.npc = o.current_pc + 4;
++  if (o.branch_watch->GetRecordingActive()) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  if (o.lk)
++    LR(ps) = o.current_pc + 4;
++  ps.npc = o.target;
++  return kSlot + sizeof(o);
++}
++
++s32 Bc(PowerPCState& ps, const BranchOp& o)
++{
++  ps.pc = o.current_pc;
++  ps.npc = o.current_pc + 4;
++  if (o.branch_watch->GetRecordingActive()) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  const u32 bo = o.bo;
++  if ((bo & BO_DONT_DECREMENT_FLAG) == 0)
++    CTR(ps)--;
++  const bool true_false = ((bo >> 3) & 1) != 0;
++  const bool only_counter_check = ((bo >> 4) & 1) != 0;
++  const bool only_condition_check = ((bo >> 2) & 1) != 0;
++  const u32 ctr_check = ((CTR(ps) != 0) ^ (bo >> 1)) & 1;
++  const bool counter = only_condition_check || ctr_check != 0;
++  const bool condition = only_counter_check || (ps.cr.GetBit(o.bi) == u32(true_false));
++  if (counter && condition)
++  {
++    if (o.lk)
++      LR(ps) = o.current_pc + 4;
++    ps.npc = o.target;
++  }
++  return kSlot + sizeof(o);
++}
++
++s32 Bclr(PowerPCState& ps, const BranchOp& o)
++{
++  ps.pc = o.current_pc;
++  ps.npc = o.current_pc + 4;
++  if (o.branch_watch->GetRecordingActive()) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  const u32 bo = o.bo;
++  if ((bo & BO_DONT_DECREMENT_FLAG) == 0)
++    CTR(ps)--;
++  const u32 counter = ((bo >> 2) | ((CTR(ps) != 0) ^ (bo >> 1))) & 1;
++  const u32 condition = ((bo >> 4) | (ps.cr.GetBit(o.bi) == ((bo >> 3) & 1))) & 1;
++  if ((counter & condition) != 0)
++  {
++    const u32 destination_addr = LR(ps) & (~3);
++    ps.npc = destination_addr;
++    if (o.lk)
++      LR(ps) = o.current_pc + 4;
++  }
++  return kSlot + sizeof(o);
++}
++
++struct CmpBcOp
++{
++  BranchOp br;
++  u8 crf, a, b, pad;
++  u32 imm;
++};
++template <int kind>
++s32 CmpBc(PowerPCState& ps, const CmpBcOp& o)
++{
++  if constexpr (kind == 0)
++    IntCompare<s32>(ps, o.crf, s32(ps.gpr[o.a]), s32(ps.gpr[o.b]));
++  else if constexpr (kind == 1)
++    IntCompare<u32>(ps, o.crf, ps.gpr[o.a], ps.gpr[o.b]);
++  else if constexpr (kind == 2)
++    IntCompare<s32>(ps, o.crf, s32(ps.gpr[o.a]), s32(o.imm));
++  else
++    IntCompare<u32>(ps, o.crf, ps.gpr[o.a], o.imm);
++  Bc(ps, o.br);
++  return kSlot + sizeof(o);
++}
++
++struct DirectOps
++{
++  Interpreter* interpreter;
++  UGeckoInstruction inst;
++  u32 current_pc;
++};
++template <void (*Fn)(Interpreter&, UGeckoInstruction), bool write_pc>
++s32 Direct(PowerPCState& ps, const DirectOps& o)
++{
++  if constexpr (write_pc)
++  {
++    ps.pc = o.current_pc;
++    ps.npc = o.current_pc + 4;
++  }
++  Fn(*o.interpreter, o.inst);
++  return kSlot + sizeof(o);
++}
++
++}
++
++bool CachedInterpreter::NWWriteSpecialized(const PPCAnalyst::CodeOp& op)
++{
++#if NW_CI_SPECIALIZED
++  if (NWWriteHot(op))
++    return true;
++#endif
++#if NW_CI_DIRECT
++  using OpFn = void (*)(Interpreter&, UGeckoInstruction);
++  static const std::unordered_map<OpFn, std::array<AnyCallback, 2>> s_direct = [] {
++    std::unordered_map<OpFn, std::array<AnyCallback, 2>> m;
++#if NW_CI_THREADED
++#define NW_CB(F) std::bit_cast<AnyCallback>(&ThreadedAdapter<CallbackCast(F)>)
++#else
++#define NW_CB(F) AnyCallbackCast(CallbackCast(F))
++#endif
++#define NW_DIRECT_OP(name)                                                                         \
++  m[&Interpreter::name] = {NW_CB((Direct<&Interpreter::name, false>)),                            \
++                           NW_CB((Direct<&Interpreter::name, true>))};
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWDirectOps.inc"
++#undef NW_DIRECT_OP
++#undef NW_CB
++    return m;
++  }();
++  const auto it = s_direct.find(Interpreter::GetInterpreterOp(op.inst));
++  if (it != s_direct.end())
++  {
++    const DirectOps operands{&m_system.GetInterpreter(), op.inst, op.address};
++    WriteRawT(std::bit_cast<TCallback>(it->second[op.canEndBlock ? 1 : 0]), operands);
++    return true;
++  }
++#endif
++  return false;
++}
++
++#if NW_CI_SPECIALIZED
++bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
++{
++  static NWMemCtx s_ctx;
++  s_ctx.mmu = &m_system.GetMMU();
++  s_ctx.memory = &m_system.GetMemory();
++  s_ctx.memchecks = &m_system.GetPowerPC().GetMemChecks();
++  s_ctx.dbat = m_system.GetMMU().GetDBATTable().data();
++  s_ctx.gpfifo = &m_system.GetGPFifo();
++
++  const UGeckoInstruction inst = op.inst;
++  const u32 pc = op.address;
++  auto mem = [&](u8 r) { return MemOp{&s_ctx, r, u8(inst.RA), 0, 0, u32(s32(inst.SIMM_16))}; };
++  auto branch = [&](u32 target, u8 bo, u8 bi, u8 lk) {
++    return BranchOp{&m_system.GetInterpreter(),
++                    Interpreter::GetInterpreterOp(inst),
++                    &m_system.GetPowerPC().GetBranchWatch(),
++                    pc,
++                    target,
++                    inst,
++                    bo,
++                    bi,
++                    lk,
++                    0};
++  };
++
++  switch (inst.OPCD)
++  {
++  case 14:
++  case 15:
++  {
++    const u32 imm = inst.OPCD == 14 ? u32(s32(inst.SIMM_16)) : u32(inst.SIMM_16 << 16);
++    if (inst.RA == 0)
++      WriteT<CallbackCast(Li)>({u8(inst.RD), 0, 0, 0, imm});
++    else
++      WriteT<CallbackCast(AddImm)>({u8(inst.RD), u8(inst.RA), 0, 0, imm});
++    return true;
++  }
++  case 24:
++  case 25:
++  {
++    const u32 imm = inst.OPCD == 24 ? u32(inst.UIMM) : (u32(inst.UIMM) << 16);
++    WriteT<CallbackCast(OrImm)>({u8(inst.RA), u8(inst.RS), 0, 0, imm});
++    return true;
++  }
++  case 21:
++    if (inst.Rc)
++      return false;
++    WriteT<CallbackCast(Rlwinm)>(
++        {u8(inst.RA), u8(inst.RS), u8(inst.SH), 0, MakeRotationMask(inst.MB, inst.ME)});
++    return true;
++  case 11:
++    if (NWDeferCmp(op, 2, u8(inst.CRFD), u8(inst.RA), 0, u32(s32(inst.SIMM_16))))
++      return true;
++    WriteT<CallbackCast(Cmpi)>({0, u8(inst.RA), u8(inst.CRFD), 0, u32(s32(inst.SIMM_16))});
++    return true;
++  case 10:
++    if (NWDeferCmp(op, 3, u8(inst.CRFD), u8(inst.RA), 0, u32(inst.UIMM)))
++      return true;
++    WriteT<CallbackCast(Cmpli)>({0, u8(inst.RA), u8(inst.CRFD), 0, u32(inst.UIMM)});
++    return true;
++  case 31:
++    switch (inst.SUBOP10)
++    {
++    case 444:
++      if (inst.Rc)
++        return false;
++      WriteT<CallbackCast(Or)>({u8(inst.RA), u8(inst.RS), u8(inst.RB), 0, 0});
++      return true;
++    case 266:
++      if (inst.Rc)
++        return false;
++      WriteT<CallbackCast(Add)>({u8(inst.RD), u8(inst.RA), u8(inst.RB), 0, 0});
++      return true;
++    case 0:
++      if (NWDeferCmp(op, 0, u8(inst.CRFD), u8(inst.RA), u8(inst.RB), 0))
++        return true;
++      WriteT<CallbackCast(Cmp)>({0, u8(inst.RA), u8(inst.RB), u8(inst.CRFD), 0});
++      return true;
++    case 32:
++      if (NWDeferCmp(op, 1, u8(inst.CRFD), u8(inst.RA), u8(inst.RB), 0))
++        return true;
++      WriteT<CallbackCast(Cmpl)>({0, u8(inst.RA), u8(inst.RB), u8(inst.CRFD), 0});
++      return true;
++    default:
++      return false;
++    }
++  case 32:
++    WriteT<CallbackCast(LoadInt<u32>)>(mem(u8(inst.RD)));
++    return true;
++  case 34:
++    WriteT<CallbackCast(LoadInt<u8>)>(mem(u8(inst.RD)));
++    return true;
++  case 40:
++    WriteT<CallbackCast(LoadInt<u16>)>(mem(u8(inst.RD)));
++    return true;
++  case 36:
++    WriteT<CallbackCast(StoreInt<u32>)>(mem(u8(inst.RS)));
++    return true;
++  case 38:
++    WriteT<CallbackCast(StoreInt<u8>)>(mem(u8(inst.RS)));
++    return true;
++  case 44:
++    WriteT<CallbackCast(StoreInt<u16>)>(mem(u8(inst.RS)));
++    return true;
++  case 37:
++    WriteT<CallbackCast(Stwu)>(mem(u8(inst.RS)));
++    return true;
++  case 48:
++    WriteT<CallbackCast(Lfs)>(mem(u8(inst.FD)));
++    return true;
++  case 50:
++    WriteT<CallbackCast(Lfd)>(mem(u8(inst.FD)));
++    return true;
++  case 52:
++    WriteT<CallbackCast(Stfs)>(mem(u8(inst.FS)));
++    return true;
++  case 54:
++    WriteT<CallbackCast(Stfd)>(mem(u8(inst.FS)));
++    return true;
++  case 18:
++  {
++    if (!op.canEndBlock)
++      return false;
++    const u32 target = u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : pc);
++    WriteT<CallbackCast(B)>(branch(target, 0, 0, u8(inst.LK)));
++    return true;
++  }
++  case 16:
++  {
++    if (!op.canEndBlock)
++      return false;
++    const u32 target = u32(SignExt16(s16(inst.BD << 2))) + (inst.AA ? 0 : pc);
++#if NW_CI_FUSE_CMPBC
++    if (m_nw_pending_cmp.valid)
++    {
++      const auto& pc_ = m_nw_pending_cmp;
++      const CmpBcOp fused{branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)), pc_.crf, pc_.a,
++                          pc_.b, 0, pc_.imm};
++      switch (pc_.kind)
++      {
++      case 0: WriteT<CallbackCast(CmpBc<0>)>(fused); break;
++      case 1: WriteT<CallbackCast(CmpBc<1>)>(fused); break;
++      case 2: WriteT<CallbackCast(CmpBc<2>)>(fused); break;
++      default: WriteT<CallbackCast(CmpBc<3>)>(fused); break;
++      }
++      m_nw_pending_cmp.valid = false;
++      return true;
++    }
++#endif
++    WriteT<CallbackCast(Bc)>(branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)));
++    return true;
++  }
++  case 19:
++    if (inst.SUBOP10 == 16 && op.canEndBlock)
++    {
++      WriteT<CallbackCast(Bclr)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++      return true;
++    }
++    return false;
++  default:
++    return false;
++  }
++}
++
++bool CachedInterpreter::NWDeferCmp(const PPCAnalyst::CodeOp& op, u8 kind, u8 crf, u8 a, u8 b,
++                                   u32 imm)
++{
++#if NW_CI_FUSE_CMPBC
++  const PPCAnalyst::CodeOp* next = &op + 1;
++  if (js.instructionsLeft == 0 || next->skip || !next->canEndBlock || next->inst.OPCD != 16)
++    return false;
++  if (IsDebuggingEnabled() || IsProfilingEnabled())
++    return false;
++  if (op.canEndBlock || next->address != op.address + 4)
++    return false;
++  if (HLE::TryReplaceFunction(m_ppc_symbol_db, next->address, PowerPC::CoreMode::JIT))
++    return false;
++  m_nw_pending_cmp = {true, kind, crf, a, b, imm};
++  return true;
++#else
++  return false;
++#endif
++}
++#endif
++
++#endif

@@ -1,0 +1,95 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index c225458516..49295bd8bf 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -25,6 +25,9 @@
+ #ifndef OPENVITA_CPU_OPT_NATIVE_FP
+ #define OPENVITA_CPU_OPT_NATIVE_FP 0
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_FLAG_LIVENESS
++#define OPENVITA_CPU_OPT_DIRECT_FLAG_LIVENESS OPENVITA_CPU_OPT_DIRECT_ARM
++#endif
+ #ifndef OPENVITA_CPU_OPT_HOST_FPCR
+ #if defined(__aarch64__) && OPENVITA_CPU_OPT_NATIVE_FP
+ #define OPENVITA_CPU_OPT_HOST_FPCR 1
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index a1d1a43eb9..5a7bba8125 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -227,6 +227,66 @@ struct DirectBuilder {
+     }
+ };
+ 
++#if OPENVITA_CPU_OPT_DIRECT_FLAG_LIVENESS
++void d_drop_dead_flags(std::vector<DirectOp>& ops,const void* const* table) {
++    enum : uint8_t {N=8,Z=4,C=2,V=1,ALL=15};
++    struct Kind{uint16_t id;uint8_t family;uint8_t variant;};
++    static const std::unordered_map<const void*,Kind> kinds=[&]{
++        std::unordered_map<const void*,Kind> m;
++        const auto add=[&](unsigned base,unsigned count,uint8_t family){for(unsigned v=0;v<count;v++)m[table[base+v]]={uint16_t(base+v),family,uint8_t(v)};};
++        for(unsigned b:{TH_D_AND_I,TH_D_ORR_I,TH_D_EOR_I,TH_D_BIC_I,TH_D_ORN_I,TH_D_MOV_I,TH_D_MVN_I})add(b,6,1);
++        for(unsigned b:{TH_D_ADD_I,TH_D_SUB_I,TH_D_RSB_I})add(b,6,2);
++        for(unsigned b:{TH_D_ADC_I,TH_D_SBC_I})add(b,6,3);
++        for(unsigned b:{TH_D_TST_I,TH_D_TEQ_I})add(b,3,4);
++        for(unsigned b:{TH_D_CMP_I,TH_D_CMN_I})add(b,3,5);
++        for(unsigned v=0;v<4;v++){m[table[TH_D_SHR_LSL+v]]={uint16_t(TH_D_SHR_LSL+v),6,0};m[table[TH_D_SHR_LSLS+v]]={uint16_t(TH_D_SHR_LSLS+v),6,1};}
++        m[table[TH_D_MUL]]={uint16_t(TH_D_MUL),7,0};m[table[TH_D_MULS]]={uint16_t(TH_D_MULS),7,1};
++        m[table[TH_D_VMRS_APSR]]={uint16_t(TH_D_VMRS_APSR),8,0};
++        for(unsigned id:{TH_D_ISLAND,TH_D_ISLAND_RET,TH_D_END,TH_D_END_LINK,TH_D_SEAM,TH_D_SEAM_LINK,TH_D_BL,TH_D_BX,TH_D_BLX,TH_D_CBZ,TH_D_SETPC})
++            m[table[id]]={uint16_t(id),9,0};
++        const auto faults=[&](unsigned first,unsigned last){for(unsigned id=first;id<=last;id++)m[table[id]]={uint16_t(id),9,0};};
++        faults(TH_D_LDU8_O,TH_D_VST1LANE);
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++        faults(TH_D_LDU8_O_NL,TH_D_VLDW_A_NL);
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
++        faults(TH_D_LDREX,TH_D_STREXD);
++#endif
++        return m;
++    }();
++    uint8_t live=ALL;
++    for(size_t i=ops.size();i-->0;) {
++        DirectOp& o=ops[i];
++        const auto it=kinds.find(o.h);
++        if(it==kinds.end())continue;
++        const Kind k=it->second;
++        const bool shifted=(k.family<=5&&(k.variant==2||k.variant==5));
++        const uint8_t rrx=shifted&&o.x==4?C:0;
++        const uint8_t pass=shifted&&o.x==0&&o.imm==0?C:0;
++        uint8_t writes=0,maybe=0,reads=rrx;
++        bool sets=false;unsigned plain=k.id;
++        switch(k.family) {
++        case 1:
++            if(k.variant>=3){sets=true;plain=k.id-3;writes=N|Z;
++                if(k.variant==3&&o.x!=2)writes|=C;
++                if(k.variant==5){maybe=C;reads|=pass;}}
++            break;
++        case 2:case 3:
++            if(k.family==3)reads|=C;
++            if(k.variant>=3){sets=true;plain=k.id-3;writes=ALL;}
++            break;
++        case 4: writes=N|Z;if(k.variant==0&&o.x!=2)writes|=C;if(k.variant==2){maybe=C;reads|=pass;}break;
++        case 5: writes=ALL;break;
++        case 6: if(k.variant){sets=true;plain=k.id-4;writes=N|Z;maybe=C;}break;
++        case 7: if(k.variant){sets=true;plain=TH_D_MUL;writes=N|Z;}break;
++        case 8: writes=ALL;break;
++        default: reads=ALL;break;
++        }
++        if(sets&&!((writes|maybe)&live)){o.h=table[plain];writes=0;}
++        live=uint8_t((live&~writes)|reads);
++    }
++}
++#endif
+ bool DirectBuilder::thumb16(const std::string& f,const std::vector<uint32_t>& a) {
+     const bool fl=!in_it;
+     if(f=="thumb16_LSL_imm"||f=="thumb16_LSR_imm"||f=="thumb16_ASR_imm") {
+@@ -1063,6 +1123,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+         if(!b.mark(index)){reject("restart-map");return;}
+ #endif
+     }
++#if OPENVITA_CPU_OPT_DIRECT_FLAG_LIVENESS
++    d_drop_dead_flags(b.ops,table);
++#endif
+     if(b.accesses>direct_log.size()){reject("log-capacity");return;}
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG
+     if(b.accesses)d_drop_log(b.ops,table);

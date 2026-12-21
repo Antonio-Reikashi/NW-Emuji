@@ -1,0 +1,147 @@
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 15c6fa1d90..43fdb3c1f7 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -90,6 +90,9 @@ HostThread* s_host = nullptr;
+ std::mutex s_init_mutex;
+ bool s_initialized = false;
+ bool s_dual_core = true;
++int s_shader_mode = 2;
++bool s_wait_for_shaders = false;
++bool s_smooth_presentation = true;
+ void* s_layer = nullptr;
+ 
+ constexpr const char* kPadIni = R"([GCPad1]
+@@ -134,7 +137,11 @@ void ApplyFixedConfig()
+   Config::SetCurrent(Config::MAIN_ANALYTICS_PERMISSION_ASKED, true);
+   Config::SetCurrent(Config::MAIN_ANALYTICS_ENABLED, false);
+   Config::SetCurrent(Config::GFX_SHOW_FPS, false);
+-  Config::SetCurrent(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, false);
++  Config::SetCurrent(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, s_wait_for_shaders);
++  Config::SetCurrent(Config::GFX_SHADER_COMPILATION_MODE,
++                     static_cast<ShaderCompilationMode>(std::clamp(s_shader_mode, 0, 3)));
++  Config::SetCurrent(Config::GFX_SHADER_CACHE, true);
++  Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
+ }
+ 
+ bool WaitFile(const std::string& path, std::filesystem::file_time_type after, int timeout_ms)
+@@ -390,6 +397,19 @@ void nwd_set_option(int option, int value)
+   case NWD_OPT_DUAL_CORE:
+     s_dual_core = value != 0;
+     break;
++  case NWD_OPT_SHADER_MODE:
++    s_shader_mode = std::clamp(value, 0, 3);
++    Config::SetCurrent(Config::GFX_SHADER_COMPILATION_MODE,
++                       static_cast<ShaderCompilationMode>(s_shader_mode));
++    break;
++  case NWD_OPT_WAIT_FOR_SHADERS:
++    s_wait_for_shaders = value != 0;
++    Config::SetCurrent(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, s_wait_for_shaders);
++    break;
++  case NWD_OPT_SMOOTH_PRESENTATION:
++    s_smooth_presentation = value != 0;
++    Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
++    break;
+   default:
+     break;
+   }
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index d7f6b98dd3..5ded5dd194 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -35,6 +35,9 @@ typedef enum nwd_option : int32_t
+   NWD_OPT_VOLUME = 3,
+   NWD_OPT_SPEED_LIMIT = 4,
+   NWD_OPT_DUAL_CORE = 5,
++  NWD_OPT_SHADER_MODE = 6,
++  NWD_OPT_WAIT_FOR_SHADERS = 7,
++  NWD_OPT_SMOOTH_PRESENTATION = 8,
+ } nwd_option;
+ 
+ typedef struct nwd_disc_info
+diff --git a/Source/Core/VideoCommon/PerformanceMetrics.cpp b/Source/Core/VideoCommon/PerformanceMetrics.cpp
+index 3550c0b295..e4652ba16e 100644
+--- a/Source/Core/VideoCommon/PerformanceMetrics.cpp
++++ b/Source/Core/VideoCommon/PerformanceMetrics.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "VideoCommon/PerformanceMetrics.h"
+ 
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++
+ #include <algorithm>
+ 
+ #include <imgui.h>
+@@ -38,9 +42,40 @@ void PerformanceMetrics::Reset()
+ 
+ std::atomic<unsigned long long> g_nw_frame_count{0}, g_nw_vblank_count{0};
+ 
++extern std::atomic<unsigned long long> g_nw_sync_pipelines, g_nw_sync_pipeline_us;
++std::atomic<unsigned long long> g_nw_vi_cadence[8];
++
+ void PerformanceMetrics::CountFrame()
+ {
+   g_nw_frame_count.fetch_add(1, std::memory_order_relaxed);
++  static const bool nw_hitch = [] {
++    const char* e = getenv("NW_HITCH");
++    return e && e[0] == '1';
++  }();
++  if (nw_hitch)
++  {
++    static unsigned long long last_vi = 0;
++    const unsigned long long vi = g_nw_vblank_count.load();
++    static const unsigned long long cad_lo = getenv("NW_CAD_LO") ? strtoull(getenv("NW_CAD_LO"), nullptr, 10) : 0;
++    static const unsigned long long cad_hi = getenv("NW_CAD_HI") ? strtoull(getenv("NW_CAD_HI"), nullptr, 10) : ~0ull;
++    if (vi >= cad_lo && vi <= cad_hi)
++      g_nw_vi_cadence[std::min<unsigned long long>(vi - last_vi, 7)].fetch_add(1);
++    last_vi = vi;
++    static auto last = std::chrono::steady_clock::now();
++    static unsigned long long last_n = 0, last_us = 0;
++    const auto now = std::chrono::steady_clock::now();
++    const double dt = std::chrono::duration<double, std::milli>(now - last).count();
++    const unsigned long long n = g_nw_sync_pipelines.load(), us = g_nw_sync_pipeline_us.load();
++    if (dt > 50.0)
++    {
++      fprintf(stdout, "NWHITCH frame=%llu dt=%.1fms sync_pipelines=%llu sync_ms=%.1f\n",
++              (unsigned long long)g_nw_frame_count.load(), dt, n - last_n, (us - last_us) / 1000.0);
++      fflush(stdout);
++    }
++    last = now;
++    last_n = n;
++    last_us = us;
++  }
+   m_fps_counter.Count();
+ }
+ 
+diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
+index 2627656d0d..60c828e9e5 100644
+--- a/Source/Core/VideoCommon/ShaderCache.cpp
++++ b/Source/Core/VideoCommon/ShaderCache.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "VideoCommon/ShaderCache.h"
+ 
++#include <atomic>
++#include <chrono>
++std::atomic<unsigned long long> g_nw_sync_pipelines{0}, g_nw_sync_pipeline_us{0};
++
+ #include <utility>
+ 
+ #include <fmt/format.h>
+@@ -128,9 +132,14 @@ const AbstractPipeline* ShaderCache::GetPipelineForUid(const GXPipelineUid& uid)
+ 
+   const bool exists_in_cache = it != m_gx_pipeline_cache.end();
+   std::unique_ptr<AbstractPipeline> pipeline;
++  const auto nw_start = std::chrono::steady_clock::now();
+   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
+   if (pipeline_config)
+     pipeline = g_gfx->CreatePipeline(*pipeline_config);
++  g_nw_sync_pipelines.fetch_add(1, std::memory_order_relaxed);
++  g_nw_sync_pipeline_us.fetch_add(
++      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - nw_start).count(),
++      std::memory_order_relaxed);
+   if (g_ActiveConfig.bShaderCache && !exists_in_cache)
+     AppendGXPipelineUID(uid);
+   return InsertGXPipeline(uid, std::move(pipeline));

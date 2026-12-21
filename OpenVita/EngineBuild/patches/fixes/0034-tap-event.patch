@@ -1,0 +1,16 @@
+diff --git a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+index 6aa263e8cd..4b3c6eccd0 100644
+--- a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
++++ b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+@@ -323,9 +323,9 @@ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+             rec.tap_count = repeat ? rec.tap_count + 1 : 1;
+             rec.last_tap_time = time;
+             rec.last_tap_pos = e.currentPosition;
+-            auto &out = push_event(state, rec, 0, SCE_SYSTEM_GESTURE_TOUCH_STATE_END, time);
++            auto &out = push_event(state, rec, uint32_t(e.primitiveID) + 1, SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, time);
+             out.property.tap.primitiveID = e.primitiveID;
+-            out.property.tap.position = e.currentPosition;
++            out.property.tap.position = e.pressedPosition;
+             out.property.tap.tappedCount = rec.tap_count;
+         }
+         break;

@@ -1,0 +1,107 @@
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 396f39f86e..e225fc39b0 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -36,7 +36,9 @@
+     {
+         const DirectTraceSeam* sl=reinterpret_cast<const DirectTraceSeam*>(dop+1);
+         d_seam=dop;
++#if OPENVITA_CPU_DIRECT_SELFCHECK
+         direct_log_used=size_t(LG-direct_log.data());
++#endif
+ #if !OPENVITA_CPU_OMIT_PUBLIC_IR_COUNTER
+         executed_ir+=sl->ir_ops;
+ #endif
+@@ -64,7 +66,9 @@
+         d_seam=nullptr;
+     d_end_common:
+ #endif
++#if OPENVITA_CPU_DIRECT_SELFCHECK
+         direct_log_used=size_t(LG-direct_log.data());
++#endif
+         d_eh=
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             d_seam?nullptr:
+@@ -140,7 +144,7 @@
+                 const DirectOp* follow=d_seam+5;d_seam=nullptr;d_sl=nullptr;
+                 if(link==sm->edge&&tr->generation==private_generation&&tr->frame==reinterpret_cast<uintptr_t>(scratch.data())&&tr->aux==memo_aux&&
+                    !(sm->next_uses_fp&&(state.fpscr&0x00009f00u))&&th_condition(sm->next_condition,DCP)&&scratch.size()>=sm->next_ops) {
+-                    ++private_cache_hits;chain->last_link=nullptr;
++                    chain->last_link=nullptr;
+                     chain->input=input=static_cast<const PrivateExecutable*>(sm->next);pp=&input->payload;
+                     dop=follow;
+ #if OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE || OPENVITA_CPU_DIRECT_SELFCHECK
+@@ -197,7 +201,7 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             if(trace_head)trace_record(input,link,next);
+ #endif
+-            ++private_cache_hits;chain->last_link=nullptr;
++            chain->last_link=nullptr;
+             chain->input=input=next;pp=&next->payload;
+             goto d_block;
+         d_exit_memo:
+@@ -208,7 +212,7 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             if(trace_head)trace_record(input,link,next);
+ #endif
+-            ++private_cache_hits;chain->last_link=nullptr;
++            chain->last_link=nullptr;
+             chain->input=input=next;pp=&next->payload;
+             D_FAST_ENTER(d_sl);
+         }
+@@ -219,7 +223,9 @@
+         d_seam=nullptr;
+     d_end_common:
+ #endif
++#if OPENVITA_CPU_DIRECT_SELFCHECK
+         direct_log_used=size_t(LG-direct_log.data());
++#endif
+ #if !OPENVITA_CPU_OMIT_PUBLIC_IR_COUNTER
+         executed_ir+=pp->ops.size();
+ #endif
+@@ -268,7 +274,7 @@
+                 const DirectOp* follow=d_seam+5;d_seam=nullptr;
+                 if(link==sm->edge&&tr->generation==private_generation&&tr->frame==reinterpret_cast<uintptr_t>(scratch.data())&&tr->aux==memo_aux&&
+                    !(sm->next_uses_fp&&(state.fpscr&0x00009f00u))&&th_condition(sm->next_condition,DCP)&&scratch.size()>=sm->next_ops) {
+-                    ++private_cache_hits;chain->last_link=nullptr;
++                    chain->last_link=nullptr;
+                     chain->input=input=static_cast<const PrivateExecutable*>(sm->next);pp=&input->payload;
+                     dop=follow;
+ #if OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE || OPENVITA_CPU_DIRECT_SELFCHECK
+@@ -300,7 +306,7 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             if(trace_head)trace_record(input,link,next);
+ #endif
+-            ++private_cache_hits;chain->last_link=nullptr;
++            chain->last_link=nullptr;
+             chain->input=input=next;pp=&np;
+             goto d_block;
+         }
+@@ -312,7 +318,9 @@
+ #if OPENVITA_CPU_OPT_DIRECT_ENDLINK && OPENVITA_CPU_OPT_TERMINAL_LINK && OPENVITA_CPU_OPT_BLOCK_LINK
+     L_D_END_LINK:{
+         DirectLinkSlot* sl=reinterpret_cast<DirectLinkSlot*>(const_cast<DirectOp*>(dop+1));
++#if OPENVITA_CPU_DIRECT_SELFCHECK
+         direct_log_used=size_t(LG-direct_log.data());
++#endif
+ #if !OPENVITA_CPU_OMIT_PUBLIC_IR_COUNTER
+         executed_ir+=sl->ir_ops;
+ #endif
+@@ -341,7 +349,7 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             if(trace_head)trace_record(input,link,next);
+ #endif
+-            ++private_cache_hits;chain->last_link=nullptr;
++            chain->last_link=nullptr;
+             chain->input=input=next;pp=&next->payload;
+             D_FAST_ENTER(reinterpret_cast<const DirectLinkEntry*>(dop+5));
+ #endif
+@@ -372,7 +380,7 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+         if(trace_head)trace_record(input,link,next);
+ #endif
+-        ++private_cache_hits;chain->last_link=nullptr;
++        chain->last_link=nullptr;
+         chain->input=input=next;pp=&next->payload;
+         goto d_block;
+     }

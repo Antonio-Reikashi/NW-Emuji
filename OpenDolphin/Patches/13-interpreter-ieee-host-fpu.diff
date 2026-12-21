@@ -1,0 +1,98 @@
+diff --git a/Source/Core/Common/ArmFPURoundMode.cpp b/Source/Core/Common/ArmFPURoundMode.cpp
+index d24cecf3a7..ffb99e3925 100644
+--- a/Source/Core/Common/ArmFPURoundMode.cpp
++++ b/Source/Core/Common/ArmFPURoundMode.cpp
+@@ -49,9 +49,10 @@ void SetSIMDMode(RoundMode rounding_mode, bool non_ieee_mode)
+   // "non-IEEE mode". Unfortunately, FEAT_AFP didn't exist until 2020, so we can't count on setting
+   // AH actually doing anything. But flushing both inputs and outputs seems to cause less problems
+   // than flushing nothing, so let's just set FZ and AH and roll with whatever behavior we get.
+-  const u32 flush_to_zero_bits = (non_ieee_mode ? FZ | AH : 0);
++  const bool host_non_ieee = non_ieee_mode && !g_software_non_ieee;
++  const u32 flush_to_zero_bits = (host_non_ieee ? FZ | AH : 0);
+   static bool afp_warning_shown = false;
+-  if (!afp_warning_shown && !cpu_info.bAFP && non_ieee_mode)
++  if (!afp_warning_shown && !cpu_info.bAFP && host_non_ieee)
+   {
+     afp_warning_shown = true;
+     WARN_LOG_FMT(POWERPC,
+diff --git a/Source/Core/Common/FPURoundMode.h b/Source/Core/Common/FPURoundMode.h
+index 3eb5d2fad2..1fbadb117b 100644
+--- a/Source/Core/Common/FPURoundMode.h
++++ b/Source/Core/Common/FPURoundMode.h
+@@ -17,6 +17,16 @@ enum RoundMode : u32
+ 
+ void SetSIMDMode(RoundMode rounding_mode, bool non_ieee_mode);
+ 
++inline bool g_software_non_ieee = false;
++inline void SetSoftwareNonIEEE(bool enabled)
++{
++  g_software_non_ieee = enabled;
++}
++inline bool IsSoftwareNonIEEE()
++{
++  return g_software_non_ieee;
++}
++
+ /*
+  * There are two different flavors of float to int conversion:
+  * _mm_cvtps_epi32() and _mm_cvttps_epi32().
+diff --git a/Source/Core/Core/PowerPC/Interpreter/Interpreter_FPUtils.h b/Source/Core/Core/PowerPC/Interpreter/Interpreter_FPUtils.h
+index d01087fe1d..69003a5f8e 100644
+--- a/Source/Core/Core/PowerPC/Interpreter/Interpreter_FPUtils.h
++++ b/Source/Core/Core/PowerPC/Interpreter/Interpreter_FPUtils.h
+@@ -9,6 +9,7 @@
+ 
+ #include "Common/CPUDetect.h"
+ #include "Common/CommonTypes.h"
++#include "Common/FPURoundMode.h"
+ #include "Common/FloatUtils.h"
+ #include "Core/PowerPC/Gekko.h"
+ #include "Core/PowerPC/Interpreter/ExceptionUtils.h"
+@@ -72,7 +73,7 @@ inline float ForceSingle(const UReg_FPSCR& fpscr, double value)
+   // Emulate standard conversion to single precision.
+ 
+   float x = static_cast<float>(value);
+-  if (!cpu_info.bFlushToZero && fpscr.NI)
++  if ((!cpu_info.bFlushToZero || Common::FPU::IsSoftwareNonIEEE()) && fpscr.NI)
+   {
+     x = Common::FlushToZero(x);
+   }
+@@ -81,7 +82,7 @@ inline float ForceSingle(const UReg_FPSCR& fpscr, double value)
+ 
+ inline double ForceDouble(const UReg_FPSCR& fpscr, double d)
+ {
+-  if (!cpu_info.bFlushToZero && fpscr.NI)
++  if ((!cpu_info.bFlushToZero || Common::FPU::IsSoftwareNonIEEE()) && fpscr.NI)
+   {
+     d = Common::FlushToZero(d);
+   }
+diff --git a/Source/Core/Core/PowerPC/PowerPC.cpp b/Source/Core/Core/PowerPC/PowerPC.cpp
+index 194aa743ff..a87d345f0e 100644
+--- a/Source/Core/Core/PowerPC/PowerPC.cpp
++++ b/Source/Core/Core/PowerPC/PowerPC.cpp
+@@ -205,6 +205,7 @@ void PowerPCManager::InitializeCPUCore(CPUCore cpu_core)
+   auto& interpreter = m_system.GetInterpreter();
+   interpreter.Init();
+ 
++  CPUCore used_core = cpu_core;
+   switch (cpu_core)
+   {
+   case CPUCore::Interpreter:
+@@ -217,12 +218,16 @@ void PowerPCManager::InitializeCPUCore(CPUCore cpu_core)
+     {
+       WARN_LOG_FMT(POWERPC, "CPU core {} not available. Falling back to default.",
+                    static_cast<int>(cpu_core));
+-      m_cpu_core_base = m_system.GetJitInterface().InitJitCore(DefaultCPUCore());
++      used_core = DefaultCPUCore();
++      m_cpu_core_base = m_system.GetJitInterface().InitJitCore(used_core);
+     }
+     break;
+   }
+ 
+   m_mode = m_cpu_core_base == &interpreter ? CoreMode::Interpreter : CoreMode::JIT;
++
++  Common::FPU::SetSoftwareNonIEEE(m_mode == CoreMode::Interpreter ||
++                                  used_core == CPUCore::CachedInterpreter);
+ }
+ 
+ std::span<const CPUCore> AvailableCPUCores()

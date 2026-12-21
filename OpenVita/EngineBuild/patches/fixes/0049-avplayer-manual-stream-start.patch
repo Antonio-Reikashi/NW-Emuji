@@ -1,0 +1,100 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index b77ab7c471..307c47aecc 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -267,6 +267,8 @@ struct PlayerState {
+     float last_video_aspect_ratio = 0.0f;
+     DecoderSize avc_coded_size{};
+     float avc_pixel_aspect = -1.0f;
++    bool auto_start = true;
++    bool awaiting_start = false;
+     bool looping = false;
+     bool decoded_frame = false;
+     bool input_eof = false;
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 6359fe0284..5c50e0e347 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -163,7 +163,8 @@ void PlayerState::free_video() {
+     audio_stream_id = video_stream_id = -1;
+     video_language = audio_language = undetermined_language;
+     audio_finished = video_finished = true;
+-    audio_enabled = video_enabled = true;
++    audio_enabled = video_enabled = auto_start;
++    awaiting_start = !auto_start;
+     looping = false;
+     decoded_frame = false;
+     input_eof = false;
+@@ -201,6 +202,7 @@ void PlayerState::finish_source() {
+         if (!video_playing.empty()) {
+             audio_enabled = audio;
+             video_enabled = video;
++            awaiting_start = false;
+             looping = true;
+             return;
+         }
+@@ -294,7 +296,7 @@ int PlayerState::send_next_packet(int32_t stream_id) {
+ }
+ 
+ bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
+-    while (!video_playing.empty()) {
++    while (!video_playing.empty() && !awaiting_start) {
+         auto *decoder = audio ? audio_context : video_context;
+         bool &finished = audio ? audio_finished : video_finished;
+         if (!decoder || finished || !(audio ? audio_enabled : video_enabled))
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 271fd7bfc8..047815ae8c 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -123,7 +123,8 @@ struct SceAvPlayerInfo {
+     DebugLevel debug_level;
+     uint32_t base_priority;
+     int32_t frame_buffer_count;
+-    int32_t auto_start;
++    uint8_t auto_start;
++    uint8_t reserved[3];
+     uint32_t unknown0;
+ };
+ 
+@@ -342,10 +343,8 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+         if (!lock || !player_info->player.queue(file_path.string(), std::move(temporary)))
+             return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     }
+-    run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_BUFFERING, 0, Ptr<void>(0)); // may be important for sound
+-    if (!state->find(player_handle))
+-        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_READY, 0, Ptr<void>(0));
++    const auto event = player_info->player.auto_start ? SCE_AVPLAYER_STATE_PLAY : SCE_AVPLAYER_STATE_READY;
++    run_event_callback(emuenv, *thread, player_info, event, 0, Ptr<void>(0));
+     return 0;
+ }
+ 
+@@ -541,6 +540,7 @@ EXPORT(SceUID, sceAvPlayerInit, SceAvPlayerInfo *info) {
+     SceUID player_handle = emuenv.kernel.get_next_uid();
+     PlayerPtr player = std::make_shared<PlayerInfoState>();
+ 
++    player->player.auto_start = info->auto_start != 0;
+     player->last_frame_time = current_time();
+     player->memory_allocator = info->memory_allocator;
+     player->file_manager = info->file_manager;
+@@ -560,7 +560,7 @@ EXPORT(bool, sceAvPlayerIsActive, SceUID player_handle) {
+     const auto player_info = state->find(player_handle);
+     auto lock = lock_player(player_info);
+ 
+-    return lock && !player_info->player.video_playing.empty();
++    return lock && !player_info->player.awaiting_start && !player_info->player.video_playing.empty();
+ }
+ 
+ EXPORT(int, sceAvPlayerJumpToTime) {
+@@ -625,6 +625,11 @@ EXPORT(int, sceAvPlayerStart, SceUID player_handle) {
+     if (player_info->player.video_playing.empty() && !player_info->player.videos_queue.empty()) {
+         player_info->player.pop_video();
+     }
++    auto &player = player_info->player;
++    if (player.video_playing.empty() || (!(player.video_enabled && player.has_video_track())
++            && !(player.audio_enabled && player.has_audio_track())))
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++    player.awaiting_start = false;
+     lock.unlock();
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_PLAY, 0, Ptr<void>(0));

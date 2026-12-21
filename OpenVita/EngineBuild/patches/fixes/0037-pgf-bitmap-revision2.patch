@@ -1,0 +1,183 @@
+diff --git a/vita3k/modules/ScePgf/pgf_bitmap.h b/vita3k/modules/ScePgf/pgf_bitmap.h
+new file mode 100644
+index 0000000000..a10f474fcb
+--- /dev/null
++++ b/vita3k/modules/ScePgf/pgf_bitmap.h
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// Portions Copyright (C) 2012- PPSSPP Project
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++namespace pgf {
++struct Metrics {
++    int32_t width, height, ascender, descender, left_x, base_y, center_x, top_y, advance_x, advance_y;
++    uint16_t max_width, max_height;
++    uint32_t char_count, shadow_count;
++    uint8_t bpp;
++    uint32_t first_code;
++};
++struct Glyph {
++    int width{}, height{}, left{}, top{};
++    int32_t dimension[2]{}, bearing_x[2]{}, bearing_y[2]{}, advance[2]{};
++    uint16_t shadow_id{}, shadow_flags{};
++    std::vector<uint8_t> coverage;
++};
++
++class Face {
++    std::vector<uint8_t> data;
++    size_t map{}, pointers{}, records{};
++    std::array<size_t, 4> tables{};
++    uint32_t map_count{}, glyph_count{};
++    unsigned map_bits{}, ptr_bits{};
++    Metrics info{};
++
++    static uint32_t bits(const uint8_t *p, size_t pos, unsigned count) {
++        uint32_t result = 0;
++        for (unsigned done = 0; done < count;) {
++            const unsigned shift = pos % 8;
++            const unsigned take = std::min(count - done, 8 - shift);
++            result |= uint32_t((p[pos / 8] >> shift) & ((1u << take) - 1)) << done;
++            done += take;
++            pos += take;
++        }
++        return result;
++    }
++    static uint32_t table_entry(const uint8_t *p, unsigned width, uint32_t index) {
++        return bits(p, size_t(index) * width, width);
++    }
++    static uint32_t le(const uint8_t *p) {
++        return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
++    }
++    static uint16_t le16(const uint8_t *p) { return uint16_t(p[0] | p[1] << 8); }
++
++    bool parse() {
++        if (data.size() < 392)
++            return false;
++        const auto *p = data.data();
++        if (std::memcmp(p + 4, "PGF0", 4) || le16(p + 2) != 392 ||
++            le(p + 8) != 2 || le(p + 12) != 6 || p[34] != 4)
++            return false;
++        map_count = le(p + 16);
++        glyph_count = le(p + 20);
++        map_bits = le(p + 24);
++        ptr_bits = le(p + 28);
++        const uint32_t shadow_count = le(p + 364), shadow_width = le(p + 368);
++        if (!glyph_count || glyph_count > 65536 || !map_count || map_count > 65536 ||
++            !map_bits || map_bits > 32 || !ptr_bits || ptr_bits > 32 ||
++            shadow_count > 65536 || shadow_width > 32 || (shadow_count && !shadow_width))
++            return false;
++        const auto packed_size = [](uint32_t count, unsigned width) -> size_t {
++            return ((size_t(count) * width + 31) / 32) * 4;
++        };
++        size_t cursor = 392;
++        for (size_t i = 0; i < tables.size(); ++i) {
++            tables[i] = cursor;
++            cursor += 8u * p[258 + i];
++        }
++        map = cursor + packed_size(shadow_count, shadow_width);
++        pointers = map + packed_size(map_count, map_bits);
++        records = pointers + packed_size(glyph_count, ptr_bits);
++        if (records >= data.size())
++            return false;
++        for (uint32_t i = 0; i < glyph_count; ++i) {
++            const uint64_t relative = uint64_t(table_entry(p + pointers, ptr_bits, i)) * 4;
++            if (relative + 2 > data.size() - records)
++                return false;
++            const size_t start = records + size_t(relative);
++            const unsigned length = le16(p + start) & 0x3fff;
++            if (length < 8 || length > data.size() - start)
++                return false;
++        }
++        info = { int32_t(le(p + 244)), int32_t(le(p + 248)), int32_t(le(p + 212)), int32_t(le(p + 216)),
++            int32_t(le(p + 220)), int32_t(le(p + 224)), int32_t(le(p + 228)), int32_t(le(p + 232)),
++            int32_t(le(p + 236)), int32_t(le(p + 240)), le16(p + 252), le16(p + 254),
++            glyph_count, shadow_count, p[34], le16(p + 182) };
++        return true;
++    }
++public:
++    bool open(std::vector<uint8_t> bytes) {
++        Face candidate;
++        candidate.data = std::move(bytes);
++        if (!candidate.parse())
++            return false;
++        *this = std::move(candidate);
++        return true;
++    }
++    Metrics metrics() const { return info; }
++
++    bool glyph(uint32_t code, Glyph &out, bool pixels) const {
++        if (code < info.first_code || code - info.first_code >= map_count)
++            return false;
++        const uint32_t index = table_entry(data.data() + map, map_bits, code - info.first_code);
++        if (index >= glyph_count)
++            return false;
++        const uint8_t *record = data.data() + records +
++            size_t(table_entry(data.data() + pointers, ptr_bits, index)) * 4;
++        const size_t limit = (le16(record) & 0x3fff) * 8;
++        size_t pos = 14;
++        auto get = [&](unsigned count) {
++            const uint32_t val = bits(record, pos, count);
++            pos += count;
++            return val;
++        };
++        Glyph g;
++        g.width = get(7);
++        g.height = get(7);
++        const auto signed7 = [](int v) { return v < 64 ? v : v - 128; };
++        g.left = signed7(get(7));
++        g.top = signed7(get(7));
++        const unsigned flags = get(6);
++        const unsigned major = get(2), minor = get(2), rest = get(3);
++        g.shadow_flags = (major << 5) | (minor << 3) | rest;
++        g.shadow_id = get(9);
++        int32_t *metrics[] = { g.dimension, g.bearing_x, g.bearing_y, g.advance };
++        for (size_t i = 0; i < 4; ++i) {
++            if (flags & (4u << i)) {
++                if (pos + 8 > limit)
++                    return false;
++                const unsigned n = get(8);
++                if (n >= data[258 + i])
++                    return false;
++                const uint8_t *entry = data.data() + tables[i] + 8 * n;
++                metrics[i][0] = int32_t(le(entry));
++                metrics[i][1] = int32_t(le(entry + 4));
++            } else {
++                if (pos + 64 > limit)
++                    return false;
++                metrics[i][0] = int32_t(get(32));
++                metrics[i][1] = int32_t(get(32));
++            }
++        }
++        if (pixels && g.width && g.height) {
++            const unsigned order = flags & 3;
++            if (order != 1 && order != 2)
++                return false;
++            const int count = g.width * g.height;
++            g.coverage.resize(count);
++            for (int i = 0; i < count;) {
++                if (pos + 4 > limit)
++                    return false;
++                const unsigned run = get(4);
++                const int length = run < 8 ? run + 1 : 16 - run;
++                if (length > count - i || pos + (run < 8 ? 4u : 4u * length) > limit)
++                    return false;
++                const unsigned fill = run < 8 ? get(4) : 0;
++                for (int j = 0; j < length; ++j, ++i) {
++                    const int dest = order == 1 ? i : (i % g.height) * g.width + i / g.height;
++                    g.coverage[dest] = static_cast<uint8_t>(run < 8 ? fill : get(4));
++                }
++            }
++        }
++        out = std::move(g);
++        return true;
++    }
++};
++}

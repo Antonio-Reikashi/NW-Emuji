@@ -1,0 +1,8 @@
+LZMA SDK
+SPDX-License-Identifier: LicenseRef-Public-Domain
+Igor Pavlov
+https://www.7-zip.org/sdk.html
+
+----- OpenPlayer/Vendor/ppsspp/ext/lzma-sdk/LzmaDec.c (notice at the top of the file) -----
+/* LzmaDec.c -- LZMA Decoder
+2023-04-07 : Igor Pavlov : Public domain */

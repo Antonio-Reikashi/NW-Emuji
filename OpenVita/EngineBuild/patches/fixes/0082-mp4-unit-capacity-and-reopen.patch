@@ -1,0 +1,91 @@
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+index 8567635bd8..82011cef23 100644
+--- a/vita3k/modules/SceMp4/title_mp4.inc
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -12,6 +12,7 @@
+ #include <map>
+ #include <mem/functions.h>
+ #include <mutex>
++#include <utility>
+ #include <util/log.h>
+ 
+ namespace title_mp4 {
+@@ -71,7 +72,7 @@ struct Movie {
+     MemState &mem;
+     Address buffer = 0;
+     uint32_t capacity = 0;
+-    bool started = false, closed = false, current = false;
++    bool started = false, closed = false, current = false, oversized_logged = false;
+ 
+     explicit Movie(MemState &mem)
+         : mem(mem) {}
+@@ -155,6 +156,12 @@ bool get_path(MemState &mem, Address address, std::string &path) {
+     }
+     return false;
+ }
++uint32_t known_capacity(const Movie &movie) {
++    const auto *stream = movie.reader ? movie.reader->stream(movie.unit.stream) : nullptr;
++    if (stream && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && movie.read_span)
++        return *movie.read_span;
++    return movie.capacity;
++}
+ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a, Address b, Address c, Address d) {
+     if (nid == open_file_nid) {
+         if (!d || d > UINT32_MAX - 0x3c0 || !is_valid_addr_len(env.mem, d, 0x3c4))
+@@ -177,9 +184,30 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+         if (movie->enabled.empty())
+             return 0;
+         const Address handle = d + 0x3c0;
++        std::shared_ptr<Movie> previous;
++        {
++            const std::lock_guard lock(registry.guard);
++            if (const auto it = registry.movies.find(handle); it != registry.movies.end())
++                previous = it->second;
++        }
++        std::unique_lock<std::mutex> previous_lock;
++        if (previous) {
++            previous_lock = std::unique_lock(previous->guard);
++            if (!previous->closed)
++                return 0;
++            movie->buffer = std::exchange(previous->buffer, 0);
++            movie->capacity = std::exchange(previous->capacity, 0);
++        }
+         const std::lock_guard lock(registry.guard);
+-        if (!registry.movies.emplace(handle, movie).second)
++        const auto it = registry.movies.find(handle);
++        if (it != registry.movies.end() && it->second != previous) {
++            if (previous) {
++                previous->buffer = std::exchange(movie->buffer, 0);
++                previous->capacity = std::exchange(movie->capacity, 0);
++            }
+             return 0;
++        }
++        registry.movies.insert_or_assign(handle, movie);
+         LOG_INFO("SceMp4 HLE opened {} with {} tracks", movie->path, movie->enabled.size());
+         return handle;
+     }
+@@ -286,12 +314,22 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+         movie->current = true;
+         return 0;
+     }
+-    case data_nid:
+-        if (!movie->current || !is_valid_addr_len(env.mem, b, movie->unit.bytes.size()))
++    case data_nid: {
++        if (!movie->current)
++            return SCE_ERROR_ERRNO_EINVAL;
++        const auto bytes = movie->unit.bytes.size();
++        if (bytes > known_capacity(*movie)) {
++            if (!std::exchange(movie->oversized_logged, true))
++                LOG_ERROR("SceMp4 HLE unit of {} bytes in {} exceeds the {} bytes the guest can expect",
++                    bytes, movie->path, known_capacity(*movie));
++            return SCE_ERROR_ERRNO_ENOMEM;
++        }
++        if (!is_valid_addr_len(env.mem, b, static_cast<uint32_t>(bytes)))
+             return SCE_ERROR_ERRNO_EINVAL;
+         memcpy(Ptr<uint8_t>(b).get(env.mem), movie->unit.bytes.data(), movie->unit.bytes.size());
+         ++movie->delivered;
+         return 0;
++    }
+     case reset_nid:
+         movie->started = false;
+         return movie->rewind(env) ? 0 : SCE_ERROR_ERRNO_EIO;

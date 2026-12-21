@@ -1,0 +1,52 @@
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index cfb63c3d4d..9e8ad8c433 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -326,7 +326,9 @@ else()
+ endif()
+ 
+ # OpenSSL
+-if (USE_SYSTEM_OPENSSL)
++if (NW_DECRYPTED_ONLY)
++    set(OPENSSL_LIBRARIES "")
++elseif (USE_SYSTEM_OPENSSL)
+     find_package(OpenSSL 1.1)
+     set(OPENSSL_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
+ else()
+@@ -367,8 +369,10 @@ else()
+     target_include_directories(httplib INTERFACE ./httplib)
+     target_disable_warnings(httplib)
+ endif()
+-target_compile_options(httplib INTERFACE -DCPPHTTPLIB_OPENSSL_SUPPORT)
+-target_link_libraries(httplib INTERFACE ${OPENSSL_LIBRARIES})
++if (NOT NW_DECRYPTED_ONLY)
++    target_compile_options(httplib INTERFACE -DCPPHTTPLIB_OPENSSL_SUPPORT)
++    target_link_libraries(httplib INTERFACE ${OPENSSL_LIBRARIES})
++endif()
+ 
+ if (UNIX AND NOT APPLE)
+     add_subdirectory(gamemode EXCLUDE_FROM_ALL)
+diff --git a/src/core/hle/service/http/http_c.cpp b/src/core/hle/service/http/http_c.cpp
+index 08d98ad5dd..9a1a0d4e78 100644
+--- a/src/core/hle/service/http/http_c.cpp
++++ b/src/core/hle/service/http/http_c.cpp
+@@ -497,6 +497,11 @@ void Context::MakeRequestNonSSL(httplib::Request& request, const Common::URLInfo
+ 
+ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& url_info,
+                              std::vector<Context::RequestHeader>& pending_headers) {
++#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
++    LOG_ERROR(Service_HTTP, "HTTPS is not available in this build");
++    state = RequestState::Completed;
++    FinishTransfer();
++#else
+     httplib::Error error{-1};
+     X509* cert = nullptr;
+     EVP_PKEY* key = nullptr;
+@@ -553,6 +558,7 @@ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& u
+     }
+ 
+     FinishTransfer();
++#endif // CPPHTTPLIB_OPENSSL_SUPPORT
+ }
+ 
+ bool Context::ContentProvider(size_t offset, size_t length, httplib::DataSink& sink) {

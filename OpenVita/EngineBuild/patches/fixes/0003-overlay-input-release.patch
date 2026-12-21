@@ -1,0 +1,103 @@
+diff --git a/vita3k/ctrl/include/ctrl/state.h b/vita3k/ctrl/include/ctrl/state.h
+index 4f2e3a177b..c86b252797 100644
+--- a/vita3k/ctrl/include/ctrl/state.h
++++ b/vita3k/ctrl/include/ctrl/state.h
+@@ -76,6 +76,8 @@ struct CtrlState {
+     VirtualKeyboardState keyboard_state;
+ 
+     std::atomic<bool> overlay_input_intercepted{ false };
++    bool overlay_release_pending[5] = {};
++    SceUInt32 overlay_held_buttons[5] = {};
+ 
+     struct OverlayMouseState {
+         std::atomic<float> x{ 0.f };
+@@ -94,6 +96,8 @@ struct CtrlState {
+         std::fill_n(last_vcount, 5, 0);
+         keyboard_state = {};
+         overlay_input_intercepted.store(false, std::memory_order_relaxed);
++        std::fill_n(overlay_release_pending, 5, false);
++        std::fill_n(overlay_held_buttons, 5, 0u);
+         overlay_mouse.x.store(0.f, std::memory_order_relaxed);
+         overlay_mouse.y.store(0.f, std::memory_order_relaxed);
+         overlay_mouse.pressed.store(false, std::memory_order_relaxed);
+diff --git a/vita3k/ctrl/src/ctrl.cpp b/vita3k/ctrl/src/ctrl.cpp
+index 06e549d1d5..c91e03a1e6 100644
+--- a/vita3k/ctrl/src/ctrl.cpp
++++ b/vita3k/ctrl/src/ctrl.cpp
+@@ -333,6 +333,8 @@ static void retrieve_ctrl_data(EmuEnvState &emuenv, int port, bool is_v2, bool n
+     };
+ 
+     if (state.overlay_input_intercepted.load(std::memory_order_relaxed) || emuenv.drop_inputs) {
++        if (state.overlay_input_intercepted.load(std::memory_order_relaxed))
++            std::fill_n(state.overlay_release_pending, 5, true);
+         reset_axes();
+         return;
+     }
+@@ -355,6 +357,15 @@ static void retrieve_ctrl_data(EmuEnvState &emuenv, int port, bool is_v2, bool n
+         }
+     }
+ 
++    if (port < 5) {
++        if (state.overlay_release_pending[port]) {
++            state.overlay_release_pending[port] = false;
++            state.overlay_held_buttons[port] = buttons;
++        }
++        state.overlay_held_buttons[port] &= buttons;
++        buttons &= ~state.overlay_held_buttons[port];
++    }
++
+     reset_axes();
+ }
+ 
+diff --git a/vita3k/touch/include/touch/state.h b/vita3k/touch/include/touch/state.h
+index 5128860a7d..1eb0031bc1 100644
+--- a/vita3k/touch/include/touch/state.h
++++ b/vita3k/touch/include/touch/state.h
+@@ -27,6 +27,7 @@ struct TouchState {
+     int next_touch_id = 1;
+     uint64_t last_vcount[2] = { 0, 0 };
+     bool force_touch_enabled[2] = { false, false };
++    bool overlay_release_pending[2] = { false, false };
+     bool pinch_modifier_enabled = false;
+     float pinch_velocity = 0.f;
+     bool old_pinch_behavior = false;
+@@ -43,6 +44,7 @@ struct TouchState {
+         mouse_button_right = false;
+         renderer_focused = false;
+         touchscreen_port = SCE_TOUCH_PORT_FRONT;
++        overlay_release_pending[0] = overlay_release_pending[1] = false;
+         std::fill_n(touch_buffers[0], MAX_TOUCH_BUFFER_SAVED * 2, SceTouchData{});
+         touch_buffer_idx = 0;
+         is_touchpad = false;
+diff --git a/vita3k/touch/src/touch.cpp b/vita3k/touch/src/touch.cpp
+index c0f7a36560..30cd69cd13 100644
+--- a/vita3k/touch/src/touch.cpp
++++ b/vita3k/touch/src/touch.cpp
+@@ -314,8 +314,11 @@ int toggle_touchscreen(TouchState &state) {
+ int touch_get(const SceUID thread_id, EmuEnvState &emuenv, const SceUInt32 &port, SceTouchData *pData, SceUInt32 nBufs, bool is_peek) {
+     memset(pData, 0, sizeof(SceTouchData) * nBufs);
+     // vitasdk says sceTouchGet/Peek should return 1 thru nBufs or < 0 on error
+-    if (emuenv.drop_inputs || emuenv.ctrl.overlay_input_intercepted.load(std::memory_order_relaxed))
++    if (emuenv.drop_inputs || emuenv.ctrl.overlay_input_intercepted.load(std::memory_order_relaxed)) {
++        if (!emuenv.drop_inputs && port < 2)
++            emuenv.touch.overlay_release_pending[port] = true;
+         return 1;
++    }
+ 
+     const int port_idx = static_cast<int>(port);
+ 
+@@ -346,8 +349,14 @@ int touch_get(const SceUID thread_id, EmuEnvState &emuenv, const SceUInt32 &port
+         // give the oldest buffer first
+         corr_buffer_idx = (emuenv.touch.touch_buffer_idx - nb_returned_data + 1 + MAX_TOUCH_BUFFER_SAVED) % MAX_TOUCH_BUFFER_SAVED;
+     }
++    if (emuenv.touch.overlay_release_pending[port_idx]
++        && emuenv.touch.touch_buffers[emuenv.touch.touch_buffer_idx][port_idx].reportNum == 0)
++        emuenv.touch.overlay_release_pending[port_idx] = false;
++
+     for (int32_t i = 0; i < nb_returned_data; i++) {
+         pData[i] = emuenv.touch.touch_buffers[corr_buffer_idx][port_idx];
++        if (emuenv.touch.overlay_release_pending[port_idx])
++            pData[i].reportNum = 0;
+         if (emuenv.touch.force_touch_enabled[port_idx]) {
+             for (int32_t j = 0; j < pData[i].reportNum; j++) {
+                 pData[i].report[j].force = 128;

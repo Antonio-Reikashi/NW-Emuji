@@ -1,0 +1,206 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index cbbc507d26..a344bc81ff 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -483,6 +483,7 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   js.numFloatingPointInst = 0;
+   js.curBlock = b;
+   m_nw_pending_cmp.valid = false;
++  m_nw_pending_pair.valid = false;
+ 
+   auto& interpreter = m_system.GetInterpreter();
+   auto& power_pc = m_system.GetPowerPC();
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index b4e84cfbe2..6f8d03832b 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -79,6 +79,14 @@ private:
+     u8 kind, crf, a, b;
+     u32 imm;
+   } m_nw_pending_cmp{};
++  bool NWDeferPair(const PPCAnalyst::CodeOp& op, u8 kind);
++  struct
++  {
++    bool valid;
++    u8 kind;
++    u8 r, a;
++    u32 imm;
++  } m_nw_pending_pair{};
+   struct EndBlockLinkedOperands;
+   struct NWCountOperands;
+   static s32 NWCount(PowerPC::PowerPCState& ppc_state, const NWCountOperands& operands);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index bd170c45da..d69ea0aa68 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -370,6 +370,42 @@ s32 StoreIntA(PowerPCState& ps, const MemOp& o)
+   WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], EAT<has_a>(ps, o));
+   return kSlot + sizeof(o);
+ }
++#if NW_CI_FUSE_PAIRS
++struct MemOp2
++{
++  MemOp x, y;
++};
++s32 LoadInt2(PowerPCState& ps, const MemOp2& o)
++{
++  LoadIntA<u32, true>(ps, o.x);
++  LoadIntA<u32, true>(ps, o.y);
++  return kSlot + sizeof(o);
++}
++s32 StoreInt2(PowerPCState& ps, const MemOp2& o)
++{
++  StoreIntA<u32, true>(ps, o.x);
++  StoreIntA<u32, true>(ps, o.y);
++  return kSlot + sizeof(o);
++}
++struct RegImm2
++{
++  RegImm x, y;
++};
++template <bool li1, bool li2>
++s32 AddImm2(PowerPCState& ps, const RegImm2& o)
++{
++  if constexpr (li1)
++    ps.gpr[o.x.d] = o.x.imm;
++  else
++    ps.gpr[o.x.d] = ps.gpr[o.x.a] + o.x.imm;
++  if constexpr (li2)
++    ps.gpr[o.y.d] = o.y.imm;
++  else
++    ps.gpr[o.y.d] = ps.gpr[o.y.a] + o.y.imm;
++  return kSlot + sizeof(o);
++}
++#endif
++
+ template <typename T>
+ s32 LoadInt(PowerPCState& ps, const MemOp& o)
+ {
+@@ -767,6 +803,29 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   case 15:
+   {
+     const u32 imm = inst.OPCD == 14 ? u32(s32(inst.SIMM_16)) : u32(inst.SIMM_16 << 16);
++#if NW_CI_FUSE_PAIRS
++    if (m_nw_pending_pair.valid && m_nw_pending_pair.kind == 3)
++    {
++      const auto& pp = m_nw_pending_pair;
++      const RegImm2 o{{pp.r, pp.a, 0, 0, pp.imm}, {u8(inst.RD), u8(inst.RA), 0, 0, imm}};
++      const bool li1 = pp.a == 0, li2 = inst.RA == 0;
++      if (li1 && li2)
++        WriteT<CallbackCast(AddImm2<true, true>)>(o);
++      else if (li1)
++        WriteT<CallbackCast(AddImm2<true, false>)>(o);
++      else if (li2)
++        WriteT<CallbackCast(AddImm2<false, true>)>(o);
++      else
++        WriteT<CallbackCast(AddImm2<false, false>)>(o);
++      m_nw_pending_pair.valid = false;
++      return true;
++    }
++    if (NWDeferPair(op, 3))
++    {
++      m_nw_pending_pair = {true, 3, u8(inst.RD), u8(inst.RA), imm};
++      return true;
++    }
++#endif
+     if (inst.RA == 0)
+       WriteT<CallbackCast(Li)>({u8(inst.RD), 0, 0, 0, imm});
+     else
+@@ -823,6 +882,21 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+       return false;
+     }
+   case 32:
++#if NW_CI_FUSE_PAIRS
++    if (m_nw_pending_pair.valid && m_nw_pending_pair.kind == 1)
++    {
++      const auto& pp = m_nw_pending_pair;
++      WriteT<CallbackCast(LoadInt2)>(
++          MemOp2{MemOp{&s_ctx, pp.r, pp.a, 0, 0, pp.imm}, mem(u8(inst.RD))});
++      m_nw_pending_pair.valid = false;
++      return true;
++    }
++    if (inst.RA != 0 && NWDeferPair(op, 1))
++    {
++      m_nw_pending_pair = {true, 1, u8(inst.RD), u8(inst.RA), u32(s32(inst.SIMM_16))};
++      return true;
++    }
++#endif
+ #if NW_CI_MEM_SPLIT
+     if (inst.RA != 0)
+       WriteT<CallbackCast(LoadIntA<u32, true>)>(mem(u8(inst.RD)));
+@@ -853,6 +927,21 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+ #endif
+     return true;
+   case 36:
++#if NW_CI_FUSE_PAIRS
++    if (m_nw_pending_pair.valid && m_nw_pending_pair.kind == 2)
++    {
++      const auto& pp = m_nw_pending_pair;
++      WriteT<CallbackCast(StoreInt2)>(
++          MemOp2{MemOp{&s_ctx, pp.r, pp.a, 0, 0, pp.imm}, mem(u8(inst.RS))});
++      m_nw_pending_pair.valid = false;
++      return true;
++    }
++    if (inst.RA != 0 && NWDeferPair(op, 2))
++    {
++      m_nw_pending_pair = {true, 2, u8(inst.RS), u8(inst.RA), u32(s32(inst.SIMM_16))};
++      return true;
++    }
++#endif
+ #if NW_CI_MEM_SPLIT
+     if (inst.RA != 0)
+       WriteT<CallbackCast(StoreIntA<u32, true>)>(mem(u8(inst.RS)));
+@@ -963,6 +1052,39 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   }
+ }
+ 
++bool CachedInterpreter::NWDeferPair(const PPCAnalyst::CodeOp& op, u8 kind)
++{
++#if NW_CI_FUSE_PAIRS
++  static const bool enabled = [] {
++    const char* e = getenv("NW_PAIRS");
++    return !(e && e[0] == '0');
++  }();
++  if (!enabled || js.instructionsLeft == 0 || m_nw_pending_pair.valid || m_nw_pending_cmp.valid)
++    return false;
++  const PPCAnalyst::CodeOp* next = &op + 1;
++  if (next->skip || next->canEndBlock || op.canEndBlock || next->address != op.address + 4)
++    return false;
++  if (IsDebuggingEnabled() || IsProfilingEnabled())
++    return false;
++  if (HLE::TryReplaceFunction(m_ppc_symbol_db, next->address, PowerPC::CoreMode::JIT))
++    return false;
++  const UGeckoInstruction n = next->inst;
++  switch (kind)
++  {
++  case 1:
++    return n.OPCD == 32 && n.RA != 0;
++  case 2:
++    return n.OPCD == 36 && n.RA != 0;
++  case 3:
++    return n.OPCD == 14 || n.OPCD == 15;
++  default:
++    return false;
++  }
++#else
++  return false;
++#endif
++}
++
+ bool CachedInterpreter::NWDeferCmp(const PPCAnalyst::CodeOp& op, u8 kind, u8 crf, u8 a, u8 b,
+                                    u32 imm)
+ {
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index 37fdd31d1a..d74406f0d3 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -69,6 +69,9 @@
+ #ifndef NW_CI_BC_SPEC
+ #define NW_CI_BC_SPEC 1
+ #endif
++#ifndef NW_CI_FUSE_PAIRS
++#define NW_CI_FUSE_PAIRS 1
++#endif
+ #ifndef NW_CI_MEM_SPLIT
+ #define NW_CI_MEM_SPLIT 1
+ #endif

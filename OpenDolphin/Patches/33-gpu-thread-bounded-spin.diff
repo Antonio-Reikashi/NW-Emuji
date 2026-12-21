@@ -1,0 +1,116 @@
+diff --git a/Source/Core/Common/BlockingLoop.h b/Source/Core/Common/BlockingLoop.h
+index 472a84b1f6..0008abbda1 100644
+--- a/Source/Core/Common/BlockingLoop.h
++++ b/Source/Core/Common/BlockingLoop.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <mutex>
+ #include <thread>
+ 
+@@ -129,6 +130,10 @@ public:
+     // But a good implementation should call this before already.
+     Prepare();
+ 
++    using IdleClock = std::chrono::steady_clock;
++    bool idle = false;
++    IdleClock::time_point idle_since;
++
+     while (!m_shutdown.IsSet())
+     {
+       payload();
+@@ -136,6 +141,7 @@ public:
+       switch (m_running_state.load())
+       {
+       case STATE_NEED_EXECUTION:
++        idle = false;
+         // We won't get notified while we are in the STATE_NEED_EXECUTION state, so maybe Wakeup was
+         // called.
+         // So we have to assume on finishing the STATE_NEED_EXECUTION state, that there may be some
+@@ -145,6 +151,7 @@ public:
+         break;
+ 
+       case STATE_LAST_EXECUTION:
++        idle = false;
+         // If we're still in the STATE_LAST_EXECUTION state, then Wakeup wasn't called within the
+         // last
+         // execution of the payload. This means we should be ready now.
+@@ -160,9 +167,22 @@ public:
+         [[fallthrough]];
+ 
+       case STATE_DONE:
++      {
+         // We're done now. So time to check if we want to sleep or if we want to stay in a busy
+         // loop.
+-        if (m_may_sleep.TestAndClear())
++        bool may_sleep = m_may_sleep.TestAndClear();
++        const auto idle_spin = m_idle_spin.load(std::memory_order_relaxed);
++        if (!may_sleep && idle_spin.count() > 0)
++        {
++          const auto now = IdleClock::now();
++          if (!idle)
++          {
++            idle = true;
++            idle_since = now;
++          }
++          may_sleep = now - idle_since >= idle_spin;
++        }
++        if (may_sleep)
+         {
+           // Try to set the sleeping state.
+           if (m_running_state-- != STATE_DONE)
+@@ -173,6 +193,7 @@ public:
+           // Busy loop.
+           break;
+         }
++      }
+         [[fallthrough]];
+ 
+       case STATE_SLEEPING:
+@@ -231,6 +252,10 @@ public:
+   // This function should be triggered regularly over time so
+   // that we will fall back from the busy loop to sleeping.
+   void AllowSleep() { m_may_sleep.Set(); }
++  void SetIdleSpin(std::chrono::microseconds limit)
++  {
++    m_idle_spin.store(limit, std::memory_order_relaxed);
++  }
+ 
+ private:
+   std::mutex m_wait_lock;
+@@ -253,5 +278,7 @@ private:
+ 
+   Flag m_may_sleep;  // If this is set, we fall back from the busy loop to an event based
+                      // synchronization.
++
++  std::atomic<std::chrono::microseconds> m_idle_spin{std::chrono::microseconds{0}};
+ };
+ }  // namespace Common
+diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
+index d396d318c9..6bae03c36c 100644
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -3,7 +3,9 @@
+ 
+ #include "VideoCommon/Fifo.h"
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include "Common/Assert.h"
+@@ -292,6 +294,11 @@ void FifoManager::ResetVideoBuffer()
+ // Purpose: Keep the Core HW updated about the CPU-GPU distance
+ void FifoManager::RunGpuLoop()
+ {
++  static const int idle_spin_us = [] {
++    const char* value = std::getenv("NW_GPU_SPIN_US");
++    return value ? std::max(0, std::atoi(value)) : 50;
++  }();
++  m_gpu_mainloop.SetIdleSpin(std::chrono::microseconds{idle_spin_us});
+   m_gpu_mainloop.Run(
+       [this] {
+         // Run events from the CPU thread.

@@ -1,0 +1,93 @@
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index 169fe7bf9e..83ceae7c0e 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -1154,16 +1154,9 @@ std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_ord
+ 
+     std::string curr_path = input;
+ 
+-    size_t overlay_idx = 0;
+-    while (overlay_idx < io.overlays.size() && io.overlays[overlay_idx].order < min_order)
+-        overlay_idx++;
+-
+-    while (overlay_idx < io.overlays.size()) {
+-        const FiosOverlay &overlay = io.overlays[overlay_idx];
+-        overlay_idx++;
+-
+-        if (overlay.order > max_order)
+-            break;
++    for (const auto &overlay : io.overlays) {
++        if (overlay.order < min_order || overlay.order > max_order)
++            continue;
+ 
+         if (!curr_path.starts_with(overlay.dst))
+             continue;
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index da2e06c896..72a75d921e 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -175,6 +175,7 @@ public:
+     };
+     // Only the thread itself touches it
+     DisplayWaitBases display_waits;
++    bool fios_application_overlays_disabled = false;
+ 
+     // Callbacks this thread created
+     // Lists cb, which this thread creates, under a new UID and returns the UID
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 73831be3e0..fd9b40ea4d 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -141,6 +141,7 @@ void ThreadState::begin_run(CPUContext ctx, std::initializer_list<uint32_t> args
+     // A start clears a callback notification and a signal left from before, which its end keeps
+     callback_pending = false;
+     signal_pending = false;
++    fios_application_overlays_disabled = false;
+     // Each run starts at the priority and on the cores the thread was created with, and its TLS
+     // shows them
+     priority = init_priority;
+diff --git a/vita3k/modules/SceDriverUser/SceFios2User.cpp b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+index 5e0c5fffc6..6ce25e29d7 100644
+--- a/vita3k/modules/SceDriverUser/SceFios2User.cpp
++++ b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+@@ -18,6 +18,8 @@
+ #include <module/module.h>
+ 
+ #include "io/functions.h"
++#include <kernel/state.h>
++#include <kernel/thread/thread_state.h>
+ 
+ #include <util/tracy.h>
+ TRACY_MODULE_NAME(SceFios2User);
+@@ -108,7 +110,9 @@ EXPORT(int, sceFiosOverlayResolveSync02) {
+ 
+ EXPORT(int, sceFiosOverlayResolveWithRangeSync02, SceUID processId, SceFiosOverlayResolveMode resolveFlag, const char *pInPath, char *pOutPath, SceUInt32 maxPath, SceUInt32 min_order, SceUInt32 max_order) {
+     TRACY_FUNC(sceFiosOverlayResolveWithRangeSync02, processId, resolveFlag, pInPath, pOutPath, maxPath, min_order, max_order);
+-    const std::string resolved = resolve_path(emuenv.io, pInPath, min_order, max_order);
++    const auto thread = emuenv.kernel.get_thread(thread_id);
++    const auto first_order = thread && thread->fios_application_overlays_disabled ? 0x80u : min_order;
++    const std::string resolved = resolve_path(emuenv.io, pInPath, first_order, max_order);
+     strncpy(pOutPath, resolved.c_str(), maxPath);
+ 
+     return SCE_FIOS_OK;
+@@ -116,10 +120,16 @@ EXPORT(int, sceFiosOverlayResolveWithRangeSync02, SceUID processId, SceFiosOverl
+ 
+ EXPORT(int, sceFiosOverlayThreadIsDisabled02) {
+     TRACY_FUNC(sceFiosOverlayThreadIsDisabled02);
+-    return UNIMPLEMENTED();
++    const auto thread = emuenv.kernel.get_thread(thread_id);
++    return thread && thread->fios_application_overlays_disabled;
+ }
+ 
+-EXPORT(int, sceFiosOverlayThreadSetDisabled02) {
+-    TRACY_FUNC(sceFiosOverlayThreadSetDisabled02);
+-    return UNIMPLEMENTED();
++EXPORT(int, sceFiosOverlayThreadSetDisabled02, int disabled) {
++    TRACY_FUNC(sceFiosOverlayThreadSetDisabled02, disabled);
++    const auto thread = emuenv.kernel.get_thread(thread_id);
++    if (!thread)
++        return -1;
++
++    thread->fios_application_overlays_disabled = disabled != 0;
++    return SCE_FIOS_OK;
+ }

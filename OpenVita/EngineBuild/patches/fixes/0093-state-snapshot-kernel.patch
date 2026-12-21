@@ -1,0 +1,1136 @@
+diff --git a/vita3k/gxm/include/gxm/state.h b/vita3k/gxm/include/gxm/state.h
+index 990fd549fd..c9e8ffa3f6 100644
+--- a/vita3k/gxm/include/gxm/state.h
++++ b/vita3k/gxm/include/gxm/state.h
+@@ -21,6 +21,7 @@
+ #include <mem/ptr.h>
+ #include <threads/queue.h>
+ 
++#include <functional>
+ #include <map>
+ #include <mutex>
+ #include <thread>
+@@ -80,6 +81,20 @@ struct GxmState {
+     std::unordered_map<SceGxmContext *, Address> deferred_contexts;
+     std::unordered_map<SceGxmRenderTarget *, Address> render_targets;
+ 
++    std::mutex host_objects_mutex;
++    std::map<Address, uint32_t> host_objects;
++    void track_host_object(Address address, uint32_t size) {
++        const std::lock_guard<std::mutex> lock(host_objects_mutex);
++        host_objects[address] = size;
++    }
++    void untrack_host_object(Address address) {
++        const std::lock_guard<std::mutex> lock(host_objects_mutex);
++        host_objects.erase(address);
++    }
++
++    std::mutex frame_boundary_mutex;
++    std::function<void()> frame_boundary;
++
+     void deinit() {
+         if (display_host_thread.joinable())
+             display_host_thread.join();
+@@ -101,5 +116,11 @@ struct GxmState {
+         last_immediate_context = 0;
+         deferred_contexts.clear();
+         render_targets.clear();
++        {
++            const std::lock_guard<std::mutex> lock(host_objects_mutex);
++            host_objects.clear();
++        }
+     }
+ };
++
++bool gxm_scene_open(const GxmState &gxm);
+diff --git a/vita3k/kernel/CMakeLists.txt b/vita3k/kernel/CMakeLists.txt
+index 3bac3b6c63..2cc3e52bae 100644
+--- a/vita3k/kernel/CMakeLists.txt
++++ b/vita3k/kernel/CMakeLists.txt
+@@ -9,6 +9,7 @@ set(SOURCE_LIST
+ 	include/kernel/debugger.h
+ 	include/kernel/load_self.h
+ 	include/kernel/callback.h
++	include/kernel/snapshot.h
+ 	src/kernel.cpp
+ 	src/thread.cpp
+ 	src/debugger.cpp
+@@ -16,6 +17,7 @@ set(SOURCE_LIST
+ 	src/sync_primitives.cpp
+ 	src/relocation.cpp
+ 	src/callback.cpp
++	src/snapshot.cpp
+ )
+ 
+ add_library(
+diff --git a/vita3k/kernel/include/kernel/callback.h b/vita3k/kernel/include/kernel/callback.h
+index 54e3dc01e8..50bde4556a 100644
+--- a/vita3k/kernel/include/kernel/callback.h
++++ b/vita3k/kernel/include/kernel/callback.h
+@@ -46,6 +46,7 @@ public:
+ 
+ private:
+     friend struct ThreadState;
++    friend struct KernelSnapshot;
+ 
+     // Guarded by the owner's mutex
+     Notification pending;
+diff --git a/vita3k/kernel/include/kernel/snapshot.h b/vita3k/kernel/include/kernel/snapshot.h
+new file mode 100644
+index 0000000000..417f10afc3
+--- /dev/null
++++ b/vita3k/kernel/include/kernel/snapshot.h
+@@ -0,0 +1,166 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <mem/util.h>
++
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <type_traits>
++#include <vector>
++
++struct KernelState;
++struct MemState;
++
++namespace snapshot {
++
++constexpr uint32_t make_tag(const char (&name)[5]) {
++    return uint32_t(uint8_t(name[0])) | uint32_t(uint8_t(name[1])) << 8 | uint32_t(uint8_t(name[2])) << 16 | uint32_t(uint8_t(name[3])) << 24;
++}
++
++class Writer {
++public:
++    std::vector<uint8_t> data;
++
++    void bytes(const void *source, size_t size) {
++        const auto *first = static_cast<const uint8_t *>(source);
++        data.insert(data.end(), first, first + size);
++    }
++    template <typename T>
++    void put(const T &value) {
++        static_assert(std::is_trivially_copyable_v<T>);
++        bytes(&value, sizeof(T));
++    }
++    void put_string(std::string_view text) {
++        put(static_cast<uint32_t>(text.size()));
++        bytes(text.data(), text.size());
++    }
++    size_t begin(uint32_t tag, uint32_t version) {
++        put(tag);
++        put(version);
++        const size_t mark = data.size();
++        put(uint64_t(0));
++        return mark;
++    }
++    void end(size_t mark) {
++        const uint64_t length = data.size() - mark - sizeof(uint64_t);
++        std::memcpy(data.data() + mark, &length, sizeof(length));
++    }
++};
++
++class Reader {
++public:
++    Reader(const uint8_t *data, size_t size)
++        : base(data)
++        , size(size)
++        , limit(size) {}
++
++    bool ok() const { return good; }
++
++    bool bytes(void *target, size_t count) {
++        if (!good || count > limit - pos) {
++            good = false;
++            return false;
++        }
++        std::memcpy(target, base + pos, count);
++        pos += count;
++        return true;
++    }
++    template <typename T>
++    bool get(T &value) {
++        static_assert(std::is_trivially_copyable_v<T>);
++        return bytes(&value, sizeof(T));
++    }
++    const uint8_t *view(size_t count) {
++        if (!good || count > limit - pos) {
++            good = false;
++            return nullptr;
++        }
++        const uint8_t *at = base + pos;
++        pos += count;
++        return at;
++    }
++    bool get_string(std::string &text, uint32_t max = 4096) {
++        uint32_t length = 0;
++        if (!get(length) || length > max) {
++            good = false;
++            return false;
++        }
++        const uint8_t *chars = view(length);
++        if (!chars)
++            return false;
++        text.assign(reinterpret_cast<const char *>(chars), length);
++        return true;
++    }
++    bool section(uint32_t tag, uint32_t &version, size_t first = 0) {
++        size_t at = first;
++        while (at + 16 <= size) {
++            uint32_t found = 0;
++            uint64_t length = 0;
++            std::memcpy(&found, base + at, 4);
++            std::memcpy(&version, base + at + 4, 4);
++            std::memcpy(&length, base + at + 8, 8);
++            if (length > size - at - 16)
++                break;
++            if (found == tag) {
++                pos = at + 16;
++                limit = at + 16 + length;
++                good = true;
++                return true;
++            }
++            at += 16 + length;
++        }
++        return false;
++    }
++    bool finished() const { return good && pos == limit; }
++
++private:
++    const uint8_t *base;
++    size_t size;
++    size_t pos = 0;
++    size_t limit;
++    bool good = true;
++};
++
++struct KeepRange {
++    Address address = 0;
++    uint32_t size = 0;
++    uint32_t kind = 0;
++};
++
++constexpr uint32_t MEMORY_TAG = make_tag("MEMB");
++constexpr uint32_t THREADS_TAG = make_tag("THRD");
++constexpr uint32_t OBJECTS_TAG = make_tag("KOBJ");
++constexpr uint32_t KERNEL_TAG = make_tag("KERN");
++
++}
++
++struct KernelSnapshot {
++    static std::string check_safe_point(KernelState &kernel, std::chrono::milliseconds settle);
++
++    static void save(KernelState &kernel, MemState &mem, const std::vector<snapshot::KeepRange> &keep, snapshot::Writer &out);
++
++    static std::string check_shape(KernelState &kernel, MemState &mem, snapshot::Reader &in, size_t first);
++
++    static std::string rewind_waits(KernelState &kernel, std::chrono::milliseconds settle);
++
++    static std::string load(KernelState &kernel, MemState &mem, const std::vector<snapshot::KeepRange> &keep, snapshot::Reader &in, size_t first, int64_t vblank_shift);
++};
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index c0b7eb00f2..b75ae85098 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -111,6 +111,8 @@ using FuncBindingInfos = std::multimap<uint32_t, FuncBindingInfo>;
+ using ModuleUidByNid = std::map<uint32_t, uint32_t>;
+ 
+ struct KernelState {
++    friend struct KernelSnapshot;
++
+     bool offline_http_ssl = false;
+     bool offline_network = false;
+ 
+@@ -194,6 +196,7 @@ struct KernelState {
+     bool is_threads_paused() const { return threads_paused; }
+     // Pauses every thread, and the threads created until the pause ends, or lets them run again
+     void set_threads_paused(bool paused);
++    std::atomic<SceUID> pause_exempt{ 0 };
+     // Stops every thread for the debugger, and the threads created until it lets them go, or lets
+     // them run again
+     void set_threads_suspended(bool suspended);
+diff --git a/vita3k/kernel/include/kernel/sync_primitives.h b/vita3k/kernel/include/kernel/sync_primitives.h
+index 73964445f1..9b05380d29 100644
+--- a/vita3k/kernel/include/kernel/sync_primitives.h
++++ b/vita3k/kernel/include/kernel/sync_primitives.h
+@@ -57,6 +57,7 @@ class TimerService;
+ // The event part of simple events and timers: a bit pattern, the user data of the last set, and the
+ // waits for bits of the pattern.
+ class Event : public Waitable {
++    friend struct KernelSnapshot;
+ public:
+     const bool auto_reset;
+ 
+@@ -129,6 +130,7 @@ using SimpleEventRef = Ref<SimpleEvent>;
+ using EventRef = Ref<Event>;
+ 
+ class Timer final : public WithUidClass<Event, UidClass::timer>, public IntrusiveLink<Timer> {
++    friend struct KernelSnapshot;
+     friend class Ref<Timer>;
+     friend class TimerService;
+ 
+@@ -211,6 +213,7 @@ private:
+ };
+ 
+ class Semaphore final : public WithUidClass<Waitable, UidClass::semaphore> {
++    friend struct KernelSnapshot;
+     friend class Ref<Semaphore>;
+ 
+     Semaphore(SceUInt32 attr, const char *name, SceInt32 init_val, SceInt32 max_val);
+@@ -245,6 +248,7 @@ private:
+ using SemaphoreRef = Ref<Semaphore>;
+ 
+ class Mutex : public Waitable, public IntrusiveLink<Mutex> {
++    friend struct KernelSnapshot;
+ public:
+     const SceInt32 init_count;
+     const Ptr<SceKernelLwMutexWork> workarea;
+@@ -324,6 +328,7 @@ public:
+ using MutexRef = Ref<Mutex>;
+ 
+ class RWLock final : public WithUidClass<Waitable, UidClass::rw_lock>, public IntrusiveLink<RWLock> {
++    friend struct KernelSnapshot;
+     friend class Ref<RWLock>;
+ 
+     RWLock(SceUInt32 attr, const char *name);
+@@ -371,6 +376,7 @@ private:
+ using RWLockRef = Ref<RWLock>;
+ 
+ class EventFlag final : public WithUidClass<Waitable, UidClass::event_flag>, public IntrusiveLink<EventFlag> {
++    friend struct KernelSnapshot;
+     friend class Ref<EventFlag>;
+ 
+     EventFlag(SceUInt32 attr, const char *name, SceUInt32 init_pattern);
+@@ -537,6 +543,7 @@ struct MsgPipeReceiver : MsgPipeTransfer {
+ };
+ 
+ class MsgPipe final : public WithUidClass<Event, UidClass::msg_pipe> {
++    friend struct KernelSnapshot;
+     friend class Ref<MsgPipe>;
+ 
+     MsgPipe(SceUInt32 attr, const char *name, SceSize buf_size, SceUID creator);
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index 72a75d921e..3f82d77c8b 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -238,6 +238,7 @@ public:
+ 
+ private:
+     friend class Waitable;
++    friend struct KernelSnapshot;
+ 
+     WaitRequest request;
+ 
+@@ -376,6 +377,7 @@ private:
+     bool parked = false;
+     // Blocked in a host wait inside an export
+     bool host_waiting = false;
++    int guest_call_depth = 0;
+ 
+     struct DeferredCallback {
+         ThreadStateRef worker;
+diff --git a/vita3k/kernel/include/kernel/waitable.h b/vita3k/kernel/include/kernel/waitable.h
+index b46b57ac19..e678ee5b4f 100644
+--- a/vita3k/kernel/include/kernel/waitable.h
++++ b/vita3k/kernel/include/kernel/waitable.h
+@@ -29,6 +29,8 @@ struct ThreadState;
+ 
+ // A kernel object threads can wait on, with the lock that guards its fields and its waiters
+ class Waitable : public KernelObject {
++    friend struct KernelSnapshot;
++
+ public:
+     // Returns the error for a name the guest can't use, or 0.
+     static SceInt32 check_name(const char *name, SceUInt32 attr);
+diff --git a/vita3k/kernel/src/snapshot.cpp b/vita3k/kernel/src/snapshot.cpp
+new file mode 100644
+index 0000000000..02f54263eb
+--- /dev/null
++++ b/vita3k/kernel/src/snapshot.cpp
+@@ -0,0 +1,625 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#include <kernel/snapshot.h>
++
++#include <cpu/arm.h>
++#include <cpu/state.h>
++#include <kernel/callback.h>
++#include <kernel/state.h>
++#include <kernel/sync_primitives.h>
++#include <kernel/thread/thread_state.h>
++#include <mem/functions.h>
++#include <mem/ptr.h>
++#include <mem/state.h>
++
++#include <fmt/format.h>
++#include <miniz.h>
++
++#include <algorithm>
++#include <map>
++
++using namespace snapshot;
++
++namespace {
++
++constexpr uint32_t PAGE = KiB(4);
++constexpr uint32_t PAGE_COUNT = uint32_t(GiB(4) / PAGE);
++
++enum class Phase : uint8_t {
++    dormant,
++    started,
++    waiting,
++    deleted,
++};
++
++struct ThreadRecord {
++    SceUID id;
++    Address entry_point;
++    Address stack;
++    int32_t stack_size;
++    Address tls;
++    Phase phase;
++    uint8_t signal_pending;
++    uint8_t callback_pending;
++    uint8_t reserved;
++    uint32_t wait_type;
++    SceUID wait_id;
++    int32_t priority;
++    int32_t affinity_mask;
++    uint32_t returned_value;
++    int32_t last_cpu;
++    int32_t change_cpu_count;
++    uint32_t tpidruro;
++    CPUContext context;
++    DisplayWaitBases display_waits;
++};
++
++struct ObjectHeader {
++    SceUID uid;
++    uint32_t uid_class;
++    uint8_t kernel_table;
++    uint8_t reserved[3];
++};
++
++struct MemoryRun {
++    Address address;
++    uint32_t pages;
++};
++
++bool restartable(uint32_t wait_type) {
++    switch (wait_type & ~SCE_KERNEL_WAITTYPE_CB_BIT) {
++    case SCE_KERNEL_WAITTYPE_DELAY:
++    case SCE_KERNEL_WAITTYPE_WAITTHEND:
++    case SCE_KERNEL_WAITTYPE_SIGNAL:
++    case SCE_KERNEL_WAITTYPE_EVENTFLAG:
++    case SCE_KERNEL_WAITTYPE_SEMAPHORE:
++    case SCE_KERNEL_WAITTYPE_MUTEX:
++    case SCE_KERNEL_WAITTYPE_RW_LOCK:
++    case SCE_KERNEL_WAITTYPE_EVENT:
++    case SCE_KERNEL_WAITTYPE_MSG_PIPE:
++    case SCE_KERNEL_WAITTYPE_LW_MUTEX:
++        return true;
++    default:
++        return false;
++    }
++}
++
++std::vector<MemoryRun> allocated_blocks(MemState &mem) {
++    std::vector<MemoryRun> blocks;
++    const std::lock_guard<std::mutex> lock(mem.generation_mutex);
++    for (uint32_t page = 0; page < PAGE_COUNT;) {
++        const AllocMemPage &entry = mem.alloc_table[page];
++        if (!entry.allocated || entry.size == 0) {
++            ++page;
++            continue;
++        }
++        if (page != 0)
++            blocks.push_back({ page * PAGE, entry.size });
++        page += entry.size;
++    }
++    return blocks;
++}
++
++std::vector<std::pair<Address, uint32_t>> outside_keep(Address address, uint32_t size, const std::vector<KeepRange> &keep) {
++    std::vector<std::pair<Address, uint32_t>> parts;
++    uint64_t at = address;
++    const uint64_t end = uint64_t(address) + size;
++    for (const KeepRange &range : keep) {
++        const uint64_t first = range.address, last = uint64_t(range.address) + range.size;
++        if (last <= at || first >= end)
++            continue;
++        if (first > at)
++            parts.emplace_back(Address(at), uint32_t(first - at));
++        at = std::max(at, last);
++    }
++    if (at < end)
++        parts.emplace_back(Address(at), uint32_t(end - at));
++    return parts;
++}
++
++void copy_out(MemState &mem, Address address, uint32_t size, uint8_t *target) {
++    while (size > 0) {
++        const uint32_t n = std::min(size, PAGE - (address % PAGE));
++        std::memcpy(target, Ptr<const uint8_t>(address).get(mem), n);
++        address += n;
++        target += n;
++        size -= n;
++    }
++}
++
++void release_protection(MemState &mem, Address address, uint32_t size) {
++    const std::lock_guard<std::mutex> lock(mem.protect_mutex);
++    const uint64_t end = uint64_t(address) + size;
++    auto it = mem.protect_tree.lower_bound(Address(end - 1));
++    while (it != mem.protect_tree.end() && uint64_t(it->first) + it->second.size > address) {
++        for (auto &[_, block] : it->second.blocks)
++            block.callback(std::max<Address>(address, it->first), true);
++        unprotect_inner(mem, it->first, it->second.size);
++        it = mem.protect_tree.erase(it);
++    }
++}
++
++std::vector<ThreadStateRef> all_threads(KernelState &kernel, const std::map<SceUID, ThreadStateRef> &threads, std::mutex &mutex) {
++    std::vector<ThreadStateRef> list;
++    const std::lock_guard<std::mutex> lock(mutex);
++    for (const auto &[_, thread] : threads)
++        list.push_back(thread);
++    return list;
++}
++
++uint32_t class_value(UidClass c) {
++    return static_cast<uint32_t>(c);
++}
++
++template <typename Fn>
++void for_each_object(KernelState &kernel, Fn fn) {
++    const KernelObjects *tables[] = { &kernel.objects, &kernel.kernel_objects };
++    for (uint8_t table = 0; table < 2; ++table) {
++        const KernelObjects &objects = *tables[table];
++        objects.for_each<Semaphore>([&](Semaphore &o) { fn(table, o); });
++        objects.for_each<EventFlag>([&](EventFlag &o) { fn(table, o); });
++        objects.for_each<HeavyMutex>([&](HeavyMutex &o) { fn(table, o); });
++        objects.for_each<LwMutex>([&](LwMutex &o) { fn(table, o); });
++        objects.for_each<HeavyCond>([&](HeavyCond &o) { fn(table, o); });
++        objects.for_each<LwCond>([&](LwCond &o) { fn(table, o); });
++        objects.for_each<RWLock>([&](RWLock &o) { fn(table, o); });
++        objects.for_each<SimpleEvent>([&](SimpleEvent &o) { fn(table, o); });
++        objects.for_each<Timer>([&](Timer &o) { fn(table, o); });
++        objects.for_each<MsgPipe>([&](MsgPipe &o) { fn(table, o); });
++        objects.for_each<Callback>([&](Callback &o) { fn(table, o); });
++        objects.for_each<ThreadEventHandler>([&](ThreadEventHandler &o) { fn(table, o); });
++    }
++}
++
++Ref<KernelObject> find_object(KernelState &kernel, uint8_t table, SceUID uid) {
++    return table == 0 ? kernel.objects.find(uid) : kernel.kernel_objects.find(uid);
++}
++
++}
++
++std::string KernelSnapshot::check_safe_point(KernelState &kernel, std::chrono::milliseconds settle) {
++    if (!kernel.is_threads_paused())
++        return "the threads are not paused";
++    const auto deadline = std::chrono::steady_clock::now() + settle;
++    for (const ThreadStateRef &thread : all_threads(kernel, kernel.threads, kernel.mutex)) {
++        ThreadState &t = *thread;
++        std::unique_lock<std::mutex> lock(t.thread_mutex);
++        t.cv.wait_until(lock, deadline, [&] {
++            return t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted || (!t.runs() && !t.host_waiting);
++        });
++        if (t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted)
++            continue;
++        if (t.runs())
++            return fmt::format("thread {:#x} is still running", t.id);
++        if (t.host_waiting)
++            return fmt::format("thread {:#x} waits in a host call", t.id);
++        if (t.callback_depth > 0 || t.running_event_handlers || t.guest_call_depth > 0)
++            return fmt::format("thread {:#x} is inside a call the kernel made", t.id);
++        if (t.deferred_callback)
++            return fmt::format("thread {:#x} has a callback about to start", t.id);
++        if (t.vm_suspend_count > 0 || t.exiting())
++            return fmt::format("thread {:#x} is suspended or ending", t.id);
++        if (t.status == ThreadStatus::waiting) {
++            if (!restartable(t.wait_target.type))
++                return fmt::format("thread {:#x} waits with type {:#x}", t.id, t.wait_target.type);
++            const CPUContext ctx = t.cpu->get_context();
++            const Address call = ctx.get_pc() - arm::ARM_INSTRUCTION_SIZE;
++            if (ctx.thumb() || !is_valid_addr_len(t.mem, call, 4) || *Ptr<uint32_t>(call).get(t.mem) != arm::ARM_SVC)
++                return fmt::format("thread {:#x} waits outside an import stub", t.id);
++        }
++    }
++    return {};
++}
++
++void KernelSnapshot::save(KernelState &kernel, MemState &mem, const std::vector<KeepRange> &keep, Writer &out) {
++    {
++        const size_t mark = out.begin(MEMORY_TAG, 1);
++        const std::vector<MemoryRun> blocks = allocated_blocks(mem);
++        out.put(static_cast<uint32_t>(blocks.size()));
++        std::vector<uint8_t> raw, packed;
++        for (const MemoryRun &block : blocks) {
++            const uint32_t size = block.pages * PAGE;
++            raw.assign(size, 0);
++            for (const auto &[at, n] : outside_keep(block.address, size, keep))
++                copy_out(mem, at, n, raw.data() + (at - block.address));
++            mz_ulong packed_size = mz_compressBound(size);
++            packed.resize(packed_size);
++            if (mz_compress2(packed.data(), &packed_size, raw.data(), size, MZ_BEST_SPEED) != MZ_OK)
++                throw std::runtime_error("memory compression failed");
++            out.put(block.address);
++            out.put(block.pages);
++            out.put_string("");
++            out.put(static_cast<uint32_t>(packed_size));
++            out.bytes(packed.data(), packed_size);
++        }
++        out.end(mark);
++    }
++    {
++        const size_t mark = out.begin(KERNEL_TAG, 1);
++        out.put(kernel.next_uid.load());
++        out.end(mark);
++    }
++    {
++        const size_t mark = out.begin(THREADS_TAG, 1);
++        const std::vector<ThreadStateRef> threads = all_threads(kernel, kernel.threads, kernel.mutex);
++        out.put(static_cast<uint32_t>(threads.size()));
++        for (const ThreadStateRef &thread : threads) {
++            ThreadState &t = *thread;
++            const std::lock_guard<std::mutex> lock(t.thread_mutex);
++            ThreadRecord r{};
++            r.id = t.id;
++            r.entry_point = t.entry_point;
++            r.stack = t.stack.get();
++            r.stack_size = t.stack_size;
++            r.tls = t.tls.get();
++            r.phase = t.status == ThreadStatus::dormant ? Phase::dormant : t.status == ThreadStatus::deleted ? Phase::deleted
++                : t.status == ThreadStatus::waiting                                                         ? Phase::waiting
++                                                                                                            : Phase::started;
++            r.signal_pending = t.signal_pending;
++            r.callback_pending = t.callback_pending;
++            r.wait_type = t.wait_target.type;
++            r.wait_id = t.wait_target.id;
++            r.priority = t.priority;
++            r.affinity_mask = t.affinity_mask;
++            r.returned_value = t.returned_value;
++            r.last_cpu = t.last_cpu;
++            r.change_cpu_count = t.change_cpu_count;
++            r.tpidruro = t.cpu->get_tpidruro();
++            r.context = t.cpu->get_context();
++            r.display_waits = t.display_waits;
++            out.put(r);
++        }
++        out.end(mark);
++    }
++    {
++        const size_t mark = out.begin(OBJECTS_TAG, 1);
++        Writer body;
++        uint32_t count = 0;
++        std::string refused;
++        for_each_object(kernel, [&](uint8_t table, auto &object) {
++            using T = std::remove_cvref_t<decltype(object)>;
++            ++count;
++            ObjectHeader header{};
++            header.uid = object.uid;
++            header.uid_class = class_value(object.get_uid_class());
++            header.kernel_table = table;
++            body.put(header);
++            if constexpr (std::is_same_v<T, Callback>) {
++                const ThreadStateRef owner = kernel.get_thread(object.thread_id);
++                std::unique_lock<std::mutex> lock;
++                if (owner)
++                    lock = std::unique_lock<std::mutex>(owner->thread_mutex);
++                body.put(object.pending);
++            } else if constexpr (std::is_same_v<T, ThreadEventHandler>) {
++            } else {
++                const auto guard = object.lock();
++                if constexpr (std::is_same_v<T, Semaphore>) {
++                    body.put(object.val);
++                } else if constexpr (std::is_same_v<T, EventFlag>) {
++                    body.put(object.flags);
++                    body.put(object.holder ? object.holder->id : SceUID(0));
++                    body.put(object.holds);
++                } else if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
++                    body.put(object.lock_count);
++                    body.put(object.owner);
++                } else if constexpr (std::is_same_v<T, RWLock>) {
++                    body.put(object.lock_count);
++                    body.put(object.write_owner ? object.write_owner->id : SceUID(0));
++                } else if constexpr (std::is_same_v<T, SimpleEvent> || std::is_same_v<T, Timer> || std::is_same_v<T, MsgPipe>) {
++                    body.put(object.pattern);
++                    body.put(object.last_user_data);
++                    if constexpr (std::is_same_v<T, Timer>) {
++                        if (object.is_started || object.armed)
++                            refused = fmt::format("timer {:#x} is running", object.uid);
++                    }
++                    if constexpr (std::is_same_v<T, MsgPipe>) {
++                        if (object.head_partial)
++                            refused = fmt::format("message pipe {:#x} is in a partial transfer", object.uid);
++                        body.put(object.capacity);
++                        body.put(object.write_pos);
++                        body.put(object.read_pos);
++                        body.put(object.held);
++                        body.bytes(object.buffer.get(), object.capacity);
++                    }
++                }
++            }
++        });
++        if (!refused.empty())
++            throw std::runtime_error(refused);
++        out.put(count);
++        out.bytes(body.data.data(), body.data.size());
++        out.end(mark);
++    }
++}
++
++std::string KernelSnapshot::check_shape(KernelState &kernel, MemState &mem, Reader &in, size_t first) {
++    uint32_t version = 0;
++    if (!in.section(MEMORY_TAG, version, first) || version != 1)
++        return "no memory section";
++    uint32_t count = 0;
++    in.get(count);
++    const std::vector<MemoryRun> live = allocated_blocks(mem);
++    if (count != live.size())
++        return fmt::format("{} memory blocks saved, {} allocated now", count, live.size());
++    for (uint32_t i = 0; i < count; ++i) {
++        MemoryRun block{};
++        std::string name;
++        uint32_t packed = 0;
++        if (!in.get(block.address) || !in.get(block.pages) || !in.get_string(name) || !in.get(packed) || !in.view(packed))
++            return "damaged memory section";
++        if (block.address != live[i].address || block.pages != live[i].pages)
++            return fmt::format("memory block {:#x} ({} pages) is not allocated the same way now", block.address, block.pages);
++    }
++
++    if (!in.section(THREADS_TAG, version, first) || version != 1 || !in.get(count))
++        return "no thread section";
++    const std::vector<ThreadStateRef> threads = all_threads(kernel, kernel.threads, kernel.mutex);
++    if (count != threads.size())
++        return fmt::format("{} threads saved, {} now", count, threads.size());
++    for (uint32_t i = 0; i < count; ++i) {
++        ThreadRecord r{};
++        if (!in.get(r))
++            return "damaged thread section";
++        ThreadState &t = *threads[i];
++        const std::lock_guard<std::mutex> lock(t.thread_mutex);
++        if (r.id != t.id || r.entry_point != t.entry_point || r.stack != t.stack.get() || r.stack_size != t.stack_size || r.tls != t.tls.get())
++            return fmt::format("thread {:#x} is not the same thread now", r.id);
++        const bool saved_ran = r.phase == Phase::started || r.phase == Phase::waiting;
++        const bool runs_now = t.status == ThreadStatus::running || t.status == ThreadStatus::waiting;
++        if (saved_ran != runs_now || (r.phase == Phase::deleted) != (t.status == ThreadStatus::deleted))
++            return fmt::format("thread {:#x} has started or ended since", r.id);
++    }
++
++    if (!in.section(OBJECTS_TAG, version, first) || version != 1 || !in.get(count))
++        return "no object section";
++    uint32_t live_count = 0;
++    for_each_object(kernel, [&](uint8_t, auto &) { ++live_count; });
++    if (count != live_count)
++        return fmt::format("{} kernel objects saved, {} now", count, live_count);
++    return {};
++}
++
++std::string KernelSnapshot::rewind_waits(KernelState &kernel, std::chrono::milliseconds settle) {
++    if (!kernel.is_threads_paused())
++        return "the threads are not paused";
++    const std::vector<ThreadStateRef> threads = all_threads(kernel, kernel.threads, kernel.mutex);
++    for (const ThreadStateRef &thread : threads) {
++        ThreadState &t = *thread;
++        const std::lock_guard<std::mutex> lock(t.thread_mutex);
++        if (t.status == ThreadStatus::waiting && !t.host_waiting && !t.wait_result) {
++            t.wait_result = SCE_KERNEL_ERROR_THREAD_STOPPED;
++            t.cv.notify_all();
++        }
++    }
++    const auto deadline = std::chrono::steady_clock::now() + settle;
++    for (const ThreadStateRef &thread : threads) {
++        ThreadState &t = *thread;
++        std::unique_lock<std::mutex> lock(t.thread_mutex);
++        const bool stopped = t.cv.wait_until(lock, deadline, [&] {
++            return t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted
++                || (t.status == ThreadStatus::running && t.parked && t.guest_call_depth == 0 && t.callback_depth == 0);
++        });
++        if (!stopped)
++            return fmt::format("thread {:#x} didn't stop", t.id);
++    }
++    return {};
++}
++
++std::string KernelSnapshot::load(KernelState &kernel, MemState &mem, const std::vector<KeepRange> &keep, Reader &in, size_t first, int64_t vblank_shift) {
++    uint32_t version = 0, count = 0;
++
++    if (!in.section(MEMORY_TAG, version, first) || !in.get(count))
++        return "no memory section";
++    std::vector<uint8_t> raw;
++    std::vector<std::pair<Address, uint32_t>> changed;
++    for (uint32_t i = 0; i < count; ++i) {
++        MemoryRun block{};
++        std::string name;
++        uint32_t packed_size = 0;
++        in.get(block.address);
++        in.get(block.pages);
++        in.get_string(name);
++        in.get(packed_size);
++        const uint8_t *packed = in.view(packed_size);
++        if (!packed)
++            return "damaged memory section";
++        const uint32_t size = block.pages * PAGE;
++        raw.resize(size);
++        mz_ulong raw_size = size;
++        if (mz_uncompress(raw.data(), &raw_size, packed, packed_size) != MZ_OK || raw_size != size)
++            return fmt::format("memory block {:#x} doesn't unpack", block.address);
++        for (const auto &[at, n] : outside_keep(block.address, size, keep)) {
++            Address address = at;
++            uint32_t left = n;
++            while (left > 0) {
++                const uint32_t piece = std::min(left, PAGE - (address % PAGE));
++                const uint8_t *source = raw.data() + (address - block.address);
++                if (std::memcmp(Ptr<const uint8_t>(address).get(mem), source, piece) != 0) {
++                    release_protection(mem, address, piece);
++                    std::memcpy(Ptr<uint8_t>(address).get(mem), source, piece);
++                    if (!changed.empty() && changed.back().first + changed.back().second == address)
++                        changed.back().second += piece;
++                    else
++                        changed.emplace_back(address, piece);
++                }
++                address += piece;
++                left -= piece;
++            }
++        }
++    }
++    for (const auto &[address, size] : changed)
++        kernel.invalidate_jit_cache(address, size);
++
++    if (!in.section(KERNEL_TAG, version, first))
++        return "no kernel section";
++    uint32_t next_uid = 0;
++    in.get(next_uid);
++
++    if (!in.section(OBJECTS_TAG, version, first) || !in.get(count))
++        return "no object section";
++    const auto thread_by_id = [&](SceUID id) -> ThreadStateRef {
++        const std::lock_guard<std::mutex> lock(kernel.mutex);
++        const auto it = kernel.threads.find(id);
++        return it == kernel.threads.end() ? ThreadStateRef{} : it->second;
++    };
++    for_each_object(kernel, [&](uint8_t, auto &object) {
++        using T = std::remove_cvref_t<decltype(object)>;
++        if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
++            const auto guard = object.lock();
++            object.clear_owner();
++            object.lock_count = 0;
++        } else if constexpr (std::is_same_v<T, EventFlag>) {
++            const auto guard = object.lock();
++            object.clear_holder();
++            object.holds = 0;
++        } else if constexpr (std::is_same_v<T, RWLock>) {
++            const auto guard = object.lock();
++            object.clear_write_owner();
++            object.lock_count = 0;
++        }
++    });
++    std::string problem;
++    for (uint32_t i = 0; i < count && problem.empty(); ++i) {
++        ObjectHeader header{};
++        if (!in.get(header))
++            return "damaged object section";
++        const Ref<KernelObject> found = find_object(kernel, header.kernel_table, header.uid);
++        if (!found || class_value(found->get_uid_class()) != header.uid_class)
++            return fmt::format("kernel object {:#x} is not the same object now", header.uid);
++        const auto restore = [&]<typename T>(T &object) {
++            if constexpr (std::is_same_v<T, Callback>) {
++                Callback::Notification pending{};
++                in.get(pending);
++                if (const ThreadStateRef owner = thread_by_id(object.thread_id)) {
++                    const std::lock_guard<std::mutex> lock(owner->thread_mutex);
++                    object.pending = pending;
++                }
++            } else if constexpr (std::is_same_v<T, Semaphore>) {
++                const auto guard = object.lock();
++                in.get(object.val);
++            } else if constexpr (std::is_same_v<T, EventFlag>) {
++                SceUInt32 flags = 0;
++                SceUID holder = 0;
++                int holds = 0;
++                in.get(flags);
++                in.get(holder);
++                in.get(holds);
++                const ThreadStateRef thread = holder ? thread_by_id(holder) : ThreadStateRef{};
++                const auto guard = object.lock();
++                object.flags = flags;
++                if (thread && holds > 0) {
++                    object.set_holder(*thread);
++                    object.holds = holds;
++                }
++            } else if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
++                SceInt32 lock_count = 0;
++                SceUID owner = 0;
++                in.get(lock_count);
++                in.get(owner);
++                const ThreadStateRef thread = owner ? thread_by_id(owner) : ThreadStateRef{};
++                if (owner && !thread) {
++                    problem = fmt::format("mutex {:#x} belongs to a thread that is gone", object.uid);
++                    return;
++                }
++                const auto guard = object.lock();
++                if (thread)
++                    object.set_owner(*thread);
++                object.lock_count = lock_count;
++            } else if constexpr (std::is_same_v<T, RWLock>) {
++                SceInt32 lock_count = 0;
++                SceUID writer = 0;
++                in.get(lock_count);
++                in.get(writer);
++                const ThreadStateRef thread = writer ? thread_by_id(writer) : ThreadStateRef{};
++                const auto guard = object.lock();
++                if (thread)
++                    object.set_write_owner(*thread);
++                object.lock_count = lock_count;
++            } else if constexpr (std::is_same_v<T, SimpleEvent> || std::is_same_v<T, Timer> || std::is_same_v<T, MsgPipe>) {
++                const auto guard = object.lock();
++                in.get(object.pattern);
++                in.get(object.last_user_data);
++                if constexpr (std::is_same_v<T, MsgPipe>) {
++                    SceSize capacity = 0;
++                    in.get(capacity);
++                    if (capacity != object.capacity) {
++                        problem = fmt::format("message pipe {:#x} has another size now", object.uid);
++                        return;
++                    }
++                    in.get(object.write_pos);
++                    in.get(object.read_pos);
++                    in.get(object.held);
++                    in.bytes(object.buffer.get(), capacity);
++                    object.waiting_side = MsgPipe::Side::none;
++                    object.side_count = 0;
++                    object.head_partial = false;
++                }
++            }
++        };
++        switch (static_cast<UidClass>(header.uid_class)) {
++        case UidClass::semaphore: restore(*ref_cast<Semaphore>(found)); break;
++        case UidClass::event_flag: restore(*ref_cast<EventFlag>(found)); break;
++        case UidClass::mutex: restore(*ref_cast<HeavyMutex>(found)); break;
++        case UidClass::lw_mutex: restore(*ref_cast<LwMutex>(found)); break;
++        case UidClass::rw_lock: restore(*ref_cast<RWLock>(found)); break;
++        case UidClass::simple_event: restore(*ref_cast<SimpleEvent>(found)); break;
++        case UidClass::timer: restore(*ref_cast<Timer>(found)); break;
++        case UidClass::msg_pipe: restore(*ref_cast<MsgPipe>(found)); break;
++        case UidClass::callback: restore(*ref_cast<Callback>(found)); break;
++        default: break;
++        }
++        if (!in.ok())
++            return "damaged object section";
++    }
++    if (!problem.empty())
++        return problem;
++
++    if (!in.section(THREADS_TAG, version, first) || !in.get(count))
++        return "no thread section";
++    for (uint32_t i = 0; i < count; ++i) {
++        ThreadRecord r{};
++        if (!in.get(r))
++            return "damaged thread section";
++        const ThreadStateRef thread = thread_by_id(r.id);
++        if (!thread)
++            return fmt::format("thread {:#x} is gone", r.id);
++        ThreadState &t = *thread;
++        const std::lock_guard<std::mutex> lock(t.thread_mutex);
++        t.signal_pending = r.signal_pending;
++        t.callback_pending = r.callback_pending;
++        t.returned_value = r.returned_value;
++        t.last_cpu = r.last_cpu;
++        t.change_cpu_count = r.change_cpu_count;
++        if (t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted)
++            continue;
++        t.priority = r.priority;
++        t.affinity_mask = r.affinity_mask;
++        CPUContext ctx = r.context;
++        if (r.phase == Phase::waiting)
++            ctx.set_pc(ctx.get_pc() - arm::ARM_INSTRUCTION_SIZE);
++        t.cpu->set_context(ctx);
++        t.cpu->set_tpidruro(r.tpidruro);
++        t.cpu->clear_exclusive();
++        t.display_waits = r.display_waits;
++        for (uint64_t &base : t.display_waits.bases)
++            base = uint64_t(int64_t(base) + vblank_shift);
++    }
++
++    kernel.next_uid.store(next_uid);
++    return {};
++}
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index fd9b40ea4d..1bc9214aa8 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -354,7 +354,10 @@ std::optional<uint32_t> ThreadState::enter_guest(std::unique_lock<std::mutex> &l
+     ctx.place_call(mem, fn, cpu->return_pc, args);
+     cpu->set_context(ctx);
+     // A call runs inside a kernel call, so a hold before its first instruction finds the thread there
+-    return run_guest(lock, true);
++    ++guest_call_depth;
++    const std::optional<uint32_t> returned = run_guest(lock, true);
++    --guest_call_depth;
++    return returned;
+ }
+ 
+ std::optional<uint32_t> ThreadState::call_guest(Address fn, std::initializer_list<uint32_t> args) {
+@@ -544,7 +547,7 @@ void ThreadState::set_ending(Ending how) {
+ }
+ 
+ bool ThreadState::held() const {
+-    return !exiting() && (debugger_hold || vm_suspend_count > 0 || kernel.is_threads_paused());
++    return !exiting() && (debugger_hold || vm_suspend_count > 0 || (kernel.is_threads_paused() && id != kernel.pause_exempt.load()));
+ }
+ 
+ void ThreadState::stop_for_holds(std::unique_lock<std::mutex> &lock) {
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+index ad2b939da1..d732324414 100644
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -942,6 +942,15 @@ static void display_entry_thread(EmuEnvState &emuenv) {
+ 
+         free(emuenv.mem, display_callback->data);
+         display_queue.pop();
++
++        std::function<void()> boundary;
++        {
++            const std::lock_guard<std::mutex> lock(emuenv.gxm.frame_boundary_mutex);
++            boundary = std::move(emuenv.gxm.frame_boundary);
++            emuenv.gxm.frame_boundary = nullptr;
++        }
++        if (boundary)
++            boundary();
+     }
+ }
+ 
+@@ -1304,6 +1313,7 @@ static int destroy_gxm_context(EmuEnvState &emuenv, SceGxmContext *context, cons
+     }
+ 
+     context->~SceGxmContext();
++    emuenv.gxm.untrack_host_object(Ptr<SceGxmContext>(context, emuenv.mem).address());
+     return 0;
+ }
+ 
+@@ -1389,6 +1399,7 @@ static int destroy_gxm_render_target(EmuEnvState &emuenv, SceGxmRenderTarget *re
+     }
+ 
+     emuenv.gxm.render_targets.erase(tracked_render_target);
++    emuenv.gxm.untrack_host_object(render_target_addr);
+     free(emuenv.mem, Ptr<SceGxmRenderTarget>(render_target_addr));
+     return 0;
+ }
+@@ -1997,6 +2008,7 @@ EXPORT(int, sceGxmCreateContext, const SceGxmContextParams *params, Ptr<SceGxmCo
+ 
+     SceGxmContext *ctx = context->get(emuenv.mem);
+     new (ctx) SceGxmContext(emuenv.gxm.callback_lock);
++    emuenv.gxm.track_host_object(context->address(), sizeof(SceGxmContext));
+ 
+     ctx->state.fragment_ring_buffer = params->fragmentRingBufferMem;
+     ctx->state.vertex_ring_buffer = params->vertexRingBufferMem;
+@@ -2007,6 +2019,7 @@ EXPORT(int, sceGxmCreateContext, const SceGxmContextParams *params, Ptr<SceGxmCo
+ 
+     if (!renderer::create_context(*emuenv.renderer, ctx->renderer)) {
+         ctx->~SceGxmContext();
++        emuenv.gxm.untrack_host_object(context->address());
+         context->reset();
+         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
+     }
+@@ -2048,6 +2061,7 @@ EXPORT(int, sceGxmCreateDeferredContext, SceGxmDeferredContextParams *params, Pt
+     *deferredContext = Ptr<SceGxmContext>(align(params->hostMem.address(), 8));
+     SceGxmContext *ctx = deferredContext->get(emuenv.mem);
+     new (ctx) SceGxmContext(emuenv.gxm.callback_lock);
++    emuenv.gxm.track_host_object(deferredContext->address(), sizeof(SceGxmContext));
+ 
+     ctx->state.vertex_memory_callback = params->vertexCallback;
+     ctx->state.fragment_memory_callback = params->fragmentCallback;
+@@ -2081,6 +2095,7 @@ EXPORT(int, sceGxmCreateRenderTarget, const SceGxmRenderTargetParams *params, Pt
+     if (!*renderTarget) {
+         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
+     }
++    emuenv.gxm.track_host_object(renderTarget->address(), sizeof(SceGxmRenderTarget));
+ 
+     SceGxmRenderTarget *const rt = renderTarget->get(emuenv.mem);
+     if (!renderer::create_render_target(*emuenv.renderer, rt->renderer, params)) {
+@@ -2234,6 +2249,16 @@ EXPORT(void, sceGxmDepthStencilSurfaceSetForceStoreMode, SceGxmDepthStencilSurfa
+     surface->force_store = static_cast<bool>(forceStore);
+ }
+ 
++bool gxm_scene_open(const GxmState &gxm) {
++    for (const auto &[context, _] : gxm.immediate_contexts)
++        if (context->state.active)
++            return true;
++    for (const auto &[context, _] : gxm.deferred_contexts)
++        if (context->state.active)
++            return true;
++    return false;
++}
++
+ EXPORT(int, sceGxmDestroyContext, Ptr<SceGxmContext> context) {
+     TRACY_FUNC(sceGxmDestroyContext, context);
+     return destroy_gxm_context(emuenv, context, false);
+@@ -4527,6 +4552,7 @@ static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceG
+     }
+     T *const memory = ptr.get(emuenv.mem);
+     new (memory) T;
++    emuenv.gxm.track_host_object(ptr.address(), sizeof(T));
+     return ptr;
+ }
+ 
+@@ -4540,6 +4566,7 @@ static void free_callbacked(EmuEnvState &emuenv, SceUID thread_id, SceGxmShaderP
+         LOG_ERROR("Empty hostFreeCallback");
+         return;
+     }
++    emuenv.gxm.untrack_host_object(data);
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     thread->call_guest(shaderPatcher->params.hostFreeCallback.address(), { shaderPatcher->params.userData.address(), data });
+ }
+@@ -4919,6 +4946,7 @@ EXPORT(int, sceGxmSyncObjectCreate, Ptr<SceGxmSyncObject> *syncObject) {
+     }
+ 
+     renderer::create(syncObject->get(emuenv.mem), *emuenv.renderer);
++    emuenv.gxm.track_host_object(syncObject->address(), sizeof(SceGxmSyncObject));
+     {
+         std::lock_guard<std::mutex> lock(emuenv.gxm.sync_objects_mutex);
+         emuenv.gxm.sync_objects.emplace(syncObject->get(emuenv.mem));
+@@ -4937,6 +4965,7 @@ EXPORT(int, sceGxmSyncObjectDestroy, Ptr<SceGxmSyncObject> syncObject) {
+         emuenv.gxm.sync_objects.erase(syncObject.get(emuenv.mem));
+     }
+     renderer::destroy(syncObject.get(emuenv.mem), *emuenv.renderer);
++    emuenv.gxm.untrack_host_object(syncObject.address());
+     free(emuenv.mem, syncObject);
+ 
+     return 0;

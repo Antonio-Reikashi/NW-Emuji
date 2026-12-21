@@ -1,0 +1,836 @@
+/*
+ * Xbox 360 engine, C interface for the host app.
+ * Released under the BSD license - see LICENSE in the root for more details.
+ */
+
+#include "x360_core/x360_core.h"
+
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <cstddef>
+#include <vector>
+
+#include "x360_core/audio_output.h"
+#include "x360_core/disc_drive.h"
+#include "x360_core/pad_input.h"
+#include "x360_core/video_output.h"
+#include "xenia/apu/audio_system.h"
+#include "xenia/base/clock.h"
+#if XE_NW_FRAME_PIPELINE
+#include "xenia/ui/metal/frame_pipeline.h"
+#endif
+#if X360C_WITH_METAL
+namespace xe::gpu::metal {
+uint32_t PendingCompileCount();
+bool PreparationProgress(uint32_t& done, uint32_t& total);
+void SkipPreparation();
+}
+#endif
+#include "xenia/base/cvar.h"
+#include "xenia/base/exception_handler.h"
+#include "xenia/base/logging.h"
+#include "xenia/base/threading.h"
+#include "xenia/emulator.h"
+#include "xenia/gpu/gpu_flags.h"
+#include "xenia/gpu/graphics_system.h"
+#include "xenia/kernel/guest_scheduler.h"
+#include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xtimer.h"
+#include "xenia/kernel/xam/xam_state.h"
+#include "xenia/kernel/util/xex2_info.h"
+#include "xenia/kernel/util/xex2_util.h"
+
+DECLARE_int32(draw_resolution_scale_x);
+DECLARE_int32(draw_resolution_scale_y);
+#if X360C_WITH_METAL
+DECLARE_bool(metal_presenter_use_metalfx);
+DECLARE_int32(user_language);
+DECLARE_int32(user_country);
+#endif
+
+#ifndef X360C_VERSION_STRING
+#define X360C_VERSION_STRING "0.1.0"
+#endif
+
+namespace {
+
+struct Session {
+  std::mutex lock;
+  std::unique_ptr<xe::Emulator> emulator;
+  bool running = false;
+  bool paused = false;
+  bool stopped = false;
+  int32_t language = 0;
+  int32_t country = 0;
+  int32_t preferred_language = 0;
+  std::string profile_name;
+  bool muted = false;
+  std::atomic<bool> title_ended{false};
+  std::atomic<bool> launching{false};
+  x360c_frame_fn frame_fn = nullptr;
+  void* frame_ctx = nullptr;
+  std::chrono::steady_clock::time_point rate_start;
+  uint32_t rate_frames_start = 0;
+  float fps = 0.0f;
+  uint64_t cpu_ns_start = 0;
+  float cpu_cores = 0.0f;
+};
+
+Session& session() {
+  static Session* s = new Session();
+  return *s;
+}
+
+class Launching {
+ public:
+  explicit Launching(std::atomic<bool>& flag) : flag_(flag) {
+    flag_.store(true);
+  }
+  ~Launching() { flag_.store(false); }
+  Launching(const Launching&) = delete;
+  Launching& operator=(const Launching&) = delete;
+
+ private:
+  std::atomic<bool>& flag_;
+};
+
+thread_local std::string last_error;
+
+int Fail(const std::string& message) {
+  last_error = message;
+  XELOGE("x360c: {}", message);
+  return -1;
+}
+
+uint64_t ProcessCpuNs() {
+  rusage usage = {};
+  getrusage(RUSAGE_SELF, &usage);
+  auto ns = [](const timeval& t) {
+    return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_usec) * 1000ull;
+  };
+  return ns(usage.ru_utime) + ns(usage.ru_stime);
+}
+
+std::filesystem::path ExecutableIn(const std::filesystem::path& path) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(path, ec)) {
+    return path / "default.xex";
+  }
+  return path;
+}
+
+bool ReadXexHeader(const std::filesystem::path& file,
+                   std::vector<uint8_t>& out) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) {
+    return false;
+  }
+  uint8_t fixed[0x18];
+  if (!in.read(reinterpret_cast<char*>(fixed), sizeof(fixed))) {
+    return false;
+  }
+  if (std::memcmp(fixed, "XEX2", 4) != 0) {
+    return false;
+  }
+  uint32_t header_size = (uint32_t(fixed[8]) << 24) |
+                         (uint32_t(fixed[9]) << 16) |
+                         (uint32_t(fixed[10]) << 8) | fixed[11];
+  if (header_size < sizeof(fixed) || header_size > (4u << 20)) {
+    return false;
+  }
+  out.resize(header_size);
+  in.seekg(0);
+  return bool(in.read(reinterpret_cast<char*>(out.data()), header_size));
+}
+
+uint32_t TitleRegions(const std::filesystem::path& file) {
+  std::vector<uint8_t> header;
+  if (!ReadXexHeader(file, header)) {
+    return xe::XEX_REGION_ALL;
+  }
+  auto* xex = reinterpret_cast<const xe::xex2_header*>(header.data());
+  const uint64_t at = uint64_t(xex->security_offset) +
+                      offsetof(xe::xex2_security_info, region);
+  if (at + 4 > header.size()) {
+    return xe::XEX_REGION_ALL;
+  }
+  const uint32_t regions = xe::load_and_swap<uint32_t>(header.data() + at);
+  return regions ? regions : uint32_t(xe::XEX_REGION_ALL);
+}
+
+uint32_t RegionOf(int32_t country) {
+  switch (country) {
+    case 13: case 16: case 71: case 103:
+      return xe::XEX_REGION_NTSCU;
+    case 53:
+      return xe::XEX_REGION_NTSCJ_JAPAN;
+    case 20:
+      return xe::XEX_REGION_NTSCJ_CHINA;
+    case 39: case 56: case 91: case 101:
+      return xe::XEX_REGION_NTSCJ & ~uint32_t(xe::XEX_REGION_NTSCJ_JAPAN |
+                                              xe::XEX_REGION_NTSCJ_CHINA);
+    case 6: case 76:
+      return xe::XEX_REGION_PAL_AU_NZ;
+    default:
+      return xe::XEX_REGION_PAL & ~uint32_t(xe::XEX_REGION_PAL_AU_NZ);
+  }
+}
+
+std::vector<int32_t> CountriesFor(int32_t language) {
+  switch (language) {
+    case 1: return {103, 35, 6, 16};
+    case 2: return {53};
+    case 3: return {24, 5, 18};
+    case 4: return {34, 16, 8};
+    case 5: return {31, 71};
+    case 6: return {50, 18};
+    case 7: return {56};
+    case 8: return {101, 39};
+    case 9: return {84, 13};
+    case 10: return {20, 91};
+    case 11: return {82};
+    case 12: return {88};
+    default: return {};
+  }
+}
+
+void ChooseLocale(uint32_t regions, int32_t language, int32_t country,
+                  int32_t preferred, int32_t& out_language,
+                  int32_t& out_country) {
+  auto allowed = [&](int32_t candidate) {
+    return (RegionOf(candidate) & regions) != 0;
+  };
+  auto country_for = [&](int32_t lang) {
+    for (int32_t candidate : CountriesFor(lang)) {
+      if (allowed(candidate)) return candidate;
+    }
+    return 0;
+  };
+  out_language = language;
+  if (!out_language) {
+    const int32_t wanted = preferred > 0 ? preferred : 1;
+    if (country ? allowed(country) : country_for(wanted) != 0) {
+      out_language = wanted;
+    }
+  }
+  if (!out_language) {
+    static constexpr struct {
+      uint32_t region;
+      int32_t language;
+    } kHome[] = {{xe::XEX_REGION_NTSCU, 1},
+                 {xe::XEX_REGION_NTSCJ_JAPAN, 2},
+                 {xe::XEX_REGION_NTSCJ_CHINA, 10},
+                 {xe::XEX_REGION_NTSCJ, 7},
+                 {xe::XEX_REGION_PAL, 1}};
+    out_language = 1;
+    for (const auto& home : kHome) {
+      if (regions & home.region) {
+        out_language = home.language;
+        break;
+      }
+    }
+  }
+  out_country = country ? country : country_for(out_language);
+  if (!out_country) {
+    for (int32_t candidate : {103, 53, 56, 20, 35, 6}) {
+      if (allowed(candidate)) {
+        out_country = candidate;
+        break;
+      }
+    }
+  }
+  if (!out_country) {
+    out_country = 103;
+  }
+}
+
+void BuildArguments(const x360c_options& options,
+                    std::vector<std::string>& args) {
+  args.push_back("x360c");
+  args.push_back("--cpu=interp");
+#if !XE_NET_OFFLINE
+  args.push_back("--network_transport=off");
+  args.push_back("--network_upnp=false");
+#endif
+
+  args.push_back("--discord=false");
+  args.push_back("--guest_spin_sleep_us=200");
+  args.push_back("--guest_poll_wait=true");
+  args.push_back("--interp_fused_pairs=true");
+  args.push_back("--interp_inline_saverest=true");
+  args.push_back("--interp_fused_pairs_wide=true");
+  if (options.log_path && *options.log_path) {
+    args.push_back(std::string("--log_file=") + options.log_path);
+  }
+  args.push_back("--log_to_stdout=false");
+  args.push_back("--log_level=" + std::to_string(options.log_level));
+  if (const char* extra = std::getenv("X360C_ARGS")) {
+    std::string all(extra);
+    size_t start = 0;
+    while (start < all.size()) {
+      size_t end = all.find(' ', start);
+      if (end == std::string::npos) end = all.size();
+      if (end > start) args.push_back(all.substr(start, end - start));
+      start = end + 1;
+    }
+  }
+}
+
+void SignIn(xe::Emulator* emulator, const std::string& profile_name) {
+  auto* kernel = emulator->kernel_state();
+  auto* xam = kernel ? kernel->xam_state() : nullptr;
+  if (!xam) {
+    return;
+  }
+  auto* profiles = xam->profile_manager();
+  const auto* accounts = profiles->GetAccounts();
+  if (accounts->empty() &&
+      !profiles->CreateProfile(profile_name.empty() ? "Player" : profile_name,
+                               false)) {
+    XELOGW("x360c: could not create the profile");
+  }
+  if (!accounts->empty()) {
+    profiles->Login(accounts->begin()->first, 0, false);
+  }
+}
+
+void ApplyPause(bool paused) {
+  Session& s = session();
+  if (!s.emulator) {
+    return;
+  }
+  x360core::SetAudioPaused(paused);
+  if (auto* audio = s.emulator->audio_system()) {
+    audio->SetPaused(paused);
+  }
+  xe::threading::SetMultiWaitRest(paused && cvars::pause_rest);
+  if (auto* graphics = s.emulator->graphics_system()) {
+    graphics->SetVblankPaused(paused);
+  }
+  if (auto* kernel = s.emulator->kernel_state()) {
+    if (auto* scheduler = kernel->guest_scheduler()) {
+      if (!paused) {
+        kernel->SetTimestampPaused(false);
+      }
+      scheduler->SetPaused(paused);
+      if (paused) {
+        kernel->SetTimestampPaused(true);
+      }
+    }
+  }
+}
+
+void ApplySpeed(int times) {
+  if (xe::Clock::guest_time_scalar() == double(times)) {
+    return;
+  }
+  x360core::audio_controls().fast.store(times != 1);
+  xe::Clock::set_guest_time_scalar(times);
+  Session& s = session();
+  if (!s.emulator) {
+    return;
+  }
+  if (auto* kernel = s.emulator->kernel_state()) {
+    xe::kernel::XTimer::TimeScalarChangedAll();
+    if (auto* scheduler = kernel->guest_scheduler()) {
+      scheduler->TimeScalarChanged();
+    }
+  }
+  if (auto* audio = s.emulator->audio_system()) {
+    audio->TimeScalarChanged();
+  }
+}
+
+}
+
+extern "C" {
+
+const char* x360c_version(void) { return X360C_VERSION_STRING; }
+
+int x360c_unencrypted_only(void) { return 1; }
+
+int x360c_probe(const char* path, x360c_title* out, uint8_t* icon,
+                uint32_t icon_capacity) {
+  if (!path || !out) {
+    return Fail("probe: no path");
+  }
+  std::memset(out, 0, sizeof(*out));
+  std::filesystem::path file = ExecutableIn(std::filesystem::u8path(path));
+  std::vector<uint8_t> header;
+  if (!ReadXexHeader(file, header)) {
+    return Fail("probe: no readable executable");
+  }
+  out->flags |= X360C_TITLE_EXECUTABLE_FOUND;
+  auto* xex = reinterpret_cast<const xe::xex2_header*>(header.data());
+  uint32_t count = xex->header_count;
+  if (0x18 + uint64_t(count) * 8 > header.size()) {
+    return Fail("probe: damaged executable header");
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& opt = xex->headers[i];
+    const uint32_t needed = opt.key == XEX_HEADER_EXECUTION_INFO
+                                ? sizeof(xe::xex2_opt_execution_info)
+                                : opt.key == XEX_HEADER_FILE_FORMAT_INFO ? 8 : 0;
+    if (needed && (uint64_t(opt.offset) + needed > header.size() ||
+                   uint32_t(opt.offset) < 0x18 + count * 8 ||
+                   (uint32_t(opt.offset) & 3))) {
+      return Fail("probe: invalid optional header");
+    }
+  }
+  xe::xex2_opt_execution_info* exec = nullptr;
+  if (xe::GetXexOptHeader(xex, XEX_HEADER_EXECUTION_INFO, &exec) &&
+      reinterpret_cast<uint8_t*>(exec) + sizeof(*exec) <=
+          header.data() + header.size()) {
+    out->media_id = exec->media_id;
+    out->title_id = exec->title_id;
+    out->disc_number = exec->disc_number;
+    out->disc_count = exec->disc_count;
+  }
+  xe::xex2_opt_file_format_info* format = nullptr;
+  if (xe::GetXexOptHeader(xex, XEX_HEADER_FILE_FORMAT_INFO, &format) &&
+      reinterpret_cast<uint8_t*>(format) + 8 <= header.data() + header.size()) {
+    if (format->encryption_type != xe::XEX_ENCRYPTION_NONE) {
+      out->flags |= X360C_TITLE_ENCRYPTED;
+    }
+    if (format->compression_type != xe::XEX_COMPRESSION_NONE) {
+      out->flags |= X360C_TITLE_COMPRESSED;
+    }
+  }
+  std::string name = std::filesystem::u8path(path).filename().string();
+  if (name == "default.xex") {
+    name = std::filesystem::u8path(path).parent_path().filename().string();
+  }
+  std::snprintf(out->name, sizeof(out->name), "%s", name.c_str());
+  return 0;
+}
+
+int x360c_create(const x360c_options* options) {
+  Session& s = session();
+  Launching launching(s.launching);
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!options || !options->data_dir || !options->cache_dir) {
+    return Fail("create: data and cache folders are needed");
+  }
+  if (s.emulator) {
+    if (s.running) {
+      return Fail("create: a title is running");
+    }
+    s.language = options->language;
+    s.country = options->country;
+    s.preferred_language = options->preferred_language;
+    s.profile_name = options->profile_name ? options->profile_name : "";
+    return 0;
+  }
+  std::vector<std::string> args;
+  BuildArguments(*options, args);
+  s.language = options->language;
+  s.country = options->country;
+  s.preferred_language = options->preferred_language;
+  s.profile_name = options->profile_name ? options->profile_name : "";
+  std::vector<char*> argv;
+  for (auto& a : args) {
+    if (&a != &args.front()) {
+      size_t eq = a.find('=');
+      std::string name = a.substr(2, eq == std::string::npos ? std::string::npos
+                                                             : eq - 2);
+      bool known = (cvar::CmdVars && cvar::CmdVars->count(name)) ||
+                   (cvar::ConfigVars && cvar::ConfigVars->count(name));
+      if (!known) {
+        continue;
+      }
+    }
+    argv.push_back(a.data());
+  }
+  argv.push_back(nullptr);
+  int argc = int(argv.size()) - 1;
+  char** argvp = argv.data();
+  cvar::ParseLaunchArguments(argc, argvp, "", {});
+  static bool logging_started = false;
+  if (!logging_started) {
+    xe::InitializeLogging("x360c");
+    logging_started = true;
+  }
+
+  std::filesystem::path data = std::filesystem::u8path(options->data_dir);
+  std::filesystem::path cache = std::filesystem::u8path(options->cache_dir);
+  std::error_code ec;
+  std::filesystem::create_directories(data / "content", ec);
+  std::filesystem::create_directories(cache, ec);
+
+  auto emulator = std::make_unique<xe::Emulator>("", data, data / "content",
+                                                 cache);
+  xe::X_STATUS result = emulator->Setup(
+      nullptr, nullptr, true,
+      [](xe::cpu::Processor* processor) {
+        return x360core::UnitAudioSystem::Create(processor);
+      },
+      []() { return x360core::CreateGraphicsSystem(); },
+      [](xe::ui::Window* window) {
+        std::vector<std::unique_ptr<xe::hid::InputDriver>> drivers;
+        drivers.emplace_back(x360core::CreatePadDriver(window));
+        return drivers;
+      });
+  if (XFAILED(result)) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "create: setup failed %08X", result);
+    return Fail(text);
+  }
+  auto on_title_end = []() {
+    x360core::StopDiscs();
+    session().title_ended.store(true);
+    x360core::audio_controls().muted.store(true);
+    return true;
+  };
+  emulator->set_on_exit_to_dashboard(on_title_end);
+  emulator->set_on_power_off(on_title_end);
+  s.emulator = std::move(emulator);
+  return 0;
+}
+
+int x360c_set_surface(void* metal_layer, uint32_t width, uint32_t height,
+                      float scale) {
+  x360core::SetSurface(metal_layer, width, height, scale);
+  return 0;
+}
+
+int x360c_run(const char* path, x360c_progress_fn progress, void* ctx) {
+  Session& s = session();
+  Launching launching(s.launching);
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.emulator) {
+    return Fail("run: not created");
+  }
+  if (s.running) {
+    return Fail("run: a title is running");
+  }
+  x360c_title title;
+  if (x360c_probe(path, &title, nullptr, 0) != 0) {
+    return -1;
+  }
+  if (title.flags & X360C_TITLE_ENCRYPTED) {
+    return Fail("run: the executable is encrypted");
+  }
+  if (progress) progress(ctx, X360C_STAGE_LOADING, 0, 1);
+  xe::X_STATUS result = s.emulator->SetupSubsystems();
+  if (XFAILED(result)) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "run: subsystems failed %08X", result);
+    return Fail(text);
+  }
+#if XE_NW_FRAME_PIPELINE
+  xe::ui::metal::BeginFrameSession();
+#endif
+  x360core::SetFrameCallback(s.frame_fn, s.frame_ctx);
+  x360core::AttachPresentation(s.emulator->graphics_system());
+  auto executable = ExecutableIn(std::filesystem::u8path(path));
+  const uint32_t regions = TitleRegions(executable);
+  int32_t language = 0, country = 0;
+  ChooseLocale(regions, s.language, s.country, s.preferred_language, language,
+               country);
+  cvars::user_language = language;
+  cvars::user_country = country;
+  XELOGI("x360c: regions {:08X}, console language {}, country {}", regions,
+         language, country);
+  xe::ExceptionHandler::MoveToFront();
+  SignIn(s.emulator.get(), s.profile_name);
+  s.title_ended.store(false);
+  s.stopped = false;
+  x360core::audio_controls().paused.store(false);
+  x360core::audio_controls().muted.store(s.muted);
+  x360core::StartDiscs(s.emulator.get(), title, executable);
+  result = s.emulator->LaunchPath(executable);
+  if (XFAILED(result)) {
+    x360core::StopDiscs();
+    char text[64];
+    std::snprintf(text, sizeof(text), "run: launch failed %08X", result);
+    return Fail(text);
+  }
+  s.running = true;
+  s.rate_start = std::chrono::steady_clock::now();
+  s.rate_frames_start = xe::logging::GetFrameNumber();
+  s.cpu_ns_start = ProcessCpuNs();
+  if (progress) progress(ctx, X360C_STAGE_RUNNING, 1, 1);
+  return 0;
+}
+
+int x360c_swap_disc(const char* folder) {
+  int result = x360core::SwapDisc(folder);
+  switch (result) {
+    case X360C_E_DISC_TITLE: last_error = "disc belongs to another title"; break;
+    case X360C_E_DISC_COUNT: last_error = "disc count mismatch"; break;
+    case X360C_E_DISC_NUMBER: last_error = "wrong disc number"; break;
+    case X360C_E_DISC_ENCRYPTED: last_error = "encrypted disc"; break;
+    case X360C_E_DISC_FOLDER: last_error = "unreadable disc folder"; break;
+    case X360C_E_DISC_BUSY: last_error = "drive unavailable or request changed"; break;
+  }
+  return result;
+}
+
+int x360c_pause(int paused) {
+  Session& s = session();
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.running) {
+    return Fail("pause: not running");
+  }
+  if (s.paused != bool(paused)) {
+    s.paused = paused != 0;
+    ApplyPause(s.paused);
+#if XE_NW_FRAME_PIPELINE
+    xe::ui::metal::InvalidateFrameHistory();
+#endif
+  }
+  return 0;
+}
+
+int x360c_set_speed(int times) {
+  Session& s = session();
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (times < 1 || times > 10) {
+    return Fail("speed: 1 to 10");
+  }
+  if (!s.running) {
+    return Fail("speed: not running");
+  }
+  ApplySpeed(times);
+  return 0;
+}
+
+int x360c_stop(void) {
+  Session& s = session();
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.running) {
+    return 0;
+  }
+  ApplySpeed(1);
+  x360core::StopDiscs();
+  x360core::audio_controls().muted.store(true);
+  xe::threading::SetMultiWaitRest(false);
+  x360core::DetachPresentation();
+#if XE_NW_FRAME_PIPELINE
+  xe::ui::metal::InvalidateFrameHistory();
+#endif
+  s.emulator->ResetTitle();
+  s.running = false;
+  s.paused = false;
+  s.stopped = true;
+  return 0;
+}
+
+void x360c_destroy(void) {
+  if (session().running) {
+    x360c_stop();
+  }
+  {
+    Session& s = session();
+    std::lock_guard<std::mutex> guard(s.lock);
+    s.emulator.reset();
+    s.stopped = false;
+  }
+  x360core::SetSurface(nullptr, 0, 0, 1.0f);
+}
+
+int x360c_can_restart(void) { return 1; }
+
+void x360c_set_buttons(uint32_t mask) {
+  auto& pad = x360core::pad_state();
+  mask &= 0xFFFFu;
+  const uint32_t before = pad.buttons.exchange(mask, std::memory_order_acq_rel);
+  if (before != mask) {
+    const uint32_t pressed = mask & ~before;
+    if (pressed) {
+      pad.pressed_since_state.fetch_or(pressed, std::memory_order_acq_rel);
+      pad.pressed_since_keystroke.fetch_or(pressed, std::memory_order_acq_rel);
+    }
+    pad.generation.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+static int32_t AxisValue(float v) {
+  if (!(v == v)) return 0;
+  v = std::fmax(-1.0f, std::fmin(1.0f, v));
+  return v >= 0.0f ? int32_t(std::lround(v * 32767.0f))
+                   : int32_t(std::lround(v * 32768.0f));
+}
+
+void x360c_set_sticks(float lx, float ly, float rx, float ry) {
+  auto& pad = x360core::pad_state();
+  pad.lx.store(AxisValue(lx), std::memory_order_relaxed);
+  pad.ly.store(AxisValue(ly), std::memory_order_relaxed);
+  pad.rx.store(AxisValue(rx), std::memory_order_relaxed);
+  pad.ry.store(AxisValue(ry), std::memory_order_relaxed);
+  pad.generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+void x360c_set_triggers(float left, float right) {
+  auto to_byte = [](float v) -> uint32_t {
+    if (!(v == v)) return 0;
+    return uint32_t(std::lround(std::fmax(0.0f, std::fmin(1.0f, v)) * 255.0f));
+  };
+  auto& pad = x360core::pad_state();
+  pad.triggers.store(to_byte(left) | (to_byte(right) << 8),
+                     std::memory_order_relaxed);
+  pad.generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+void x360c_get_vibration(float* left, float* right) {
+  uint32_t v = x360core::pad_state().vibration.load(std::memory_order_relaxed);
+  if (left) *left = float(v & 0xFFFF) / 65535.0f;
+  if (right) *right = float(v >> 16) / 65535.0f;
+}
+
+int x360c_get_stats(x360c_stats* out) {
+  if (!out) {
+    return -1;
+  }
+  Session& s = session();
+  std::memset(out, 0, sizeof(*out));
+  if (s.launching.load()) {
+    out->state = X360C_STATE_IDLE;
+#if X360C_WITH_METAL
+    out->shaders_pending = xe::gpu::metal::PendingCompileCount();
+#endif
+    return 0;
+  }
+  std::lock_guard<std::mutex> guard(s.lock);
+#if XE_NW_FRAME_PIPELINE
+  const auto display = xe::ui::metal::ReadFrameStats();
+  out->presented_frames = display.presented;
+  out->generated_frames = display.generated;
+#endif
+  out->state = s.stopped ? X360C_STATE_STOPPED : X360C_STATE_IDLE;
+  if (!s.running) {
+    return 0;
+  }
+  out->state = s.title_ended.load()
+                   ? X360C_STATE_TITLE_ENDED
+                   : (s.paused ? X360C_STATE_PAUSED : X360C_STATE_RUNNING);
+  auto now = std::chrono::steady_clock::now();
+  double seconds = std::chrono::duration<double>(now - s.rate_start).count();
+  uint32_t frames = xe::logging::GetFrameNumber();
+  if (seconds >= 1.0) {
+    uint64_t cpu_ns = ProcessCpuNs();
+    s.fps = float((frames - s.rate_frames_start) / seconds);
+    s.cpu_cores = float((cpu_ns - s.cpu_ns_start) / 1e9 / seconds);
+    s.rate_start = now;
+    s.rate_frames_start = frames;
+    s.cpu_ns_start = cpu_ns;
+  }
+  out->fps = s.paused ? 0.0f : s.fps;
+  out->cpu_cores = s.cpu_cores;
+  out->frames = frames;
+  out->vblank_hz = float(GetGuestVblankRateHz());
+#if X360C_WITH_METAL
+  out->shaders_pending = xe::gpu::metal::PendingCompileCount();
+#endif
+  return 0;
+}
+
+int x360c_get_preparation(uint32_t* done, uint32_t* total) {
+#if X360C_WITH_METAL
+  uint32_t prepared = 0, all = 0;
+  if (!xe::gpu::metal::PreparationProgress(prepared, all)) {
+    return 0;
+  }
+  if (done) *done = prepared;
+  if (total) *total = all;
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+int x360c_skip_preparation(void) {
+#if X360C_WITH_METAL
+  xe::gpu::metal::SkipPreparation();
+#endif
+  return 0;
+}
+
+void x360c_set_frame_callback(x360c_frame_fn fn, void* ctx) {
+  Session& s = session();
+  std::lock_guard<std::mutex> guard(s.lock);
+  s.frame_fn = fn;
+  s.frame_ctx = ctx;
+  x360core::SetFrameCallback(fn, ctx);
+}
+
+int x360c_set_resolution_scale(int scale) {
+  if (scale < 1 || scale > 3) {
+    return Fail("resolution scale out of range");
+  }
+  Session& s = session();
+  std::lock_guard<std::mutex> guard(s.lock);
+  cvars::draw_resolution_scale_x = scale;
+  cvars::draw_resolution_scale_y = scale;
+  return s.running ? 1 : 0;
+}
+
+int x360c_set_upscale(int mode) {
+#if X360C_WITH_METAL
+  if (mode < 0 || mode > 4) {
+    last_error = "upscale mode out of range";
+    return X360C_E_UNSUPPORTED;
+  }
+#if XE_NW_FRAME_PIPELINE
+  xe::ui::metal::SetFrameUpscale(mode);
+#else
+  cvars::metal_presenter_use_metalfx = mode != 0;
+#endif
+  return 0;
+#else
+  (void)mode;
+  return X360C_E_UNSUPPORTED;
+#endif
+}
+
+int x360c_set_frame_gen(int mode) {
+#if XE_NW_FRAME_PIPELINE
+  if (mode < 0 || mode > 3) return Fail("frame generation mode out of range");
+  xe::ui::metal::SetFrameGeneration(mode);
+  return 0;
+#else
+  if (mode == 0) {
+    return 0;
+  }
+  last_error = "frame generation is not in this build";
+  return X360C_E_UNSUPPORTED;
+#endif
+}
+
+int x360c_capture_frame(uint8_t* pixels, uint32_t capacity, uint32_t* width,
+                        uint32_t* height) {
+  Session& s = session();
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.emulator) {
+    return -1;
+  }
+  return x360core::CaptureFrame(s.emulator->graphics_system(), pixels,
+                                capacity, width, height);
+}
+
+void x360c_set_muted(int muted) {
+  session().muted = muted != 0;
+  x360core::audio_controls().muted.store(muted != 0);
+}
+
+void x360c_set_thermal_state(int state) { (void)state; }
+
+const char* x360c_last_error(void) {
+  return last_error.c_str();
+}
+
+}

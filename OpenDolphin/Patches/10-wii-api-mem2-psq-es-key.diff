@@ -1,0 +1,1677 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index c1f27f8fc9..bc853c8aab 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -515,6 +515,7 @@ add_library(core
+   PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
++  PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
+   PowerPC/CachedInterpreter/CachedInterpreter.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.h
+   PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+diff --git a/Source/Core/Core/IOS/ES/Identity.cpp b/Source/Core/Core/IOS/ES/Identity.cpp
+index 6bfb8082f3..10d352b936 100644
+--- a/Source/Core/Core/IOS/ES/Identity.cpp
++++ b/Source/Core/Core/IOS/ES/Identity.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include "Core/IOS/ES/ES.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ #include <utility>
+ #include <vector>
+ 
+@@ -116,6 +119,11 @@ IPCReply ESDevice::Sign(const IOCtlVRequest& request)
+     return IPCReply(ES_EINVAL);
+ 
+   INFO_LOG_FMT(IOS_ES, "IOCTL_ES_SIGN");
++#ifndef IPHONEOS
++  if (getenv("NW_LOG_ES"))
++    fprintf(stdout, "NWES SIGN size=%u title=%016llx\n", request.in_vectors[0].size,
++            (unsigned long long)m_core.m_title_context.tmd.GetTitleId());
++#endif
+   auto& system = GetSystem();
+   auto& memory = system.GetMemory();
+   u8* ap_cert_out = memory.GetPointerForRange(request.io_vectors[1].address, sizeof(CertECC));
+@@ -135,6 +143,10 @@ IPCReply ESDevice::Sign(const IOCtlVRequest& request)
+ ReturnCode ESCore::VerifySign(const std::vector<u8>& hash, const std::vector<u8>& ecc_signature,
+                               const std::vector<u8>& certs_bytes)
+ {
++#ifndef IPHONEOS
++  if (getenv("NW_LOG_ES"))
++    fprintf(stdout, "NWES VERIFYSIGN size=%zu\n", hash.size());
++#endif
+   const std::map<std::string, ES::CertReader> certs = ES::ParseCertChain(certs_bytes);
+   if (certs.empty())
+     return ES_EINVAL;
+diff --git a/Source/Core/Core/IOS/IOSC.cpp b/Source/Core/Core/IOS/IOSC.cpp
+index 10110e837f..2933d5e730 100644
+--- a/Source/Core/Core/IOS/IOSC.cpp
++++ b/Source/Core/Core/IOS/IOSC.cpp
+@@ -191,9 +191,18 @@ constexpr Common::ec::Signature DEFAULT_SIGNATURE = {{
+ #else
+ constexpr std::array<u8, 512> ROOT_PUBLIC_KEY{};
+ constexpr std::array<u8, 512> ROOT_PUBLIC_KEY_DEV{};
+-constexpr u32 DEFAULT_DEVICE_ID = 0;
+-constexpr u32 DEFAULT_KEY_ID = 0;
+-constexpr std::array<u8, 30> DEFAULT_PRIVATE_KEY{};
++constexpr u32 DEFAULT_DEVICE_ID = 0x4E570001;
++constexpr u32 DEFAULT_KEY_ID = 0x4E570001;
++const std::array<u8, 30> DEFAULT_PRIVATE_KEY = [] {
++  static constexpr char seed[] = "NW-Emuji decrypted-only console key v1";
++  const auto h1 = Common::SHA1::CalculateDigest(reinterpret_cast<const u8*>(seed), sizeof(seed) - 1);
++  const auto h2 = Common::SHA1::CalculateDigest(h1.data(), h1.size());
++  std::array<u8, 30> key{};
++  std::copy_n(h1.begin(), 20, key.begin());
++  std::copy_n(h2.begin(), 10, key.begin() + 20);
++  key[0] = 0;
++  return key;
++}();
+ constexpr Common::ec::Signature DEFAULT_SIGNATURE{};
+ #endif
+ 
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
+new file mode 100644
+index 0000000000..e72497dc6a
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
+@@ -0,0 +1,386 @@
++const float m_dequantizeTable[] = {
++    1.0 / (1ULL << 0),  1.0 / (1ULL << 1),  1.0 / (1ULL << 2),  1.0 / (1ULL << 3),
++    1.0 / (1ULL << 4),  1.0 / (1ULL << 5),  1.0 / (1ULL << 6),  1.0 / (1ULL << 7),
++    1.0 / (1ULL << 8),  1.0 / (1ULL << 9),  1.0 / (1ULL << 10), 1.0 / (1ULL << 11),
++    1.0 / (1ULL << 12), 1.0 / (1ULL << 13), 1.0 / (1ULL << 14), 1.0 / (1ULL << 15),
++    1.0 / (1ULL << 16), 1.0 / (1ULL << 17), 1.0 / (1ULL << 18), 1.0 / (1ULL << 19),
++    1.0 / (1ULL << 20), 1.0 / (1ULL << 21), 1.0 / (1ULL << 22), 1.0 / (1ULL << 23),
++    1.0 / (1ULL << 24), 1.0 / (1ULL << 25), 1.0 / (1ULL << 26), 1.0 / (1ULL << 27),
++    1.0 / (1ULL << 28), 1.0 / (1ULL << 29), 1.0 / (1ULL << 30), 1.0 / (1ULL << 31),
++    (1ULL << 32),       (1ULL << 31),       (1ULL << 30),       (1ULL << 29),
++    (1ULL << 28),       (1ULL << 27),       (1ULL << 26),       (1ULL << 25),
++    (1ULL << 24),       (1ULL << 23),       (1ULL << 22),       (1ULL << 21),
++    (1ULL << 20),       (1ULL << 19),       (1ULL << 18),       (1ULL << 17),
++    (1ULL << 16),       (1ULL << 15),       (1ULL << 14),       (1ULL << 13),
++    (1ULL << 12),       (1ULL << 11),       (1ULL << 10),       (1ULL << 9),
++    (1ULL << 8),        (1ULL << 7),        (1ULL << 6),        (1ULL << 5),
++    (1ULL << 4),        (1ULL << 3),        (1ULL << 2),        (1ULL << 1),
++};
++
++const float m_quantizeTable[] = {
++    (1ULL << 0),        (1ULL << 1),        (1ULL << 2),        (1ULL << 3),
++    (1ULL << 4),        (1ULL << 5),        (1ULL << 6),        (1ULL << 7),
++    (1ULL << 8),        (1ULL << 9),        (1ULL << 10),       (1ULL << 11),
++    (1ULL << 12),       (1ULL << 13),       (1ULL << 14),       (1ULL << 15),
++    (1ULL << 16),       (1ULL << 17),       (1ULL << 18),       (1ULL << 19),
++    (1ULL << 20),       (1ULL << 21),       (1ULL << 22),       (1ULL << 23),
++    (1ULL << 24),       (1ULL << 25),       (1ULL << 26),       (1ULL << 27),
++    (1ULL << 28),       (1ULL << 29),       (1ULL << 30),       (1ULL << 31),
++    1.0 / (1ULL << 32), 1.0 / (1ULL << 31), 1.0 / (1ULL << 30), 1.0 / (1ULL << 29),
++    1.0 / (1ULL << 28), 1.0 / (1ULL << 27), 1.0 / (1ULL << 26), 1.0 / (1ULL << 25),
++    1.0 / (1ULL << 24), 1.0 / (1ULL << 23), 1.0 / (1ULL << 22), 1.0 / (1ULL << 21),
++    1.0 / (1ULL << 20), 1.0 / (1ULL << 19), 1.0 / (1ULL << 18), 1.0 / (1ULL << 17),
++    1.0 / (1ULL << 16), 1.0 / (1ULL << 15), 1.0 / (1ULL << 14), 1.0 / (1ULL << 13),
++    1.0 / (1ULL << 12), 1.0 / (1ULL << 11), 1.0 / (1ULL << 10), 1.0 / (1ULL << 9),
++    1.0 / (1ULL << 8),  1.0 / (1ULL << 7),  1.0 / (1ULL << 6),  1.0 / (1ULL << 5),
++    1.0 / (1ULL << 4),  1.0 / (1ULL << 3),  1.0 / (1ULL << 2),  1.0 / (1ULL << 1),
++};
++
++template <typename SType>
++SType ScaleAndClamp(double ps, u32 st_scale)
++{
++  const float conv_ps = float(ps) * m_quantizeTable[st_scale];
++  constexpr float min = float(std::numeric_limits<SType>::min());
++  constexpr float max = float(std::numeric_limits<SType>::max());
++
++  return SType(std::clamp(conv_ps, min, max));
++}
++
++template <typename T>
++T ReadUnpaired(NWPsqMem& mmu, u32 addr)
++{
++  return mmu.Read<T>(addr);
++}
++
++template <typename T>
++std::pair<T, T> ReadPair(NWPsqMem& mmu, u32 addr);
++
++template <>
++std::pair<u8, u8> ReadPair<u8>(NWPsqMem& mmu, u32 addr)
++{
++  const u16 val = mmu.Read<u16>(addr);
++  return {u8(val >> 8), u8(val)};
++}
++
++template <>
++std::pair<u16, u16> ReadPair<u16>(NWPsqMem& mmu, u32 addr)
++{
++  const u32 val = mmu.Read<u32>(addr);
++  return {u16(val >> 16), u16(val)};
++}
++
++template <>
++std::pair<u32, u32> ReadPair<u32>(NWPsqMem& mmu, u32 addr)
++{
++  const u64 val = mmu.Read<u64>(addr);
++  return {u32(val >> 32), u32(val)};
++}
++
++template <typename T>
++void WriteUnpaired(NWPsqMem& mmu, T val, u32 addr)
++{
++  mmu.Write<T>(val, addr);
++}
++
++template <typename T>
++void WritePair(NWPsqMem& mmu, T val1, T val2, u32 addr);
++
++template <>
++void WritePair<u8>(NWPsqMem& mmu, u8 val1, u8 val2, u32 addr)
++{
++  mmu.Write<u16>((u16{val1} << 8) | u16{val2}, addr);
++}
++
++template <>
++void WritePair<u16>(NWPsqMem& mmu, u16 val1, u16 val2, u32 addr)
++{
++  mmu.Write<u32>((u32{val1} << 16) | u32{val2}, addr);
++}
++
++template <>
++void WritePair<u32>(NWPsqMem& mmu, u32 val1, u32 val2, u32 addr)
++{
++  mmu.Write<u64>((u64{val1} << 32) | u64{val2}, addr);
++}
++
++template <typename T>
++void QuantizeAndStore(NWPsqMem& mmu, double ps0, double ps1, u32 addr, u32 instW, u32 st_scale)
++{
++  using U = std::make_unsigned_t<T>;
++
++  const U conv_ps0 = U(ScaleAndClamp<T>(ps0, st_scale));
++  if (instW)
++  {
++    WriteUnpaired<U>(mmu, conv_ps0, addr);
++  }
++  else
++  {
++    const U conv_ps1 = U(ScaleAndClamp<T>(ps1, st_scale));
++    WritePair<U>(mmu, conv_ps0, conv_ps1, addr);
++  }
++}
++
++void Helper_Quantize(NWPsqMem& mmu, const PowerPC::PowerPCState* ppcs, u32 addr,
++                            u32 instI, u32 instRS, u32 instW)
++{
++  const UGQR gqr(ppcs->spr[SPR_GQR0 + instI]);
++  const EQuantizeType st_type = gqr.st_type;
++  const u32 st_scale = gqr.st_scale;
++
++  const double ps0 = ppcs->ps[instRS].PS0AsDouble();
++  const double ps1 = ppcs->ps[instRS].PS1AsDouble();
++
++  switch (st_type)
++  {
++  case QUANTIZE_FLOAT:
++  {
++    const u64 integral_ps0 = std::bit_cast<u64>(ps0);
++    const u32 conv_ps0 = ConvertToSingleFTZ(integral_ps0);
++
++    if (instW != 0)
++    {
++      WriteUnpaired<u32>(mmu, conv_ps0, addr);
++    }
++    else
++    {
++      const u64 integral_ps1 = std::bit_cast<u64>(ps1);
++      const u32 conv_ps1 = ConvertToSingleFTZ(integral_ps1);
++
++      WritePair<u32>(mmu, conv_ps0, conv_ps1, addr);
++    }
++    break;
++  }
++
++  case QUANTIZE_U8:
++    QuantizeAndStore<u8>(mmu, ps0, ps1, addr, instW, st_scale);
++    break;
++
++  case QUANTIZE_U16:
++    QuantizeAndStore<u16>(mmu, ps0, ps1, addr, instW, st_scale);
++    break;
++
++  case QUANTIZE_S8:
++    QuantizeAndStore<s8>(mmu, ps0, ps1, addr, instW, st_scale);
++    break;
++
++  case QUANTIZE_S16:
++    QuantizeAndStore<s16>(mmu, ps0, ps1, addr, instW, st_scale);
++    break;
++
++  case QUANTIZE_INVALID1:
++  case QUANTIZE_INVALID2:
++  case QUANTIZE_INVALID3:
++    ASSERT_MSG(POWERPC, 0, "PS dequantize - unknown type to read");
++    break;
++  }
++}
++
++template <typename T>
++std::pair<double, double> LoadAndDequantize(NWPsqMem& mmu, u32 addr, u32 instW, u32 ld_scale)
++{
++  using U = std::make_unsigned_t<T>;
++
++  float ps0, ps1;
++  if (instW != 0)
++  {
++    const U value = ReadUnpaired<U>(mmu, addr);
++    ps0 = float(T(value)) * m_dequantizeTable[ld_scale];
++    ps1 = 1.0f;
++  }
++  else
++  {
++    const auto [first, second] = ReadPair<U>(mmu, addr);
++    ps0 = float(T(first)) * m_dequantizeTable[ld_scale];
++    ps1 = float(T(second)) * m_dequantizeTable[ld_scale];
++  }
++  // ps0 and ps1 always contain finite and normal numbers. So we can just cast them to double
++  return {static_cast<double>(ps0), static_cast<double>(ps1)};
++}
++
++void Helper_Dequantize(NWPsqMem& mmu, PowerPC::PowerPCState* ppcs, u32 addr, u32 instI,
++                              u32 instRD, u32 instW)
++{
++  const UGQR gqr(ppcs->spr[SPR_GQR0 + instI]);
++  const EQuantizeType ld_type = gqr.ld_type;
++  const u32 ld_scale = gqr.ld_scale;
++
++  double ps0 = 0.0;
++  double ps1 = 0.0;
++
++  switch (ld_type)
++  {
++  case QUANTIZE_FLOAT:
++    if (instW != 0)
++    {
++      const u32 value = ReadUnpaired<u32>(mmu, addr);
++      ps0 = std::bit_cast<double>(ConvertToDouble(value));
++      ps1 = 1.0;
++    }
++    else
++    {
++      const auto [first, second] = ReadPair<u32>(mmu, addr);
++      ps0 = std::bit_cast<double>(ConvertToDouble(first));
++      ps1 = std::bit_cast<double>(ConvertToDouble(second));
++    }
++    break;
++
++  case QUANTIZE_U8:
++    std::tie(ps0, ps1) = LoadAndDequantize<u8>(mmu, addr, instW, ld_scale);
++    break;
++
++  case QUANTIZE_U16:
++    std::tie(ps0, ps1) = LoadAndDequantize<u16>(mmu, addr, instW, ld_scale);
++    break;
++
++  case QUANTIZE_S8:
++    std::tie(ps0, ps1) = LoadAndDequantize<s8>(mmu, addr, instW, ld_scale);
++    break;
++
++  case QUANTIZE_S16:
++    std::tie(ps0, ps1) = LoadAndDequantize<s16>(mmu, addr, instW, ld_scale);
++    break;
++
++  case QUANTIZE_INVALID1:
++  case QUANTIZE_INVALID2:
++  case QUANTIZE_INVALID3:
++    ASSERT_MSG(POWERPC, 0, "PS dequantize - unknown type to read");
++    ps0 = 0.0;
++    ps1 = 0.0;
++    break;
++  }
++
++  if ((ppcs->Exceptions & EXCEPTION_DSI) != 0)
++  {
++    return;
++  }
++
++  ppcs->ps[instRD].SetBoth(ps0, ps1);
++}
++
++s32 NWPsq_psq_l(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  if (HID2(ppc_state).LSQE == 0)
++  {
++    GenerateProgramException(ppc_state, ProgramExceptionCause::IllegalInstruction);
++    return kSlot + sizeof(o);
++  }
++
++  const u32 EA = o.ra ? (ppc_state.gpr[o.ra] + u32(o.simm)) : u32(o.simm);
++  Helper_Dequantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_lu(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  if (HID2(ppc_state).LSQE == 0)
++  {
++    GenerateProgramException(ppc_state, ProgramExceptionCause::IllegalInstruction);
++    return kSlot + sizeof(o);
++  }
++
++  const u32 EA = ppc_state.gpr[o.ra] + u32(o.simm);
++  Helper_Dequantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++
++  if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
++  {
++    return kSlot + sizeof(o);
++  }
++
++  ppc_state.gpr[o.ra] = EA;
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_st(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  if (HID2(ppc_state).LSQE == 0)
++  {
++    GenerateProgramException(ppc_state, ProgramExceptionCause::IllegalInstruction);
++    return kSlot + sizeof(o);
++  }
++
++  const u32 EA = o.ra ? (ppc_state.gpr[o.ra] + u32(o.simm)) : u32(o.simm);
++  Helper_Quantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_stu(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  if (HID2(ppc_state).LSQE == 0)
++  {
++    GenerateProgramException(ppc_state, ProgramExceptionCause::IllegalInstruction);
++    return kSlot + sizeof(o);
++  }
++
++  const u32 EA = ppc_state.gpr[o.ra] + u32(o.simm);
++  Helper_Quantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++
++  if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
++  {
++    return kSlot + sizeof(o);
++  }
++
++  ppc_state.gpr[o.ra] = EA;
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_lx(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  const u32 EA =
++      o.ra ? (ppc_state.gpr[o.ra] + ppc_state.gpr[o.rb]) : ppc_state.gpr[o.rb];
++  Helper_Dequantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_stx(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  const u32 EA =
++      o.ra ? (ppc_state.gpr[o.ra] + ppc_state.gpr[o.rb]) : ppc_state.gpr[o.rb];
++  Helper_Quantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_lux(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  const u32 EA = ppc_state.gpr[o.ra] + ppc_state.gpr[o.rb];
++  Helper_Dequantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++
++  if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
++  {
++    return kSlot + sizeof(o);
++  }
++
++  ppc_state.gpr[o.ra] = EA;
++  return kSlot + sizeof(o);
++}
++
++s32 NWPsq_psq_stux(PowerPCState& ppc_state, const PsqOp& o)
++{
++  NWPsqMem mem{*o.ctx, ppc_state};
++  const u32 EA = ppc_state.gpr[o.ra] + ppc_state.gpr[o.rb];
++  Helper_Quantize(mem, &ppc_state, EA, o.i, o.rd, o.w);
++
++  if ((ppc_state.Exceptions & EXCEPTION_DSI) != 0)
++  {
++    return kSlot + sizeof(o);
++  }
++
++  ppc_state.gpr[o.ra] = EA;
++  return kSlot + sizeof(o);
++}
++
++#define NW_PSQ_OPS(X) \
++  X(psq_l) \
++  X(psq_lu) \
++  X(psq_st) \
++  X(psq_stu) \
++  X(psq_lx) \
++  X(psq_stx) \
++  X(psq_lux) \
++  X(psq_stux)
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index 4531bcf300..e8b3a20d49 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -5,10 +5,15 @@
+ 
+ #if NW_CI_SPECIALIZED || NW_CI_DIRECT
+ 
++#include <algorithm>
+ #include <bit>
++#include <limits>
++#include <tuple>
++#include <utility>
+ #include <unordered_map>
+ #include <cstring>
+ 
++#include "Common/Assert.h"
+ #include "Common/Swap.h"
+ #include "Core/Debugger/BranchWatch.h"
+ #include "Core/HLE/HLE.h"
+@@ -33,10 +38,13 @@ struct NWMemCtx
+   const MemChecks* memchecks;
+   const u32* dbat;
+   GPFifo::GPFifoManager* gpfifo;
++  bool mem2;
++  bool psq;
+ };
+ 
+ template <typename T>
+-inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32* phys, bool* wi)
++inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32* phys, bool* wi,
++                     u8** host_out)
+ {
+   if ((address & PowerPC::HW_PAGE_MASK) > PowerPC::HW_PAGE_SIZE - sizeof(T))
+     return false;
+@@ -52,12 +60,21 @@ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32
+     pa = (b & PowerPC::BAT_RESULT_MASK) | (address & (PowerPC::BAT_PAGE_SIZE - 1));
+     w = (b & PowerPC::BAT_WI_BIT) != 0;
+   }
+-  if ((pa & 0xF8000000) != 0 || c.memory->GetRAM() == nullptr)
++  u8* host;
++  if ((pa & 0xF8000000) == 0 && c.memory->GetRAM() != nullptr)
++    host = c.memory->GetRAM() + (pa & c.memory->GetRamMask());
++#if NW_CI_FAST_MEM2
++  else if (c.mem2 && c.memory->GetEXRAM() != nullptr && (pa >> 28) == 0x1 &&
++           (pa & 0x0FFFFFFF) < c.memory->GetExRamSizeReal())
++    host = c.memory->GetEXRAM() + (pa & 0x0FFFFFFF);
++#endif
++  else
+     return false;
+   if (c.memchecks->HasAny())
+     return false;
+-  *phys = pa & c.memory->GetRamMask();
++  *phys = pa;
+   *wi = w;
++  *host_out = host;
+   return true;
+ }
+ 
+@@ -66,10 +83,11 @@ inline T ReadMem(const NWMemCtx& c, const PowerPCState& ps, u32 address)
+ {
+   u32 pa;
+   bool wi;
+-  if (FastPhys<T>(c, ps, address, &pa, &wi)) [[likely]]
++  u8* host;
++  if (FastPhys<T>(c, ps, address, &pa, &wi, &host)) [[likely]]
+   {
+     T v;
+-    std::memcpy(&v, c.memory->GetRAM() + pa, sizeof(T));
++    std::memcpy(&v, host, sizeof(T));
+     return Common::FromBigEndian(v);
+   }
+   return c.mmu->Read<T>(address);
+@@ -80,10 +98,11 @@ inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 a
+ {
+   u32 pa;
+   bool wi;
+-  if (FastPhys<T>(c, ps, address, &pa, &wi) && !(wi && (sizeof(T) < 4 || (pa & 3)))) [[likely]]
++  u8* host;
++  if (FastPhys<T>(c, ps, address, &pa, &wi, &host) && !(wi && (sizeof(T) < 4 || (pa & 3)))) [[likely]]
+   {
+     const T v = Common::FromBigEndian(static_cast<T>(value));
+-    std::memcpy(c.memory->GetRAM() + pa, &v, sizeof(T));
++    std::memcpy(host, &v, sizeof(T));
+     return;
+   }
+ #if NW_CI_GP_STORE
+@@ -383,6 +402,32 @@ s32 CmpBc(PowerPCState& ps, const CmpBcOp& o)
+   return kSlot + sizeof(o);
+ }
+ 
++#if NW_CI_PSQ
++struct NWPsqMem
++{
++  const NWMemCtx& c;
++  const PowerPCState& ps;
++  template <typename T>
++  T Read(u32 address)
++  {
++    return ReadMem<T>(c, ps, address);
++  }
++  template <typename T>
++  void Write(u64 value, u32 address)
++  {
++    WriteMem<T>(c, ps, value, address);
++  }
++};
++struct PsqOp
++{
++  const NWMemCtx* ctx;
++  u8 rd, ra, rb, i, w, pad0, pad1, pad2;
++  s32 simm;
++  u32 pad3;
++};
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc"
++#endif
++
+ struct DirectOps
+ {
+   Interpreter* interpreter;
+@@ -450,6 +495,14 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   s_ctx.memchecks = &m_system.GetPowerPC().GetMemChecks();
+   s_ctx.dbat = m_system.GetMMU().GetDBATTable().data();
+   s_ctx.gpfifo = &m_system.GetGPFifo();
++  s_ctx.psq = [] {
++    const char* e = getenv("NW_PSQ");
++    return !(e && e[0] == '0');
++  }();
++  s_ctx.mem2 = [] {
++    const char* e = getenv("NW_MEM2");
++    return !(e && e[0] == '0');
++  }();
+ 
+   const UGeckoInstruction inst = op.inst;
+   const u32 pc = op.address;
+@@ -467,6 +520,40 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+                     0};
+   };
+ 
++#if NW_CI_PSQ
++  if (s_ctx.psq)
++  {
++    using OpFn = void (*)(Interpreter&, UGeckoInstruction);
++    using PsqFn = s32 (*)(PowerPCState&, const PsqOp&);
++    static const std::unordered_map<OpFn, std::pair<PsqFn, bool>> s_psq = [] {
++      std::unordered_map<OpFn, std::pair<PsqFn, bool>> m;
++      m[&Interpreter::psq_l] = {&NWPsq_psq_l, false};
++      m[&Interpreter::psq_lu] = {&NWPsq_psq_lu, false};
++      m[&Interpreter::psq_st] = {&NWPsq_psq_st, false};
++      m[&Interpreter::psq_stu] = {&NWPsq_psq_stu, false};
++      m[&Interpreter::psq_lx] = {&NWPsq_psq_lx, true};
++      m[&Interpreter::psq_stx] = {&NWPsq_psq_stx, true};
++      m[&Interpreter::psq_lux] = {&NWPsq_psq_lux, true};
++      m[&Interpreter::psq_stux] = {&NWPsq_psq_stux, true};
++      return m;
++    }();
++    const auto it = s_psq.find(Interpreter::GetInterpreterOp(inst));
++    if (it != s_psq.end() && !op.canEndBlock)
++    {
++      const bool x = it->second.second;
++      const PsqOp o{&s_ctx, u8(inst.RD), u8(inst.RA), u8(inst.RB), u8(x ? inst.Ix : inst.I),
++                    u8(x ? inst.Wx : inst.W), 0, 0, 0, s32(inst.SIMM_12), 0};
++#define NW_PSQ_CASE(name)                                                                          \
++  if (it->second.first == &NWPsq_##name)                                                           \
++  {                                                                                                \
++    WriteT<CallbackCast(NWPsq_##name)>(o);                                                         \
++    return true;                                                                                   \
++  }
++      NW_PSQ_OPS(NW_PSQ_CASE)
++#undef NW_PSQ_CASE
++    }
++  }
++#endif
+   switch (inst.OPCD)
+   {
+   case 14:
+@@ -628,3 +715,160 @@ bool CachedInterpreter::NWDeferCmp(const PPCAnalyst::CodeOp& op, u8 kind, u8 crf
+ #endif
+ 
+ #endif
++
++#if NW_CI_SPECIALIZED && NW_CI_PSQ
++#include <random>
++int NWPsqSelfTest(u64 iterations, u64 seed)
++{
++  auto& system = Core::System::GetInstance();
++  auto& memory = system.GetMemory();
++  system.SetIsWii(true);
++  if (memory.GetRAM() == nullptr)
++    memory.Init();
++  Interpreter& interp = system.GetInterpreter();
++  PowerPCState& ps = system.GetPPCState();
++  NWMemCtx ctx{&system.GetMMU(), &memory, &system.GetPowerPC().GetMemChecks(),
++               system.GetMMU().GetDBATTable().data(), &system.GetGPFifo(), true, true};
++  std::mt19937_64 rng(seed);
++  struct Entry
++  {
++    const char* name;
++    void (*ref)(Interpreter&, UGeckoInstruction);
++    s32 (*mine)(PowerPCState&, const PsqOp&);
++    bool x, update;
++    u64 runs = 0, bad = 0;
++  };
++  std::vector<Entry> ops = {
++      {"psq_l", &Interpreter::psq_l, &NWPsq_psq_l, false, false},
++      {"psq_lu", &Interpreter::psq_lu, &NWPsq_psq_lu, false, true},
++      {"psq_st", &Interpreter::psq_st, &NWPsq_psq_st, false, false},
++      {"psq_stu", &Interpreter::psq_stu, &NWPsq_psq_stu, false, true},
++      {"psq_lx", &Interpreter::psq_lx, &NWPsq_psq_lx, true, false},
++      {"psq_stx", &Interpreter::psq_stx, &NWPsq_psq_stx, true, false},
++      {"psq_lux", &Interpreter::psq_lux, &NWPsq_psq_lux, true, true},
++      {"psq_stux", &Interpreter::psq_stux, &NWPsq_psq_stux, true, true}};
++  const std::vector<u64> edges = {0, 0x8000000000000000, 1, 0x7FF0000000000000, 0xFFF0000000000000,
++                                  0x7FF8000000000000, 0x7FF0000000000001, 0x3FF0000000000000,
++                                  0x41DFFFFFFFC00000, 0xC1E0000000000000, 0x4070000000000000,
++                                  0x40EFFFE000000000, 0xC0E0000000000000, 0x3810000000000000,
++                                  0x36A0000000000000, 0x47EFFFFFE0000000};
++  const u32 saved_msr = ps.msr.Hex;
++  ps.msr.DR = 0;
++  HID2(ps).LSQE = 1;
++  u64 total_bad = 0;
++  const bool mutate = getenv("NW_PSQTEST_MUTATE") != nullptr;
++  for (u64 it = 0; it < iterations; it++)
++  {
++    Entry& e = ops[it % ops.size()];
++    for (int i = 0; i < 32; i++)
++    {
++      ps.ps[i].SetBoth(rng() % 3 ? edges[rng() % edges.size()] :
++                                   std::bit_cast<u64>(double(std::bit_cast<float>(u32(rng())))),
++                       rng() % 3 ? std::bit_cast<u64>(double(float(s32(rng() % 70000) - 35000) /
++                                                             float(1 + rng() % 300))) :
++                                   u64(rng()));
++      ps.gpr[i] = u32(rng());
++    }
++    static constexpr u32 types[] = {0, 4, 5, 6, 7};
++    for (int g = 0; g < 8; g++)
++    {
++      UGQR q(0);
++      q.st_type = EQuantizeType(types[rng() % 5]);
++      q.ld_type = EQuantizeType(types[rng() % 5]);
++      q.st_scale = u32(rng() % 64);
++      q.ld_scale = u32(rng() % 64);
++      ps.spr[SPR_GQR0 + g] = q.Hex;
++    }
++    ps.Exceptions = 0;
++    ps.fpscr.Hex = u32(rng()) & 0x7;
++    const bool mem2 = rng() % 2;
++    u32 ea = (mem2 ? 0x10000000 : 0) + u32(rng() % ((mem2 ? 0x03FFF000u : 0x017FF000u)));
++    if (rng() % 4 == 0)
++      ea = (ea | 0xFFF) - u32(rng() % 8);
++    const u8 ra = u8(1 + rng() % 31), rb = u8(rng() % 32), rd = u8(rng() % 32);
++    const s32 simm = s32(rng() % 4096) - 2048;
++    UGeckoInstruction inst{};
++    inst.RD = rd;
++    inst.RA = ra;
++    inst.RB = rb;
++    const u8 i = u8(rng() % 8), w = u8(rng() % 2);
++    if (e.x)
++    {
++      inst.Ix = i;
++      inst.Wx = w;
++      if (rb == ra)
++        continue;
++      ps.gpr[rb] = u32(rng() % 0x100);
++      ps.gpr[ra] = ea - ps.gpr[rb];
++    }
++    else
++    {
++      inst.I = i;
++      inst.W = w;
++      inst.SIMM_12 = u32(simm) & 0xFFF;
++      ps.gpr[ra] = ea - u32(simm);
++    }
++    const PsqOp o{&ctx, rd, ra, rb, i, w, 0, 0, 0, simm, 0};
++    const u32 phys = ea - 16;
++    u8* host = (phys >> 28) ? memory.GetEXRAM() + (phys & 0x0FFFFFFF) : memory.GetRAM() + phys;
++    std::array<u8, 48> mem0{}, mem_ref{}, mem_got{};
++    for (auto& b : mem0)
++      b = u8(rng());
++    std::memcpy(host, mem0.data(), mem0.size());
++    std::array<u64, 64> ps0{};
++    for (int k = 0; k < 32; k++)
++    {
++      ps0[2 * k] = ps.ps[k].PS0AsU64();
++      ps0[2 * k + 1] = ps.ps[k].PS1AsU64();
++    }
++    std::array<u32, 32> gpr0;
++    std::memcpy(gpr0.data(), ps.gpr, sizeof(ps.gpr));
++
++    e.ref(interp, inst);
++    std::array<u64, 64> ps_ref{};
++    for (int k = 0; k < 32; k++)
++    {
++      ps_ref[2 * k] = ps.ps[k].PS0AsU64();
++      ps_ref[2 * k + 1] = ps.ps[k].PS1AsU64();
++    }
++    std::array<u32, 32> gpr_ref;
++    std::memcpy(gpr_ref.data(), ps.gpr, sizeof(ps.gpr));
++    const u32 exc_ref = ps.Exceptions;
++    std::memcpy(mem_ref.data(), host, mem_ref.size());
++
++    for (int k = 0; k < 32; k++)
++      ps.ps[k].SetBoth(ps0[2 * k], ps0[2 * k + 1]);
++    std::memcpy(ps.gpr, gpr0.data(), sizeof(ps.gpr));
++    ps.Exceptions = 0;
++    std::memcpy(host, mem0.data(), mem0.size());
++    e.mine(ps, o);
++    if (mutate)
++      host[16] ^= 1;
++    std::array<u64, 64> ps_got{};
++    for (int k = 0; k < 32; k++)
++    {
++      ps_got[2 * k] = ps.ps[k].PS0AsU64();
++      ps_got[2 * k + 1] = ps.ps[k].PS1AsU64();
++    }
++    std::memcpy(mem_got.data(), host, mem_got.size());
++    e.runs++;
++    if (ps_got != ps_ref || std::memcmp(gpr_ref.data(), ps.gpr, sizeof(ps.gpr)) != 0 ||
++        exc_ref != ps.Exceptions || mem_got != mem_ref)
++    {
++      e.bad++;
++      if (total_bad++ < 10)
++        fprintf(stdout, "NWPSQTEST MISMATCH %s ea=%08x i=%u w=%u gqr=%08x\n", e.name, ea, i, w,
++                ps.spr[SPR_GQR0 + i]);
++    }
++  }
++  ps.msr.Hex = saved_msr;
++  for (const Entry& e : ops)
++    fprintf(stdout, "NWPSQTEST %-9s runs=%llu mismatches=%llu\n", e.name,
++            (unsigned long long)e.runs, (unsigned long long)e.bad);
++  fprintf(stdout, "NWPSQTEST TOTAL iterations=%llu mismatches=%llu seed=%llu\n",
++          (unsigned long long)iterations, (unsigned long long)total_bad,
++          (unsigned long long)seed);
++  fflush(stdout);
++  return total_bad == 0 ? 0 : 1;
++}
++#endif
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+index b5e860682f..af439111d8 100644
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -66,8 +66,15 @@ MMU::MMU(Core::System& system, Memory::MemoryManager& memory, PowerPC::PowerPCMa
+ {
+ }
+ 
++#if NW_CI_FAST_MEM2
++static const bool s_nw_mem2 = [] {
++  const char* e = getenv("NW_MEM2");
++  return !(e && e[0] == '0');
++}();
++#endif
++
+ template <typename T>
+-inline bool MMU::NWFastMem1Phys(u32 address, u32* phys, bool* wi) const
++inline bool MMU::NWFastMem1Phys(u32 address, u32* phys, bool* wi, u8** host_out) const
+ {
+   if ((address & HW_PAGE_MASK) > HW_PAGE_SIZE - sizeof(T))
+     return false;
+@@ -83,11 +90,20 @@ inline bool MMU::NWFastMem1Phys(u32 address, u32* phys, bool* wi) const
+     pa = (b & BAT_RESULT_MASK) | (address & (BAT_PAGE_SIZE - 1));
+     w = (b & BAT_WI_BIT) != 0;
+   }
+-  if ((pa & 0xF8000000) != 0 || m_memory.GetRAM() == nullptr)
++  u8* host;
++  if ((pa & 0xF8000000) == 0 && m_memory.GetRAM() != nullptr)
++    host = m_memory.GetRAM() + (pa & m_memory.GetRamMask());
++#if NW_CI_FAST_MEM2
++  else if (s_nw_mem2 && m_memory.GetEXRAM() != nullptr && (pa >> 28) == 0x1 &&
++           (pa & 0x0FFFFFFF) < m_memory.GetExRamSizeReal())
++    host = m_memory.GetEXRAM() + (pa & 0x0FFFFFFF);
++#endif
++  else
+     return false;
+   if (m_power_pc.GetMemChecks().HasAny())
+     return false;
+-  *phys = pa & m_memory.GetRamMask();
++  *phys = pa;
++  *host_out = host;
+   *wi = w;
+   return true;
+ }
+@@ -679,10 +695,11 @@ T MMU::Read(const u32 address)
+   {
+     u32 pa;
+     bool wi;
+-    if (NWFastMem1Phys<T>(address, &pa, &wi))
++    u8* host;
++    if (NWFastMem1Phys<T>(address, &pa, &wi, &host))
+     {
+       T value;
+-      std::memcpy(&value, &m_memory.GetRAM()[pa], sizeof(T));
++      std::memcpy(&value, host, sizeof(T));
+       return bswap(value);
+     }
+   }
+@@ -753,10 +770,11 @@ void MMU::Write(const Common::MakeAtLeastU32<T> var, const u32 address)
+   {
+     u32 pa;
+     bool wi;
+-    if (NWFastMem1Phys<T>(address, &pa, &wi) && !(wi && (sizeof(T) < 4 || (pa & 3))))
++    u8* host;
++    if (NWFastMem1Phys<T>(address, &pa, &wi, &host) && !(wi && (sizeof(T) < 4 || (pa & 3))))
+     {
+       const T value = bswap(static_cast<T>(var));
+-      std::memcpy(&m_memory.GetRAM()[pa], &value, sizeof(T));
++      std::memcpy(host, &value, sizeof(T));
+       return;
+     }
+   }
+@@ -777,10 +795,11 @@ void MMU::Write<u64>(const u64 var, const u32 address)
+   {
+     u32 pa;
+     bool wi;
+-    if (NWFastMem1Phys<u64>(address, &pa, &wi) && !(wi && (pa & 3)))
++    u8* host;
++    if (NWFastMem1Phys<u64>(address, &pa, &wi, &host) && !(wi && (pa & 3)))
+     {
+       const u64 value = Common::swap64(var);
+-      std::memcpy(&m_memory.GetRAM()[pa], &value, sizeof(u64));
++      std::memcpy(host, &value, sizeof(u64));
+       return;
+     }
+   }
+diff --git a/Source/Core/Core/PowerPC/MMU.h b/Source/Core/Core/PowerPC/MMU.h
+index e91df20b8a..6edae6ffe9 100644
+--- a/Source/Core/Core/PowerPC/MMU.h
++++ b/Source/Core/Core/PowerPC/MMU.h
+@@ -373,7 +373,7 @@ private:
+   BatTable m_dbat_table;
+ 
+   template <typename T>
+-  bool NWFastMem1Phys(u32 address, u32* phys, bool* wi) const;
++  bool NWFastMem1Phys(u32 address, u32* phys, bool* wi, u8** host) const;
+ };
+ 
+ void ClearDCacheLineFromJit(MMU& mmu, u32 address);
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index d6517443b6..809a9cfcab 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -54,3 +54,11 @@
+ #ifndef NW_CI_FP
+ #define NW_CI_FP 1
+ #endif
++
++#ifndef NW_CI_FAST_MEM2
++#define NW_CI_FAST_MEM2 1
++#endif
++
++#ifndef NW_CI_PSQ
++#define NW_CI_PSQ 1
++#endif
+diff --git a/Source/Core/InputCommon/CMakeLists.txt b/Source/Core/InputCommon/CMakeLists.txt
+index 5ad88d431e..6e813606df 100644
+--- a/Source/Core/InputCommon/CMakeLists.txt
++++ b/Source/Core/InputCommon/CMakeLists.txt
+@@ -115,6 +115,8 @@ elseif(IOS)
+   )
+ elseif(APPLE)
+   target_sources(inputcommon PRIVATE
++    ControllerInterface/NW/NWInput.cpp
++    ControllerInterface/NW/NWInput.h
+     ControllerInterface/Quartz/Quartz.h
+     ControllerInterface/Quartz/Quartz.mm
+     ControllerInterface/Quartz/QuartzKeyboardAndMouse.h
+diff --git a/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h b/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h
+index c822576d5d..38c5dfd7e9 100644
+--- a/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h
++++ b/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h
+@@ -25,7 +25,7 @@
+ #if defined(__APPLE__) && !defined(IPHONEOS)
+ #define CIFACE_USE_OSX
+ #endif
+-#ifdef IPHONEOS
++#if defined(IPHONEOS) || defined(__APPLE__)
+ #define CIFACE_USE_NW
+ #endif
+ #if defined(HAVE_LIBEVDEV) && defined(HAVE_LIBUDEV)
+diff --git a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
+index 10b2de2597..fdaf2e4e3c 100644
+--- a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
+@@ -8,6 +8,8 @@
+ #include <atomic>
+ #include <string>
+ 
++#include <fmt/format.h>
++
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ #include "InputCommon/ControllerInterface/CoreDevice.h"
+ 
+@@ -22,6 +24,133 @@ struct PadState
+ };
+ std::array<PadState, kPorts> s_pads;
+ 
++struct WiimoteState
++{
++  std::atomic<u32> buttons{0}, nc_buttons{0}, cc_buttons{0};
++  std::atomic<bool> ir_offscreen{true};
++  std::array<std::atomic<float>, WM_AXIS_COUNT> axes{};
++};
++std::array<WiimoteState, kPorts> s_wiimotes;
++
++class WiimoteDevice final : public Core::Device
++{
++  enum Source
++  {
++    SRC_WM,
++    SRC_NC,
++    SRC_CC
++  };
++  class Button final : public Input
++  {
++  public:
++    Button(int p, Source src, u32 mask, std::string name)
++        : m_p(p), m_src(src), m_mask(mask), m_name(std::move(name))
++    {
++    }
++    std::string GetName() const override { return m_name; }
++    ControlState GetState() const override
++    {
++      const auto& w = s_wiimotes[m_p];
++      const u32 b = m_src == SRC_WM ? w.buttons.load(std::memory_order_relaxed) :
++                    m_src == SRC_NC ? w.nc_buttons.load(std::memory_order_relaxed) :
++                                      w.cc_buttons.load(std::memory_order_relaxed);
++      return (b & m_mask) ? 1.0 : 0.0;
++    }
++
++  private:
++    int m_p;
++    Source m_src;
++    u32 m_mask;
++    std::string m_name;
++  };
++  class Offscreen final : public Input
++  {
++  public:
++    explicit Offscreen(int p) : m_p(p) {}
++    std::string GetName() const override { return "IR Hide"; }
++    ControlState GetState() const override
++    {
++      return s_wiimotes[m_p].ir_offscreen.load(std::memory_order_relaxed) ? 1.0 : 0.0;
++    }
++
++  private:
++    int m_p;
++  };
++  class HalfAxis final : public Input
++  {
++  public:
++    HalfAxis(int p, int axis, float sign, float threshold, std::string name)
++        : m_p(p), m_axis(axis), m_sign(sign), m_threshold(threshold), m_name(std::move(name))
++    {
++    }
++    std::string GetName() const override { return m_name; }
++    ControlState GetState() const override
++    {
++      const float v =
++          s_wiimotes[m_p].axes[m_axis].load(std::memory_order_relaxed) * m_sign;
++      if (m_threshold > 0)
++        return v > m_threshold ? 1.0 : 0.0;
++      return std::clamp(v, 0.0f, 1.0f);
++    }
++
++  private:
++    int m_p, m_axis;
++    float m_sign, m_threshold;
++    std::string m_name;
++  };
++
++public:
++  explicit WiimoteDevice(int p) : m_p(p)
++  {
++    const std::pair<u32, const char*> wm[] = {
++        {1u << 0, "A"},     {1u << 1, "B"},      {1u << 2, "1"},     {1u << 3, "2"},
++        {1u << 4, "+"},     {1u << 5, "-"},      {1u << 6, "Home"},  {1u << 7, "Up"},
++        {1u << 8, "Down"},  {1u << 9, "Left"},   {1u << 10, "Right"}};
++    for (const auto& [m, n] : wm)
++      AddInput(new Button(p, SRC_WM, m, n));
++    AddInput(new Button(p, SRC_NC, 1u << 0, "C"));
++    AddInput(new Button(p, SRC_NC, 1u << 1, "Z"));
++    const std::pair<u32, const char*> cc[] = {
++        {1u << 0, "CC A"},   {1u << 1, "CC B"},     {1u << 2, "CC X"},    {1u << 3, "CC Y"},
++        {1u << 4, "CC ZL"},  {1u << 5, "CC ZR"},    {1u << 6, "CC +"},    {1u << 7, "CC -"},
++        {1u << 8, "CC Home"}, {1u << 9, "CC Up"},   {1u << 10, "CC Down"}, {1u << 11, "CC Left"},
++        {1u << 12, "CC Right"}, {1u << 13, "CC L"}, {1u << 14, "CC R"}};
++    for (const auto& [m, n] : cc)
++      AddInput(new Button(p, SRC_CC, m, n));
++    AddInput(new Offscreen(p));
++    struct AxisDef
++    {
++      int axis;
++      float sign, threshold;
++      const char* name;
++    };
++    const AxisDef axes[] = {
++        {WM_IR_Y, 1, 0, "IR Up"},           {WM_IR_Y, -1, 0, "IR Down"},
++        {WM_IR_X, -1, 0, "IR Left"},        {WM_IR_X, 1, 0, "IR Right"},
++        {WM_TILT_PITCH, 1, 0, "Tilt Forward"}, {WM_TILT_PITCH, -1, 0, "Tilt Backward"},
++        {WM_TILT_ROLL, -1, 0, "Tilt Left"},  {WM_TILT_ROLL, 1, 0, "Tilt Right"},
++        {WM_SHAKE, 1, 0.5f, "Shake"},
++        {WM_SWING_Y, 1, 0, "Swing Up"},     {WM_SWING_Y, -1, 0, "Swing Down"},
++        {WM_SWING_X, -1, 0, "Swing Left"},  {WM_SWING_X, 1, 0, "Swing Right"},
++        {WM_NC_Y, 1, 0, "NC Up"},           {WM_NC_Y, -1, 0, "NC Down"},
++        {WM_NC_X, -1, 0, "NC Left"},        {WM_NC_X, 1, 0, "NC Right"},
++        {WM_NC_SHAKE, 1, 0.5f, "NC Shake"},
++        {WM_CC_LY, 1, 0, "CC LS Up"},       {WM_CC_LY, -1, 0, "CC LS Down"},
++        {WM_CC_LX, -1, 0, "CC LS Left"},    {WM_CC_LX, 1, 0, "CC LS Right"},
++        {WM_CC_RY, 1, 0, "CC RS Up"},       {WM_CC_RY, -1, 0, "CC RS Down"},
++        {WM_CC_RX, -1, 0, "CC RS Left"},    {WM_CC_RX, 1, 0, "CC RS Right"},
++        {WM_CC_L, 1, 0, "CC L-Analog"},     {WM_CC_R, 1, 0, "CC R-Analog"}};
++    for (const auto& a : axes)
++      AddInput(new HalfAxis(p, a.axis, a.sign, a.threshold, a.name));
++  }
++  std::string GetName() const override { return "Wiimote"; }
++  std::string GetSource() const override { return "NW"; }
++  std::optional<int> GetPreferredId() const override { return m_p; }
++
++private:
++  int m_p;
++};
++
+ class PadDevice final : public Core::Device
+ {
+   class Button final : public Input
+@@ -99,6 +228,8 @@ public:
+   {
+     for (int port = 0; port < kPorts; port++)
+       GetControllerInterface().AddDevice(std::make_shared<PadDevice>(port));
++    for (int player = 0; player < kPorts; player++)
++      GetControllerInterface().AddDevice(std::make_shared<WiimoteDevice>(player));
+   }
+ };
+ }
+@@ -113,8 +244,31 @@ void SetPadState(int port, u32 buttons, const float axes[AXIS_COUNT])
+   pad.buttons.store(buttons, std::memory_order_release);
+ }
+ 
++void SetWiimoteState(int player, u32 buttons, bool ir_offscreen, u32 nc_buttons, u32 cc_buttons,
++                     const float axes[WM_AXIS_COUNT])
++{
++  if (player < 0 || player >= kPorts)
++    return;
++  auto& w = s_wiimotes[player];
++  for (int i = 0; i < WM_AXIS_COUNT; i++)
++    w.axes[i].store(axes[i], std::memory_order_relaxed);
++  w.ir_offscreen.store(ir_offscreen, std::memory_order_relaxed);
++  w.nc_buttons.store(nc_buttons, std::memory_order_relaxed);
++  w.cc_buttons.store(cc_buttons, std::memory_order_relaxed);
++  w.buttons.store(buttons, std::memory_order_release);
++}
++
+ void ReleaseAll()
+ {
++  for (auto& w : s_wiimotes)
++  {
++    w.buttons.store(0, std::memory_order_relaxed);
++    w.nc_buttons.store(0, std::memory_order_relaxed);
++    w.cc_buttons.store(0, std::memory_order_relaxed);
++    w.ir_offscreen.store(true, std::memory_order_relaxed);
++    for (auto& axis : w.axes)
++      axis.store(0.0f, std::memory_order_relaxed);
++  }
+   for (auto& pad : s_pads)
+   {
+     pad.buttons.store(0, std::memory_order_relaxed);
+@@ -123,6 +277,81 @@ void ReleaseAll()
+   }
+ }
+ 
++std::string MakeWiimoteIni()
++{
++  std::string ini;
++  for (int p = 0; p < 4; p++)
++  {
++    ini += fmt::format("[Wiimote{}]\nSource = {}\nDevice = NW/{}/Wiimote\n", p + 1, p == 0 ? 1 : 0, p);
++    ini += R"(Buttons/A = `A`
++Buttons/B = `B`
++Buttons/1 = `1`
++Buttons/2 = `2`
++Buttons/- = `-`
++Buttons/+ = `+`
++Buttons/Home = `Home`
++D-Pad/Up = `Up`
++D-Pad/Down = `Down`
++D-Pad/Left = `Left`
++D-Pad/Right = `Right`
++IR/Up = `IR Up`
++IR/Down = `IR Down`
++IR/Left = `IR Left`
++IR/Right = `IR Right`
++IR/Hide = `IR Hide`
++Tilt/Forward = `Tilt Forward`
++Tilt/Backward = `Tilt Backward`
++Tilt/Left = `Tilt Left`
++Tilt/Right = `Tilt Right`
++Shake/X = `Shake`
++Shake/Y = `Shake`
++Shake/Z = `Shake`
++Swing/Up = `Swing Up`
++Swing/Down = `Swing Down`
++Swing/Left = `Swing Left`
++Swing/Right = `Swing Right`
++Extension = None
++Nunchuk/Buttons/C = `C`
++Nunchuk/Buttons/Z = `Z`
++Nunchuk/Stick/Up = `NC Up`
++Nunchuk/Stick/Down = `NC Down`
++Nunchuk/Stick/Left = `NC Left`
++Nunchuk/Stick/Right = `NC Right`
++Nunchuk/Shake/X = `NC Shake`
++Nunchuk/Shake/Y = `NC Shake`
++Nunchuk/Shake/Z = `NC Shake`
++Classic/Buttons/A = `CC A`
++Classic/Buttons/B = `CC B`
++Classic/Buttons/X = `CC X`
++Classic/Buttons/Y = `CC Y`
++Classic/Buttons/ZL = `CC ZL`
++Classic/Buttons/ZR = `CC ZR`
++Classic/Buttons/- = `CC -`
++Classic/Buttons/+ = `CC +`
++Classic/Buttons/Home = `CC Home`
++Classic/D-Pad/Up = `CC Up`
++Classic/D-Pad/Down = `CC Down`
++Classic/D-Pad/Left = `CC Left`
++Classic/D-Pad/Right = `CC Right`
++Classic/Left Stick/Up = `CC LS Up`
++Classic/Left Stick/Down = `CC LS Down`
++Classic/Left Stick/Left = `CC LS Left`
++Classic/Left Stick/Right = `CC LS Right`
++Classic/Right Stick/Up = `CC RS Up`
++Classic/Right Stick/Down = `CC RS Down`
++Classic/Right Stick/Left = `CC RS Left`
++Classic/Right Stick/Right = `CC RS Right`
++Classic/Triggers/L = `CC L`
++Classic/Triggers/R = `CC R`
++Classic/Triggers/L-Analog = `CC L-Analog`
++Classic/Triggers/R-Analog = `CC R-Analog`
++)";
++  }
++  ini += "[BalanceBoard]\nSource = 0\n";
++  return ini;
++}
++
++
+ std::unique_ptr<ciface::InputBackend> CreateInputBackend(ControllerInterface* controller_interface)
+ {
+   return std::make_unique<Backend>(controller_interface);
+diff --git a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h
+index be7e839f3a..1393c4b081 100644
+--- a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h
++++ b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <string>
+ 
+ #include "Common/CommonTypes.h"
+ #include "InputCommon/ControllerInterface/InputBackend.h"
+@@ -44,5 +45,29 @@ enum Axis
+ void SetPadState(int port, u32 buttons, const float axes[AXIS_COUNT]);
+ void ReleaseAll();
+ 
++enum WiimoteAxis
++{
++  WM_IR_X,
++  WM_IR_Y,
++  WM_TILT_PITCH,
++  WM_TILT_ROLL,
++  WM_SHAKE,
++  WM_SWING_X,
++  WM_SWING_Y,
++  WM_NC_X,
++  WM_NC_Y,
++  WM_NC_SHAKE,
++  WM_CC_LX,
++  WM_CC_LY,
++  WM_CC_RX,
++  WM_CC_RY,
++  WM_CC_L,
++  WM_CC_R,
++  WM_AXIS_COUNT
++};
++std::string MakeWiimoteIni();
++void SetWiimoteState(int player, u32 buttons, bool ir_offscreen, u32 nc_buttons, u32 cc_buttons,
++                     const float axes[WM_AXIS_COUNT]);
++
+ std::unique_ptr<ciface::InputBackend> CreateInputBackend(ControllerInterface* controller_interface);
+ }
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 50e8496120..3407eb70fa 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -4,6 +4,7 @@
+ #include "NWDolphin/NWDolphin.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -17,6 +18,8 @@
+ #include <string>
+ #include <thread>
+ 
++#include <fmt/format.h>
++
+ #include "AudioCommon/AudioCommon.h"
+ #include "Common/CommonPaths.h"
+ #include "Common/Config/Config.h"
+@@ -35,7 +38,15 @@
+ #include "Core/PowerPC/PowerPC.h"
+ #include "Core/State.h"
+ #include "Core/System.h"
++#include "Core/Config/SYSCONFSettings.h"
++#include "Core/Config/WiimoteSettings.h"
++#include "Core/HW/SI/SI_Device.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "DiscIO/Blob.h"
+ #include "DiscIO/Enums.h"
++#include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
++#include "InputCommon/ControllerEmu/ControllerEmu.h"
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ #include "InputCommon/ControllerInterface/NW/NWInput.h"
+ #include "UICommon/GameFile.h"
+@@ -132,6 +143,109 @@ D-Pad/Left = `Left`
+ D-Pad/Right = `Right`
+ )";
+ 
++int s_wii_language = -1;
++int s_wii_app_language = 1;
++bool s_wii_widescreen = true;
++int s_wii_sensor_bar = 0;
++int s_wii_ir_sensitivity = 3;
++bool s_wii_pal60 = true;
++bool s_wii_screensaver = false;
++bool s_wii_speaker = false;
++bool s_wii_gc_pads = true;
++std::array<int, 4> s_wiimote_extension{-1, -1, -1, -1};
++std::array<bool, 4> s_wiimote_connected{true, false, false, false};
++
++struct NWDiscFacts
++{
++  int type = NWD_DISC_UNKNOWN;
++  int container = NWD_CONTAINER_OTHER;
++  bool needs_title_key = false;
++  int region = -1;
++  std::string game_id;
++  u64 raw_size = 0;
++};
++
++NWDiscFacts ProbeDisc(const std::string& path)
++{
++  NWDiscFacts f;
++  std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(path);
++  if (!volume)
++    return f;
++  switch (volume->GetVolumeType())
++  {
++  case DiscIO::Platform::GameCubeDisc:
++    f.type = NWD_DISC_GAMECUBE;
++    break;
++  case DiscIO::Platform::WiiDisc:
++    f.type = NWD_DISC_WII;
++    f.needs_title_key = static_cast<const DiscIO::VolumeWii*>(volume.get())->NWNeedsTitleKey();
++    break;
++  case DiscIO::Platform::WiiWAD:
++    f.type = NWD_DISC_WII_WAD;
++    f.needs_title_key = true;
++    break;
++  default:
++    break;
++  }
++  switch (volume->GetBlobType())
++  {
++  case DiscIO::BlobType::PLAIN:
++  case DiscIO::BlobType::SPLIT_PLAIN:
++    f.container = NWD_CONTAINER_ISO;
++    break;
++  case DiscIO::BlobType::WBFS: f.container = NWD_CONTAINER_WBFS; break;
++  case DiscIO::BlobType::RVZ: f.container = NWD_CONTAINER_RVZ; break;
++  case DiscIO::BlobType::WIA: f.container = NWD_CONTAINER_WIA; break;
++  case DiscIO::BlobType::CISO: f.container = NWD_CONTAINER_CISO; break;
++  case DiscIO::BlobType::GCZ: f.container = NWD_CONTAINER_GCZ; break;
++  default: break;
++  }
++  const DiscIO::Region r = volume->GetRegion();
++  f.region = r == DiscIO::Region::NTSC_J ? 0 :
++             r == DiscIO::Region::NTSC_U ? 1 :
++             r == DiscIO::Region::PAL    ? 2 :
++             r == DiscIO::Region::NTSC_K ? 4 :
++                                           -1;
++  f.game_id = volume->GetGameID();
++  f.raw_size = volume->GetRawSize();
++  return f;
++}
++
++int WiiLanguageFor(const NWDiscFacts& f)
++{
++  if (s_wii_language >= 0)
++    return s_wii_language;
++  if (f.region == 0 || (f.game_id.size() >= 4 && f.game_id[3] == 'J'))
++    return 0;
++  if (f.region == 4)
++    return 9;
++  return s_wii_app_language;
++}
++
++void ApplyWiiConfig(const NWDiscFacts& f)
++{
++  const bool wii = f.type == NWD_DISC_WII;
++  if (wii)
++  {
++    Config::SetCurrent(Config::SYSCONF_LANGUAGE, u32(WiiLanguageFor(f)));
++    Config::SetCurrent(Config::SYSCONF_WIDESCREEN, s_wii_widescreen);
++    Config::SetCurrent(Config::SYSCONF_SENSOR_BAR_POSITION, u32(s_wii_sensor_bar ? 1 : 0));
++    Config::SetCurrent(Config::SYSCONF_SENSOR_BAR_SENSITIVITY,
++                       u32(std::clamp(s_wii_ir_sensitivity, 1, 5)));
++    Config::SetCurrent(Config::SYSCONF_PAL60, s_wii_pal60);
++    Config::SetCurrent(Config::SYSCONF_SCREENSAVER, s_wii_screensaver);
++    Config::SetCurrent(Config::MAIN_WIIMOTE_ENABLE_SPEAKER, s_wii_speaker);
++    for (int p = 0; p < 4; p++)
++    {
++      Config::SetCurrent(Config::GetInfoForWiimoteSource(p),
++                         s_wiimote_connected[p] ? WiimoteSource::Emulated : WiimoteSource::None);
++    }
++  }
++  Config::SetCurrent(Config::GetInfoForSIDevice(0),
++                     (!wii || s_wii_gc_pads) ? SerialInterface::SIDEVICE_GC_CONTROLLER :
++                                               SerialInterface::SIDEVICE_NONE);
++}
++
+ void ApplyFixedConfig()
+ {
+   Config::SetCurrent(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
+@@ -214,6 +328,7 @@ int nwd_init(const char* user_dir)
+     UICommon::Init();
+     ApplyFixedConfig();
+     File::WriteStringToFile(File::GetUserPath(D_CONFIG_IDX) + "GCPadNew.ini", kPadIni);
++    File::WriteStringToFile(File::GetUserPath(D_CONFIG_IDX) + "WiimoteNew.ini", ciface::NW::MakeWiimoteIni());
+     WindowSystemInfo wsi(WindowSystemType::iOS, nullptr, nullptr, nullptr);
+     UICommon::InitControllers(wsi);
+     return true;
+@@ -272,6 +387,78 @@ int nwd_probe(const char* path, nwd_disc_info* info, uint32_t* banner_rgba,
+   return 1;
+ }
+ 
++int nwd_probe_ex(const char* path, nwd_disc_info_ex* info, uint32_t* banner_rgba,
++                 uint32_t banner_capacity_pixels)
++{
++  if (!path || !info || info->struct_size < sizeof(nwd_disc_info_ex))
++    return 0;
++  const uint32_t size = info->struct_size;
++  std::memset(info, 0, sizeof(nwd_disc_info_ex));
++  info->struct_size = size;
++  const NWDiscFacts f = ProbeDisc(path);
++  if (f.type == NWD_DISC_UNKNOWN)
++    return 0;
++  info->disc_type = f.type;
++  info->container = f.container;
++  info->needs_title_key = f.needs_title_key ? 1 : 0;
++  info->region = f.region;
++  info->default_language = f.type == NWD_DISC_WII ? WiiLanguageFor(f) : -1;
++  info->file_size = f.raw_size;
++  const size_t n = std::min(sizeof(info->game_id) - 1, f.game_id.size());
++  std::memcpy(info->game_id, f.game_id.data(), n);
++#ifdef NW_DECRYPTED_ONLY
++  if (f.needs_title_key)
++    return NWD_ERR_ENCRYPTED_UNSUPPORTED;
++#endif
++  nwd_disc_info basic{};
++  const int r = nwd_probe(path, &basic, banner_rgba, banner_capacity_pixels);
++  if (r == 1)
++  {
++    std::memcpy(info->title, basic.title, sizeof(info->title));
++    std::memcpy(info->maker, basic.maker, sizeof(info->maker));
++    info->banner_width = basic.banner_width;
++    info->banner_height = basic.banner_height;
++  }
++  return r == 1 ? 1 : (r < 0 ? r : 1);
++}
++
++void nwd_set_wiimote(int player, const nwd_wiimote_state* state)
++{
++  if (player < 0 || player > 3 || !s_initialized)
++    return;
++  if (!state || state->struct_size < sizeof(nwd_wiimote_state))
++  {
++    if (s_wiimote_connected[player])
++    {
++      s_wiimote_connected[player] = false;
++      Config::SetCurrent(Config::GetInfoForWiimoteSource(player), WiimoteSource::None);
++    }
++    return;
++  }
++  if (!s_wiimote_connected[player])
++  {
++    s_wiimote_connected[player] = true;
++    Config::SetCurrent(Config::GetInfoForWiimoteSource(player), WiimoteSource::Emulated);
++  }
++  const int ext = std::clamp(int(state->extension), 0, 2);
++  if (ext != s_wiimote_extension[player])
++  {
++    const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++    auto* attachments = static_cast<ControllerEmu::Attachments*>(
++        Wiimote::GetWiimoteGroup(player, WiimoteEmu::WiimoteGroup::Attachments));
++    attachments->SetSelectedAttachment(ext == 1 ? WiimoteEmu::ExtensionNumber::NUNCHUK :
++                                       ext == 2 ? WiimoteEmu::ExtensionNumber::CLASSIC :
++                                                  WiimoteEmu::ExtensionNumber::NONE);
++    s_wiimote_extension[player] = ext;
++  }
++  const float axes[ciface::NW::WM_AXIS_COUNT] = {
++      state->ir_x,  state->ir_y,  state->tilt_pitch, state->tilt_roll, state->shake,
++      state->swing_x, state->swing_y, state->nc_x, state->nc_y, state->nc_shake,
++      state->cc_lx, state->cc_ly, state->cc_rx, state->cc_ry, state->cc_l, state->cc_r};
++  ciface::NW::SetWiimoteState(player, state->buttons, state->ir_offscreen != 0, state->nc_buttons,
++                              state->cc_buttons, axes);
++}
++
+ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+ {
+   if (!s_initialized || !path || !metal_layer)
+@@ -281,6 +468,9 @@ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+     return NWD_ERR_ENCRYPTED_UNSUPPORTED;
+ #endif
+   const std::string disc(path);
++  const NWDiscFacts facts = ProbeDisc(disc);
++  if (facts.type == NWD_DISC_WII_WAD)
++    return 0;
+   std::optional<std::string> state;
+   if (savestate)
+     state = std::string(savestate);
+@@ -293,6 +483,7 @@ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+     g_nw_idle_ext_fires.store(0, std::memory_order_relaxed);
+ #endif
+     ApplyFixedConfig();
++    ApplyWiiConfig(facts);
+     Config::SetCurrent(Config::MAIN_CPU_THREAD, s_dual_core);
+     ciface::NW::ReleaseAll();
+     s_layer = metal_layer;
+@@ -461,6 +652,34 @@ void nwd_set_option(int option, int value)
+     s_smooth_presentation = value != 0;
+     Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
+     break;
++  case NWD_OPT_WII_LANGUAGE:
++    s_wii_language = (value < 0 || value > 9) ? -1 : value;
++    break;
++  case NWD_OPT_WII_APP_LANGUAGE:
++    s_wii_app_language = std::clamp(value, 0, 9);
++    break;
++  case NWD_OPT_WII_WIDESCREEN:
++    s_wii_widescreen = value != 0;
++    break;
++  case NWD_OPT_WII_SENSOR_BAR:
++    s_wii_sensor_bar = value != 0;
++    break;
++  case NWD_OPT_WII_IR_SENSITIVITY:
++    s_wii_ir_sensitivity = std::clamp(value, 1, 5);
++    break;
++  case NWD_OPT_WII_PAL60:
++    s_wii_pal60 = value != 0;
++    break;
++  case NWD_OPT_WII_SCREENSAVER:
++    s_wii_screensaver = value != 0;
++    break;
++  case NWD_OPT_WII_SPEAKER:
++    s_wii_speaker = value != 0;
++    Config::SetCurrent(Config::MAIN_WIIMOTE_ENABLE_SPEAKER, s_wii_speaker);
++    break;
++  case NWD_OPT_WII_GC_PADS:
++    s_wii_gc_pads = value != 0;
++    break;
+   case NWD_OPT_IDLE_SKIP_EXT:
+ #if NW_CI_IDLE_EXT
+     g_nw_idle_ext_enabled = value != 0;
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index 742a776a91..a5847e19ea 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -39,6 +39,15 @@ typedef enum nwd_option : int32_t
+   NWD_OPT_WAIT_FOR_SHADERS = 7,
+   NWD_OPT_SMOOTH_PRESENTATION = 8,
+   NWD_OPT_IDLE_SKIP_EXT = 9,
++  NWD_OPT_WII_LANGUAGE = 10,
++  NWD_OPT_WII_APP_LANGUAGE = 11,
++  NWD_OPT_WII_WIDESCREEN = 12,
++  NWD_OPT_WII_SENSOR_BAR = 13,
++  NWD_OPT_WII_IR_SENSITIVITY = 14,
++  NWD_OPT_WII_PAL60 = 15,
++  NWD_OPT_WII_SCREENSAVER = 16,
++  NWD_OPT_WII_SPEAKER = 17,
++  NWD_OPT_WII_GC_PADS = 18,
+ } nwd_option;
+ 
+ typedef struct nwd_disc_info
+@@ -86,6 +95,112 @@ NWD_API int nwd_load_state(const char* path);
+ NWD_API int nwd_screenshot(const char* png_path, int timeout_ms);
+ 
+ NWD_API void nwd_set_option(int option, int value);
++
++typedef enum nwd_disc_type : int32_t
++{
++  NWD_DISC_UNKNOWN = 0,
++  NWD_DISC_GAMECUBE = 1,
++  NWD_DISC_WII = 2,
++  NWD_DISC_WII_WAD = 3,
++} nwd_disc_type;
++
++typedef enum nwd_container : int32_t
++{
++  NWD_CONTAINER_OTHER = 0,
++  NWD_CONTAINER_ISO = 1,
++  NWD_CONTAINER_WBFS = 2,
++  NWD_CONTAINER_RVZ = 3,
++  NWD_CONTAINER_WIA = 4,
++  NWD_CONTAINER_CISO = 5,
++  NWD_CONTAINER_GCZ = 6,
++} nwd_container;
++
++typedef struct nwd_disc_info_ex
++{
++  uint32_t struct_size;
++  int32_t disc_type;
++  int32_t container;
++  int32_t needs_title_key;
++  int32_t region;
++  int32_t default_language;
++  char game_id[16];
++  char title[256];
++  char maker[64];
++  uint64_t file_size;
++  uint32_t banner_width;
++  uint32_t banner_height;
++} nwd_disc_info_ex;
++
++NWD_API int nwd_probe_ex(const char* path, nwd_disc_info_ex* info, uint32_t* banner_rgba,
++                         uint32_t banner_capacity_pixels);
++
++typedef enum nwd_wiimote_button : uint32_t
++{
++  NWD_WM_A = 1u << 0,
++  NWD_WM_B = 1u << 1,
++  NWD_WM_1 = 1u << 2,
++  NWD_WM_2 = 1u << 3,
++  NWD_WM_PLUS = 1u << 4,
++  NWD_WM_MINUS = 1u << 5,
++  NWD_WM_HOME = 1u << 6,
++  NWD_WM_UP = 1u << 7,
++  NWD_WM_DOWN = 1u << 8,
++  NWD_WM_LEFT = 1u << 9,
++  NWD_WM_RIGHT = 1u << 10,
++} nwd_wiimote_button;
++
++typedef enum nwd_extension : int32_t
++{
++  NWD_EXT_NONE = 0,
++  NWD_EXT_NUNCHUK = 1,
++  NWD_EXT_CLASSIC = 2,
++} nwd_extension;
++
++typedef enum nwd_nunchuk_button : uint32_t
++{
++  NWD_NC_C = 1u << 0,
++  NWD_NC_Z = 1u << 1,
++} nwd_nunchuk_button;
++
++typedef enum nwd_classic_button : uint32_t
++{
++  NWD_CC_A = 1u << 0,
++  NWD_CC_B = 1u << 1,
++  NWD_CC_X = 1u << 2,
++  NWD_CC_Y = 1u << 3,
++  NWD_CC_ZL = 1u << 4,
++  NWD_CC_ZR = 1u << 5,
++  NWD_CC_PLUS = 1u << 6,
++  NWD_CC_MINUS = 1u << 7,
++  NWD_CC_HOME = 1u << 8,
++  NWD_CC_UP = 1u << 9,
++  NWD_CC_DOWN = 1u << 10,
++  NWD_CC_LEFT = 1u << 11,
++  NWD_CC_RIGHT = 1u << 12,
++  NWD_CC_L = 1u << 13,
++  NWD_CC_R = 1u << 14,
++} nwd_classic_button;
++
++typedef struct nwd_wiimote_state
++{
++  uint32_t struct_size;
++  uint32_t buttons;
++  float ir_x, ir_y;
++  int32_t ir_offscreen;
++  float tilt_pitch;
++  float tilt_roll;
++  float shake;
++  float swing_x, swing_y;
++  int32_t extension;
++  uint32_t nc_buttons;
++  float nc_x, nc_y;
++  float nc_shake;
++  uint32_t cc_buttons;
++  float cc_lx, cc_ly, cc_rx, cc_ry;
++  float cc_l, cc_r;
++} nwd_wiimote_state;
++
++NWD_API void nwd_set_wiimote(int player, const nwd_wiimote_state* state);
+ NWD_API void nwd_get_stats(nwd_stats* stats);
+ 
+ #ifdef __cplusplus

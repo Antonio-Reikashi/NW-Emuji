@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Patch>
+  <TitleID>
+    <ID>PCSG00195</ID>
+  </TitleID>
+  <Metadata Title="PCSG00195" Name="AudioOutput ends before avPlayer Close" Author="NW-Emuji" PatchVer="1.0" AppElf="eboot.bin" NID="0xF6FE3614" Note="Fixes the boot-movie guest race (main thread sceAvPlayerClose while the AudioOutput thread is inside sceAvPlayerIsActive/GetAudioData, guest fault at 0x0/0x4/0x50). The movie closer now clears movie-&gt;handle, waits for the AudioOutput thread with sceKernelWaitThreadEnd, then closes; the open-new path calls the same closer. Only for eboot.bin module NID 0xF6FE3614 (PCSG00195 01.00).">
+    <PatchList>
+      <Line Type="bytes" Address="0x203730" Value="30 b5 83 b0 00 22 80 f8 64 20 45 6c cd e9 00 22 4f f2 ec 44 c8 f2 3f 14 4d b1 42 64 c0 6c 00 21 8f f1 86 ea 00 ab 23 60 28 1c 8e f1 c2 e9 00 22 22 60 00 98 00 bf"/>
+      <Line Type="bytes" Address="0x2038e0" Value="30 1c ff f7 25 ff 00 f0 2b b8"/>
+    </PatchList>
+  </Metadata>
+  <TitleID>
+    <ID>PCSG00354</ID>
+  </TitleID>
+  <Metadata Title="PCSG00354" Name="AudioOutput ends before avPlayer Close" Author="NW-Emuji" PatchVer="1.0" AppElf="eboot.bin" NID="0xC6A210C2" Note="Fixes the boot-movie guest race (main thread sceAvPlayerClose while the AudioOutput thread is inside sceAvPlayerIsActive/GetAudioData, guest fault at 0x50). The movie closer now clears movie-&gt;handle, waits for the AudioOutput thread with sceKernelWaitThreadEnd, then closes; the open-new path calls the same closer. Only for eboot.bin module NID 0xC6A210C2 (PCSG00354).">
+    <PatchList>
+      <Line Type="bytes" Address="0x29863e" Value="38 b5 04 1c 65 6c 00 21 84 f8 64 10 61 64 15 b1 00 22 00 f0 16 b9 38 bd"/>
+      <Line Type="bytes" Address="0x298874" Value="5f f0 00 08 30 1c ff f7 e0 fe 06 e0 e0 6c b4 f1 80 ec 28 1c b5 f1 3c ea e2 e6"/>
+    </PatchList>
+  </Metadata>
+  <TitleID>
+    <ID>PCSG00009</ID>
+  </TitleID>
+  <Metadata Title="PCSG00009" Name="Save anywhere" Author="NW-Emuji" PatchVer="1.0" AppElf="eboot.bin" NID="0x0F326221" Note="Salva ovunque: the field menu's System &gt; Save is enabled whenever the menu can be opened during free movement on foot (towns, dungeons, world map), not only at save points or on the world map. The game's own rules stay in force: no menu during events, battles or transitions, and no saving while aboard a ship or aircraft. One Thumb instruction in the field triangle-menu handler (bne at 0x81083B5E, which skipped the 'save allowed' store when the map is not the world map) becomes a NOP. Only for eboot.bin module NID 0x0F326221 (PCSG00009 01.00).">
+    <PatchList>
+      <Line Type="bytes" Address="0x83b5e" Value="00 bf"/>
+    </PatchList>
+  </Metadata>
+</Patch>

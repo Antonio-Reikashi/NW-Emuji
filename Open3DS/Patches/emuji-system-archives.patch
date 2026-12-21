@@ -1,0 +1,84 @@
+diff --git a/src/core/file_sys/archive_ncch.cpp b/src/core/file_sys/archive_ncch.cpp
+index 57be458b5c..852475fba5 100644
+--- a/src/core/file_sys/archive_ncch.cpp
++++ b/src/core/file_sys/archive_ncch.cpp
+@@ -6,7 +6,6 @@
+ #include <memory>
+ #include <utility>
+ #include <vector>
+-#include "bad_word_list.app.romfs.h"
+ #include "common/archives.h"
+ #include "common/common_types.h"
+ #include "common/file_derived.h"
+@@ -24,9 +23,9 @@
+ #include "core/hle/service/am/am.h"
+ #include "core/hle/service/fs/archive.h"
+ #include "core/loader/loader.h"
+-#include "country_list.app.romfs.h"
+-#include "mii.app.romfs.h"
+-#include "shared_font.app.romfs.h"
++#include "emuji_country_list.romfs.h"
++#include "emuji_ng_word_list.romfs.h"
++#include "emuji_shared_font.romfs.h"
+ 
+ SERIALIZE_EXPORT_IMPL(FileSys::NCCHArchive)
+ SERIALIZE_EXPORT_IMPL(FileSys::NCCHFile)
+@@ -157,8 +156,6 @@ ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFile(const Path& path,
+         constexpr u32 shared_data_archive = 0x0004009B;
+         constexpr u32 system_data_archive = 0x000400DB;
+ 
+-        // Low Title IDs.
+-        constexpr u32 mii_data = 0x00010202;
+         constexpr u32 region_manifest = 0x00010402;
+         constexpr u32 ng_word_list = 0x00010302;
+         constexpr u32 shared_font = 0x00014002;
+@@ -174,35 +171,25 @@ ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFile(const Path& path,
+ 
+         std::vector<u8> archive_data;
+         if (high == shared_data_archive) {
+-            if (low == mii_data) {
+-                LOG_WARNING(Service_FS,
+-                            "Mii data file missing. Loading open source replacement from memory");
+-                archive_data = std::vector<u8>(std::begin(MII_DATA), std::end(MII_DATA));
+-            } else if (low == region_manifest) {
+-                LOG_WARNING(
+-                    Service_FS,
+-                    "Country list file missing. Loading open source replacement from memory");
+-                archive_data =
+-                    std::vector<u8>(std::begin(COUNTRY_LIST_DATA), std::end(COUNTRY_LIST_DATA));
++            if (low == region_manifest) {
++                LOG_WARNING(Service_FS, "Country list file missing. Loading the built-in list");
++                archive_data = std::vector<u8>(std::begin(EMUJI_COUNTRY_LIST_DATA),
++                                               std::end(EMUJI_COUNTRY_LIST_DATA));
+             } else if (low == shared_font) {
+-                LOG_WARNING(
+-                    Service_FS,
+-                    "Shared Font file missing. Loading open source replacement from memory");
+-                archive_data =
+-                    std::vector<u8>(std::begin(SHARED_FONT_DATA), std::end(SHARED_FONT_DATA));
++                LOG_WARNING(Service_FS, "Shared Font file missing. Loading the built-in font");
++                archive_data = std::vector<u8>(std::begin(EMUJI_SHARED_FONT_DATA),
++                                               std::end(EMUJI_SHARED_FONT_DATA));
+             } else if (low == shared_font_CHN || low == shared_font_KOR || low == shared_font_TWN) {
+-                LOG_ERROR(Service_FS, "CHN/KOR/TWN shared font file missing. Loading open source "
+-                                      "replacement, but text will not display properly");
+-                archive_data =
+-                    std::vector<u8>(std::begin(SHARED_FONT_DATA), std::end(SHARED_FONT_DATA));
++                LOG_ERROR(Service_FS, "CHN/KOR/TWN shared font file missing. Loading the built-in "
++                                      "font, which covers Japanese and Latin text only");
++                archive_data = std::vector<u8>(std::begin(EMUJI_SHARED_FONT_DATA),
++                                               std::end(EMUJI_SHARED_FONT_DATA));
+             }
+         } else if (high == system_data_archive) {
+             if (low == ng_word_list) {
+-                LOG_WARNING(
+-                    Service_FS,
+-                    "Bad Word List file missing. Loading open source replacement from memory");
+-                archive_data =
+-                    std::vector<u8>(std::begin(BAD_WORD_LIST_DATA), std::end(BAD_WORD_LIST_DATA));
++                LOG_WARNING(Service_FS, "Bad Word List file missing. Loading the built-in list");
++                archive_data = std::vector<u8>(std::begin(EMUJI_NG_WORD_LIST_DATA),
++                                               std::end(EMUJI_NG_WORD_LIST_DATA));
+             }
+         }
+ 

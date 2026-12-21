@@ -1,0 +1,79 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index a793978b8e..0375cfa19a 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -263,6 +263,7 @@ struct PlayerState {
+     SwsContext *video_converter{};
+     AVFrame *nv12_frame{};
+     DecoderSize last_video_size{};
++    float last_video_aspect_ratio = 0.0f;
+     bool input_eof = false;
+     bool audio_finished = true;
+     bool video_finished = true;
+@@ -297,6 +298,7 @@ struct PlayerState {
+     };
+     StreamTiming stream_timing(int32_t stream_id) const;
+     DecoderSize get_size();
++    float video_display_aspect_ratio(DecoderSize size, AVFrame *frame = nullptr) const;
+     uint64_t get_framerate_microseconds();
+ 
+     void pop_video();
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 5c27d52ee9..7adcc4ea3b 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -109,6 +109,16 @@ uint64_t PlayerState::get_framerate_microseconds() {
+     return 1000000ull * rate.den / rate.num;
+ }
+ 
++float PlayerState::video_display_aspect_ratio(DecoderSize size, AVFrame *frame) const {
++    if (!size.width || !size.height)
++        return 0.0f;
++    const double coded_ratio = static_cast<double>(size.width) / size.height;
++    if (!format || video_stream_id < 0 || static_cast<unsigned>(video_stream_id) >= format->nb_streams || !format->streams[video_stream_id])
++        return static_cast<float>(coded_ratio);
++    const AVRational sar = av_guess_sample_aspect_ratio(format, format->streams[video_stream_id], frame);
++    return static_cast<float>(sar.num > 0 && sar.den > 0 ? coded_ratio * av_q2d(sar) : coded_ratio);
++}
++
+ DecoderSize PlayerState::get_size() {
+     if (video_context)
+         return { { static_cast<uint32_t>(video_context->width), static_cast<uint32_t>(video_context->height) } };
+@@ -127,6 +137,7 @@ void PlayerState::free_video() {
+     video_converter = nullptr;
+     av_frame_free(&nv12_frame);
+     last_video_size = {};
++    last_video_aspect_ratio = 0.0f;
+     last_timestamp = last_video_timestamp = last_audio_timestamp = 0;
+     audio_stream_id = video_stream_id = -1;
+     audio_finished = video_finished = true;
+@@ -308,6 +319,7 @@ std::vector<uint8_t> PlayerState::receive_video() {
+             data.clear();
+         else {
+             last_video_size = { { static_cast<uint32_t>(w), static_cast<uint32_t>(h) } };
++            last_video_aspect_ratio = video_display_aspect_ratio(last_video_size, frame);
+             if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                 last_video_timestamp = milliseconds(frame->best_effort_timestamp, format->streams[video_stream_id]->time_base);
+             last_timestamp = std::max(last_timestamp, last_video_timestamp);
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 675a9a4a35..e9cf153d82 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -461,7 +461,7 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+         stream_info->stream_type = MediaType::VIDEO;
+         stream_info->stream_details.video.width = size.width;
+         stream_info->stream_details.video.height = size.height;
+-        stream_info->stream_details.video.aspect_ratio = size.height ? static_cast<float>(size.width) / size.height : 0.0f;
++        stream_info->stream_details.video.aspect_ratio = player.video_display_aspect_ratio(size);
+         strcpy(stream_info->stream_details.video.language, "ENG");
+     } else if (player.has_audio_track() && stream_no == static_cast<uint32_t>(video)) {
+         const auto info = player.audio_info();
+@@ -509,7 +509,7 @@ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo
+     frame_info->timestamp = player_info->player.last_video_timestamp;
+     frame_info->stream_details.video.width = size.width;
+     frame_info->stream_details.video.height = size.height;
+-    frame_info->stream_details.video.aspect_ratio = static_cast<float>(size.width) / static_cast<float>(size.height);
++    frame_info->stream_details.video.aspect_ratio = player.last_video_aspect_ratio;
+     strcpy(frame_info->stream_details.video.language, "ENG");
+     frame_info->data = buffer;
+     return true;

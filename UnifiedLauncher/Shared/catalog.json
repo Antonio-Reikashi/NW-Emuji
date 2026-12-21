@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "name": "Nihon-go Games Wayfinder",
+  "slogan": "Find your way through Japanese",
+  "engines": [
+    {
+      "id": "sameboy",
+      "title": "SameBoy",
+      "systems": [
+        "gb",
+        "gbc"
+      ],
+      "license": "MIT / Expat (core and replacement BootROMs)",
+      "package": "retro",
+      "source": "https://github.com/LIJI32/SameBoy",
+      "revision": "ea667ad79aa28409f034b1fd6da7304e1844750d"
+    },
+    {
+      "id": "skyemu-gba",
+      "title": "SkyEmu GBA",
+      "systems": [
+        "gba"
+      ],
+      "license": "MIT",
+      "package": "retro",
+      "source": "https://github.com/skylersaleh/SkyEmu",
+      "revision": "f4d3238bf42da483ed1b7cc35649398b2110e4b4"
+    },
+    {
+      "id": "ares-selected",
+      "title": "ares · core selezionati",
+      "systems": [
+        "snes",
+        "nes",
+        "sms",
+        "gg",
+        "md",
+        "pce",
+        "sgx",
+        "ws",
+        "wsc",
+        "msx",
+        "msx2",
+        "a26",
+        "sg1000",
+        "n64"
+      ],
+      "license": "ISC, selected SFC core/libco/nall and board descriptions; original vendor unmodified; BSD-3-Clause selected YMFM/Z80 components",
+      "package": "retro",
+      "source": "https://github.com/ares-emulator/ares",
+      "revision": "0b928930af4cc59ed99e942996f0d3c815379388"
+    },
+    {
+      "id": "skyemu-nds",
+      "title": "SkyEmu DS",
+      "systems": [
+        "nds"
+      ],
+      "license": "MIT core + MIT relicensed ROM database + BSD-2-Clause replacement BIOS",
+      "package": "retro",
+      "source": "https://github.com/skylersaleh/SkyEmu",
+      "revision": "f4d3238bf42da483ed1b7cc35649398b2110e4b4"
+    },
+    {
+      "id": "ares-ps1",
+      "title": "ares · PlayStation",
+      "systems": [
+        "ps1"
+      ],
+      "license": "ISC ares core; MIT OpenBIOS",
+      "package": "retro",
+      "source": "https://github.com/ares-emulator/ares",
+      "revision": "0b928930af4cc59ed99e942996f0d3c815379388",
+      "unifiedOnly": true
+    },
+    {
+      "id": "ppsspp",
+      "title": "PPSSPP",
+      "systems": [
+        "psp"
+      ],
+      "license": "GPL-2.0-or-later",
+      "package": "play",
+      "source": "https://github.com/hrydgard/ppsspp",
+      "revision": "30ac244e064748164c2ea4a135a597761aa1ab63"
+    },
+    {
+      "id": "armsx2",
+      "title": "ARMSX2 / PCSX2",
+      "systems": [
+        "ps2"
+      ],
+      "license": "GPL-3.0-or-later",
+      "package": "play",
+      "source": "https://github.com/ARMSX2/ARMSX2",
+      "revision": "1e907f42336ca8ad71a9a4d3f7bc1b47c978426b"
+    },
+    {
+      "id": "azahar",
+      "title": "Azahar · FastInterp",
+      "systems": [
+        "3ds"
+      ],
+      "license": "GPL-3.0-or-later",
+      "package": "play",
+      "source": "https://github.com/azahar-emu/azahar",
+      "revision": "11eceda5e0e682a1f44e396bf954a1b9137097ca"
+    },
+    {
+      "id": "vita3k",
+      "title": "Vita3K",
+      "systems": [
+        "psv"
+      ],
+      "license": "GPL-2.0-or-later",
+      "package": "play",
+      "source": "https://github.com/Vita3K/Vita3K",
+      "revision": "b90e76305710304f45fcb02ef4741b64c290e59d"
+    }
+  ]
+}

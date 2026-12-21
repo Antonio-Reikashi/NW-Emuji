@@ -1,0 +1,50 @@
+NW-Emuji - Additional terms under section 7 of the GNU General Public License, version 3
+
+Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
+
+NW-Emuji is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
+later version (see COPYING). As permitted by section 7 of that licence, the terms below supplement it.
+
+Scope
+These terms apply only to material whose copyright is held by Antonio Ciccarelli (Nihon-go Wayfinder) ("our material"): the files that
+carry the copyright notice above, and the changes made to the third-party files listed in MODIFICATIONS.txt.
+In a modified third-party file only the changes are our material; the rest of the file, and any portion we
+reused from another project, belongs to its authors. The engine cores (ARMSX2 and PCSX2, PPSSPP, Vita3K, Azahar,
+Dolphin, Eden, Xenia Edge, Cemu, SameBoy, SkyEmu, ares), the OpenBIOS of PCSX-Redux, C-BIOS, the romdev SPC700 IPL and the other
+components listed in Licenses/components.json are not our material. These terms do not apply to the parts of the
+program written by others, which remain under their own licences, and they do not limit any permission that
+those licences grant.
+
+1. Legal notices and author attributions (section 7(b))
+   a. Anyone who conveys our material, modified or not, must preserve the copyright notices, the SPDX licence
+      identifiers and the author attributions it contains, and this file.
+   b. A work that contains our material and displays Appropriate Legal Notices (for example an "About",
+      "Information and licences" or credits screen) must keep in those notices the attribution
+      "Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)" for our material.
+
+2. Origin and modified versions (section 7(c))
+   a. The origin of our material must not be misrepresented.
+   b. A modified version must be marked in reasonable ways as different from the original version: its name
+      and its Appropriate Legal Notices must state that it is a modified version, and should say who modified it
+      and when.
+   c. A modified version must not be presented as the original NW-Emuji, or as made, approved or endorsed by
+      Antonio Ciccarelli (Nihon-go Wayfinder).
+
+3. Names and logos (section 7(e))
+   The GNU General Public License does not grant, and these terms do not grant, any right under trademark law
+   to use the names "NW-Emuji", "Emuji", "Emuji BIOS", "Nihon-go Wayfinder", or the
+   related logos, emblems and sounds. Truthful statements of origin, such as "based on NW-Emuji", remain
+   allowed and are required by item 2.
+
+   The NW-Emuji boot intro assets (emblem, jingle and lettering) are not part of this source release and are not
+   licensed under the GNU General Public License; their terms are in LICENSE-BrandIntro.txt, which is distributed
+   only with the official app. The program builds and runs without them.
+
+4. Music (not part of the program)
+   The NW-Emuji lounge music (the tracks played on the home and library screens) consists of original works and
+   sound recordings by Antonio Ciccarelli (Nihon-go Wayfinder). They are not part of this source release, are not licensed under the GNU General
+   Public License, and are not "our material" in the sense of these terms. All rights are reserved; their terms
+   are in LICENSE-LoungeMusic.txt, which is distributed only with the official app. No permission is given to copy,
+   extract, redistribute or include them in any other work, including a modified version of NW-Emuji. The program
+   builds and runs without them.

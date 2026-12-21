@@ -1,0 +1,352 @@
+diff --git a/vita3k/ngs/include/ngs/biquad.h b/vita3k/ngs/include/ngs/biquad.h
+new file mode 100644
+index 0000000000..eb9edd2f82
+--- /dev/null
++++ b/vita3k/ngs/include/ngs/biquad.h
+@@ -0,0 +1,148 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace ngs::biquad {
++
++enum class Mode : uint32_t {
++    off,
++    lowpass_resonant,
++    highpass_resonant,
++    bandpass_peak,
++    bandpass_zero,
++    notch,
++    peak,
++    highshelf,
++    lowshelf,
++    lowpass_onepole,
++    highpass_onepole,
++    allpass,
++    lowpass_resonant_normalized,
++};
++
++struct Coefficients {
++    float b0 = 1.f, b1 = 0.f, b2 = 0.f, a1 = 0.f, a2 = 0.f;
++    bool identity() const { return b0 == 1.f && b1 == 0.f && b2 == 0.f && a1 == 0.f && a2 == 0.f; }
++};
++
++struct History {
++    float x1[2]{}, x2[2]{}, y1[2]{}, y2[2]{};
++};
++
++inline Coefficients design(uint32_t raw_mode, float frequency, float resonance, float gain, float sample_rate) {
++    const auto mode = static_cast<Mode>(raw_mode);
++    if (mode == Mode::off || raw_mode > static_cast<uint32_t>(Mode::lowpass_resonant_normalized) || !(sample_rate > 0.f))
++        return {};
++    constexpr double pi = 3.14159265358979323846;
++    const double nyquist = sample_rate * 0.5;
++    const double f = std::clamp(std::isfinite(frequency) ? static_cast<double>(frequency) : nyquist, 1.0, nyquist * 0.999);
++    const double q = std::clamp(std::isfinite(resonance) && resonance > 0.f ? static_cast<double>(resonance) : 0.7071067811865476, 0.01, 100.0);
++    const double amplitude = std::clamp(std::isfinite(gain) && gain > 0.f ? static_cast<double>(gain) : 1.0, 1e-4, 1e4);
++    const double w = 2.0 * pi * f / sample_rate;
++    const double cw = std::cos(w), sw = std::sin(w);
++    const double alpha = sw / (2.0 * q);
++    double b0 = 1, b1 = 0, b2 = 0, a0 = 1, a1 = 0, a2 = 0;
++    switch (mode) {
++    case Mode::lowpass_resonant:
++    case Mode::lowpass_resonant_normalized:
++        b0 = b2 = (1 - cw) / 2;
++        b1 = 1 - cw;
++        a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
++        break;
++    case Mode::highpass_resonant:
++        b0 = b2 = (1 + cw) / 2;
++        b1 = -(1 + cw);
++        a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
++        break;
++    case Mode::bandpass_peak:
++        b0 = sw / 2, b1 = 0, b2 = -sw / 2;
++        a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
++        break;
++    case Mode::bandpass_zero:
++        b0 = alpha, b1 = 0, b2 = -alpha;
++        a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
++        break;
++    case Mode::notch:
++        b0 = b2 = 1, b1 = -2 * cw;
++        a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
++        break;
++    case Mode::allpass:
++        b0 = 1 - alpha, b1 = -2 * cw, b2 = 1 + alpha;
++        a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
++        break;
++    case Mode::peak: {
++        const double a = std::sqrt(amplitude);
++        b0 = 1 + alpha * a, b1 = -2 * cw, b2 = 1 - alpha * a;
++        a0 = 1 + alpha / a, a1 = -2 * cw, a2 = 1 - alpha / a;
++        break;
++    }
++    case Mode::lowshelf:
++    case Mode::highshelf: {
++        const double a = std::sqrt(amplitude);
++        const double root = 2 * std::sqrt(a) * alpha;
++        const double sign = mode == Mode::highshelf ? -1 : 1;
++        b0 = a * ((a + 1) - sign * (a - 1) * cw + root);
++        b1 = sign * 2 * a * ((a - 1) - sign * (a + 1) * cw);
++        b2 = a * ((a + 1) - sign * (a - 1) * cw - root);
++        a0 = (a + 1) + sign * (a - 1) * cw + root;
++        a1 = -sign * 2 * ((a - 1) + sign * (a + 1) * cw);
++        a2 = (a + 1) + sign * (a - 1) * cw - root;
++        break;
++    }
++    case Mode::lowpass_onepole:
++    case Mode::highpass_onepole: {
++        const double k = std::tan(w / 2);
++        a0 = 1 + k, a1 = k - 1, a2 = 0;
++        if (mode == Mode::lowpass_onepole)
++            b0 = b1 = k;
++        else
++            b0 = 1, b1 = -1;
++        b2 = 0;
++        break;
++    }
++    default:
++        return {};
++    }
++    if (mode == Mode::lowpass_resonant_normalized && q > 0.7071067811865476) {
++        const double peak = q / std::sqrt(1.0 - 1.0 / (4.0 * q * q));
++        b0 /= peak, b1 /= peak, b2 /= peak;
++    }
++    return { static_cast<float>(b0 / a0), static_cast<float>(b1 / a0), static_cast<float>(b2 / a0),
++        static_cast<float>(a1 / a0), static_cast<float>(a2 / a0) };
++}
++
++inline void process(const Coefficients &c, History &h, const float *in, float *out, uint32_t frames) {
++    for (int ch = 0; ch < 2; ++ch) {
++        float x1 = h.x1[ch], x2 = h.x2[ch], y1 = h.y1[ch], y2 = h.y2[ch];
++        for (uint32_t i = 0; i < frames; ++i) {
++            const float x = in[i * 2 + ch];
++            float y = c.b0 * x + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2;
++            if (!std::isfinite(y) || std::fabs(y) < 1e-25f)
++                y = 0.f;
++            x2 = x1, x1 = x, y2 = y1, y1 = y;
++            out[i * 2 + ch] = y;
++        }
++        h.x1[ch] = x1, h.x2[ch] = x2, h.y1[ch] = y1, h.y2[ch] = y2;
++    }
++}
++
++}
+diff --git a/vita3k/ngs/include/ngs/modules/equalizer.h b/vita3k/ngs/include/ngs/modules/equalizer.h
+index 304d6d9b71..69fe4f5f60 100644
+--- a/vita3k/ngs/include/ngs/modules/equalizer.h
++++ b/vita3k/ngs/include/ngs/modules/equalizer.h
+@@ -40,6 +40,8 @@ namespace ngs {
+ 
+ class EqualizerModule : public Module {
+ public:
++    std::unique_ptr<ModuleLogicalState> create_logical_state() const override { return std::make_unique<FilterChainState>(); }
++    void on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) override { restart_filter_chain(data, previous); }
+     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
+     uint32_t module_id() const override { return 0x5CEC; }
+ 
+diff --git a/vita3k/ngs/include/ngs/modules/filter.h b/vita3k/ngs/include/ngs/modules/filter.h
+index 64508ace9e..4ed8aa20d8 100644
+--- a/vita3k/ngs/include/ngs/modules/filter.h
++++ b/vita3k/ngs/include/ngs/modules/filter.h
+@@ -16,9 +16,13 @@
+ 
+ #pragma once
+ 
++#include <ngs/biquad.h>
+ #include <ngs/system.h>
+ #include <ngs/types.h>
+ 
++#include <array>
++#include <vector>
++
+ #define SCE_NGS_FILTER_PARAMS_STRUCT_ID 0x01015CE4
+ #define SCE_NGS_FILTER_PARAMS_COEFF_STRUCT_ID 0x02015CE4
+ 
+@@ -66,8 +70,20 @@ struct SceNgsFilterParamsCoEff {
+ 
+ namespace ngs {
+ 
++struct FilterChainState : public ModuleLogicalState {
++    std::vector<uint8_t> params;
++    std::array<biquad::Coefficients, 4> coefficients{};
++    std::array<biquad::History, 4> history{};
++    uint32_t sample_rate = 0;
++};
++
++void run_filter_chain(const MemState &mem, ModuleData &data, uint32_t module_id);
++void restart_filter_chain(ModuleData &data, VoiceState previous);
++
+ class FilterModule : public Module {
+ public:
++    std::unique_ptr<ModuleLogicalState> create_logical_state() const override { return std::make_unique<FilterChainState>(); }
++    void on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) override { restart_filter_chain(data, previous); }
+     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
+     uint32_t module_id() const override { return 0x5CE4; }
+ 
+diff --git a/vita3k/ngs/src/modules/equalizer.cpp b/vita3k/ngs/src/modules/equalizer.cpp
+index 384d67cb87..39b260101c 100644
+--- a/vita3k/ngs/src/modules/equalizer.cpp
++++ b/vita3k/ngs/src/modules/equalizer.cpp
+@@ -16,23 +16,11 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include <ngs/modules/equalizer.h>
+-#include <util/log.h>
+ 
+ namespace ngs {
+ 
+ bool EqualizerModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+-    if (!data.is_bypassed) {
+-        const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
+-        if (desc->id == SCE_NGS_PARAM_EQ_COEFF_STRUCT_ID || desc->id == SCE_NGS_PARAM_EQ_STRUCT_ID) {
+-            LOG_WARN_ONCE("Game is using unimplemented equalizer audio module");
+-        }
+-    }
+-
+-    // Definitions with equalizers can have up to 4 outputs
+-    data.parent->products[1] = data.parent->products[0];
+-    data.parent->products[2] = data.parent->products[0];
+-    data.parent->products[3] = data.parent->products[0];
+-
++    run_filter_chain(mem, data, module_id());
+     return false;
+ }
+ } // namespace ngs
+diff --git a/vita3k/ngs/src/modules/filter.cpp b/vita3k/ngs/src/modules/filter.cpp
+index a0e868c1cf..252a730940 100644
+--- a/vita3k/ngs/src/modules/filter.cpp
++++ b/vita3k/ngs/src/modules/filter.cpp
+@@ -15,22 +15,104 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <ngs/modules/equalizer.h>
+ #include <ngs/modules/filter.h>
+-#include <util/log.h>
++
++#include <algorithm>
++#include <cstring>
+ 
+ namespace ngs {
+ 
+-bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+-    if (!data.is_bypassed) {
+-        const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
+-        if (desc->id == SCE_NGS_FILTER_PARAMS_COEFF_STRUCT_ID || desc->id == SCE_NGS_FILTER_PARAMS_STRUCT_ID) {
+-            LOG_WARN_ONCE("Game is using unimplemented filter audio module");
++namespace {
++
++int output_slot(const ModuleData &data, uint32_t module_id) {
++    const auto &modules = data.parent->rack->modules;
++    const size_t outputs = std::min<size_t>(data.parent->rack->vdef->output_count, MAX_VOICE_OUTPUT);
++    const size_t count = modules.size();
++    if (outputs == 0 || count < outputs || data.index < count - outputs)
++        return -1;
++    for (size_t i = count - outputs; i < count; i++) {
++        if (!modules[i] || modules[i]->module_id() != module_id)
++            return -1;
++    }
++    return static_cast<int>(data.index - (count - outputs));
++}
++
++uint32_t refresh(FilterChainState &chain, const SceNgsParamsDescriptor &desc, uint32_t sample_rate) {
++    uint32_t sections;
++    size_t size;
++    bool designed;
++    switch (desc.id) {
++    case SCE_NGS_FILTER_PARAMS_STRUCT_ID: sections = 1, size = sizeof(SceNgsFilterParams), designed = true; break;
++    case SCE_NGS_FILTER_PARAMS_COEFF_STRUCT_ID: sections = 1, size = sizeof(SceNgsFilterParamsCoEff), designed = false; break;
++    case SCE_NGS_PARAM_EQ_STRUCT_ID: sections = SCE_NGS_MAX_EQ_FILTERS, size = sizeof(SceNgsParamEqParams), designed = true; break;
++    case SCE_NGS_PARAM_EQ_COEFF_STRUCT_ID: sections = SCE_NGS_MAX_EQ_FILTERS, size = sizeof(SceNgsParamEqParamsCoEff), designed = false; break;
++    default: return 0;
++    }
++    const auto *bytes = reinterpret_cast<const uint8_t *>(&desc);
++    if (chain.sample_rate == sample_rate && chain.params.size() == size && std::equal(bytes, bytes + size, chain.params.begin()))
++        return sections;
++    chain.params.assign(bytes, bytes + size);
++    chain.sample_rate = sample_rate;
++    for (uint32_t i = 0; i < sections; i++) {
++        if (designed) {
++            SceNgsParamFilter f;
++            std::memcpy(&f, bytes + sizeof(SceNgsParamsDescriptor) + i * sizeof(f), sizeof(f));
++            chain.coefficients[i] = biquad::design(f.eFilterMode, f.fFrequency, f.fResonance, f.fGain, static_cast<float>(sample_rate));
++        } else {
++            SceNgsParamCoEff c;
++            std::memcpy(&c, bytes + sizeof(SceNgsParamsDescriptor) + i * sizeof(c), sizeof(c));
++            const bool finite = std::isfinite(c.fB0) && std::isfinite(c.fB1) && std::isfinite(c.fB2) && std::isfinite(c.fA1) && std::isfinite(c.fA2);
++            const bool unset = c.fB0 == 0.f && c.fB1 == 0.f && c.fB2 == 0.f && c.fA1 == 0.f && c.fA2 == 0.f;
++            chain.coefficients[i] = finite && !unset ? biquad::Coefficients{ c.fB0, c.fB1, c.fB2, c.fA1, c.fA2 } : biquad::Coefficients{};
+         }
+     }
++    return sections;
++}
++
++}
+ 
+-    // Definitions with filters have 2 outputs
+-    data.parent->products[1] = data.parent->products[0];
++void run_filter_chain(const MemState &mem, ModuleData &data, uint32_t module_id) {
++    Voice &voice = *data.parent;
++    const int slot = output_slot(data, module_id);
++    const uint32_t target = slot < 0 ? 0 : static_cast<uint32_t>(slot);
+ 
++    const SceNgsParamsDescriptor *desc = data.is_bypassed ? nullptr : data.get_parameters<SceNgsParamsDescriptor>(mem);
++    if (voice.products[target].data && desc) {
++        auto *chain = data.get_logical_state<FilterChainState>();
++        const uint32_t sample_rate = static_cast<uint32_t>(std::max(voice.rack->system->sample_rate, 1));
++        const uint32_t sections = refresh(*chain, *desc, sample_rate);
++        const uint32_t frames = static_cast<uint32_t>(std::max(voice.rack->system->granularity, 0));
++        const float *input = reinterpret_cast<const float *>(voice.products[target].data);
++        float *output = nullptr;
++        for (uint32_t i = 0; i < sections; i++) {
++            if (chain->coefficients[i].identity())
++                continue;
++            if (!output) {
++                data.ensure_scratch_size(static_cast<size_t>(frames) * 2 * sizeof(float));
++                output = reinterpret_cast<float *>(data.scratch_data.data());
++            }
++            biquad::process(chain->coefficients[i], chain->history[i], input, output, frames);
++            input = output;
++        }
++        if (output)
++            voice.products[target].data = data.scratch_data.data();
++    }
++
++    if (slot < 0) {
++        const uint32_t outputs = std::min<uint32_t>(voice.rack->vdef->output_count, MAX_VOICE_OUTPUT);
++        for (uint32_t i = 1; i < outputs; i++)
++            voice.products[i] = voice.products[0];
++    }
++}
++
++void restart_filter_chain(ModuleData &data, const VoiceState previous) {
++    if (data.parent->state == VOICE_STATE_ACTIVE && previous == VOICE_STATE_AVAILABLE)
++        data.get_logical_state<FilterChainState>()->history = {};
++}
++
++bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
++    run_filter_chain(mem, data, module_id());
+     return false;
+ }
+ } // namespace ngs

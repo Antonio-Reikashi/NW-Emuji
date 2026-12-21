@@ -1,0 +1,357 @@
+diff --git a/vita3k/codec/include/codec/avplayer_file.h b/vita3k/codec/include/codec/avplayer_file.h
+new file mode 100644
+index 0000000000..c74aa8e566
+--- /dev/null
++++ b/vita3k/codec/include/codec/avplayer_file.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <util/fs.h>
++
++#include <algorithm>
++
++struct AvPlayerTemporaryFile {
++    fs::path path;
++    std::FILE *stream = nullptr;
++
++    AvPlayerTemporaryFile() = default;
++    AvPlayerTemporaryFile(const AvPlayerTemporaryFile &) = delete;
++    AvPlayerTemporaryFile &operator=(const AvPlayerTemporaryFile &) = delete;
++
++    ~AvPlayerTemporaryFile() {
++        if (stream)
++            std::fclose(stream);
++        if (!path.empty()) {
++            std::error_code ec;
++            fs::remove(path, ec);
++        }
++    }
++
++    bool create(const fs::path &directory) {
++        std::error_code ec;
++        fs::create_directories(directory, ec);
++        if (ec)
++            return false;
++        static std::atomic<uint64_t> next_id{0};
++        for (;;) {
++            auto candidate = directory / fmt::format("avplayer-{}.tmp", next_id.fetch_add(1));
++            stream = FOPEN(candidate.c_str(), "wbx");
++            if (stream) {
++                path = std::move(candidate);
++                return true;
++            }
++            if (errno != EEXIST)
++                return false;
++        }
++    }
++
++    bool finish() {
++        return stream && std::fclose(std::exchange(stream, nullptr)) == 0;
++    }
++};
++
++template <class Read, class Write>
++bool copy_avplayer_chunks(uint64_t size, uint32_t capacity, Read read, Write write) {
++    if (!size || !capacity)
++        return false;
++    for (uint64_t offset = 0; offset < size;) {
++        const auto request = static_cast<uint32_t>(std::min<uint64_t>(capacity, size - offset));
++        const auto count = read(offset, request);
++        if (!count || !*count || *count > request || !write(*count))
++            return false;
++        offset += *count;
++    }
++    return true;
++}
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index e390c06893..83ca6888f4 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -18,6 +18,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <memory>
+ #include <mutex>
+ #include <queue>
+ #include <string>
+@@ -244,9 +245,16 @@ struct AacDecoderState : public DecoderState {
+     ~AacDecoderState() override;
+ };
+ 
++struct AvPlayerTemporaryFile;
++
+ struct PlayerState {
++    struct Source {
++        std::string path;
++        std::shared_ptr<AvPlayerTemporaryFile> file;
++    };
++    std::shared_ptr<AvPlayerTemporaryFile> current_file;
+     std::string video_playing;
+-    std::queue<std::string> videos_queue;
++    std::queue<Source> videos_queue;
+ 
+     AVFormatContext *format{};
+     AVCodecContext *video_context{};
+@@ -285,7 +293,7 @@ struct PlayerState {
+ 
+     void pop_video();
+     void free_video();
+-    void switch_video(const std::string &path);
++    void switch_video(Source source);
+ 
+     bool receive_frame(bool audio, AVFrame &frame);
+     int send_next_packet(int32_t stream_id);
+@@ -293,7 +301,7 @@ struct PlayerState {
+     std::vector<int16_t> receive_audio();
+     std::vector<uint8_t> receive_video();
+ 
+-    bool queue(const std::string &path);
++    bool queue(const std::string &path, std::shared_ptr<AvPlayerTemporaryFile> file = {});
+ 
+     ~PlayerState();
+ };
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index ba9669a2f9..f0474f13a3 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -73,7 +73,7 @@ DecoderSize PlayerState::get_size() {
+ }
+ 
+ void PlayerState::pop_video() {
+-    switch_video(videos_queue.front());
++    switch_video(std::move(videos_queue.front()));
+     videos_queue.pop();
+ }
+ 
+@@ -111,9 +111,11 @@ void PlayerState::free_video() {
+     }
+ 
+     video_playing.clear();
++    current_file.reset();
+ }
+ 
+-void PlayerState::switch_video(const std::string &path) {
++void PlayerState::switch_video(Source source) {
++    const auto &path = source.path;
+     free_video();
+     if (avformat_open_input(&format, path.c_str(), nullptr, nullptr) < 0 ||
+         avformat_find_stream_info(format, nullptr) < 0) {
+@@ -143,7 +145,8 @@ void PlayerState::switch_video(const std::string &path) {
+         free_video();
+         return;
+     }
+-    video_playing = path;
++    video_playing = std::move(source.path);
++    current_file = std::move(source.file);
+ }
+ 
+ int PlayerState::send_next_packet(int32_t stream_id) {
+@@ -264,14 +267,15 @@ std::vector<uint8_t> PlayerState::receive_video() {
+     return data;
+ }
+ 
+-bool PlayerState::queue(const std::string &path) {
++bool PlayerState::queue(const std::string &path, std::shared_ptr<AvPlayerTemporaryFile> file) {
+     if (!fs::is_regular_file(path))
+         return false;
++    Source source{path, std::move(file)};
+     if (video_playing.empty()) {
+-        switch_video(path);
++        switch_video(std::move(source));
+         return !video_playing.empty();
+     }
+-    videos_queue.push(path);
++    videos_queue.push(std::move(source));
+     return true;
+ }
+ 
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index b2303d316b..b9257fcaa9 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -114,6 +114,7 @@ public:
+     // itself made, like a function pointer call from library code. The registers are then the ones
+     // the function leaves. Returns its r0, or nothing if the thread's or the app's end cut it short.
+     std::optional<uint32_t> call_guest(Address fn, std::initializer_list<uint32_t> args);
++    std::optional<uint64_t> call_guest64(Address fn, std::initializer_list<uint32_t> args);
+     // Starts the dormant thread from another thread and returns its exit status once it ends, or the
+     // start's error. Used for module start and stop.
+     uint32_t start_and_wait(SceSize args, Ptr<void> argp);
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index fc046e07ba..306b9f9f12 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -356,6 +356,10 @@ std::optional<uint32_t> ThreadState::enter_guest(std::unique_lock<std::mutex> &l
+ }
+ 
+ std::optional<uint32_t> ThreadState::call_guest(Address fn, std::initializer_list<uint32_t> args) {
++    return call_guest64(fn, args);
++}
++
++std::optional<uint64_t> ThreadState::call_guest64(Address fn, std::initializer_list<uint32_t> args) {
+     std::unique_lock<std::mutex> lock(thread_mutex);
+     const CPUContext caller = cpu->get_context();
+     const std::optional<uint32_t> returned = enter_guest(lock, caller, fn, args);
+@@ -367,7 +371,9 @@ std::optional<uint32_t> ThreadState::call_guest(Address fn, std::initializer_lis
+     ctx.set_pc(caller.get_pc() | (caller.thumb() ? arm::THUMB_BIT : 0));
+     ctx.cpsr = caller.cpsr;
+     cpu->set_context(ctx);
+-    return returned;
++    if (!returned)
++        return std::nullopt;
++    return (uint64_t(ctx.cpu_registers[1]) << 32) | *returned;
+ }
+ 
+ std::optional<uint32_t> ThreadState::run_callback(Address fn, std::initializer_list<uint32_t> args) {
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 3aee8719bf..f785048f62 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -19,6 +19,7 @@
+ #include <NWOfficialRuntimeHooks.h>
+ 
+ #include <codec/state.h>
++#include <codec/avplayer_file.h>
+ #include <io/functions.h>
+ #include <kernel/state.h>
+ 
+@@ -74,6 +75,7 @@ struct SceAvPlayerEventManager {
+ 
+ struct PlayerInfoState {
+     std::mutex playback_mutex;
++    std::atomic_flag callback_source_busy{};
+     bool closed = false;
+     PlayerState player;
+ 
+@@ -237,6 +239,57 @@ LIBRARY_INIT(SceAvPlayer) {
+     emuenv.kernel.obj_store.create<AvPlayerState>();
+ }
+ 
++struct CallbackReadGuard {
++    std::atomic_flag &busy;
++    bool acquired = !busy.test_and_set();
++    ~CallbackReadGuard() {
++        if (acquired)
++            busy.clear();
++    }
++};
++
++static bool read_callback_source(EmuEnvState &emuenv, ThreadState &thread, const PlayerPtr &player,
++    Ptr<const char> path, AvPlayerTemporaryFile &file) {
++    const auto &io = player->file_manager;
++    const auto opened = thread.call_guest(io.open_file.address(), { io.user_data, path.address() });
++    if (!opened || static_cast<int32_t>(*opened) < 0)
++        return false;
++
++    const bool copied = [&] {
++        if (!lock_player(player))
++            return false;
++        const auto size = thread.call_guest64(io.file_size.address(), { io.user_data });
++        if (!size || !*size || *size > INT64_MAX || !lock_player(player))
++            return false;
++        std::error_code ec;
++        const auto space = fs::space(file.path.parent_path(), ec);
++        if (!ec && space.available < *size)
++            return false;
++
++        const auto capacity = static_cast<uint32_t>(std::min<uint64_t>(KiB(512), *size));
++        Block buffer(alloc(emuenv.mem, capacity, "AvPlayer callback buffer"), [&](Address addr) {
++            if (addr)
++                free(emuenv.mem, addr);
++        });
++        if (!buffer)
++            return false;
++        const auto *bytes = buffer.get_ptr<uint8_t>().get(emuenv.mem);
++        const bool complete = copy_avplayer_chunks(*size, capacity,
++            [&](uint64_t offset, uint32_t request) -> std::optional<uint32_t> {
++                if (!lock_player(player))
++                    return std::nullopt;
++                return thread.call_guest(io.read_file.address(), { io.user_data, buffer.get(),
++                    static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32), request });
++            },
++            [&](uint32_t count) {
++                return lock_player(player) && std::fwrite(bytes, 1, count, file.stream) == count;
++            });
++        return complete && file.finish();
++    }();
++    const auto closed = thread.call_guest(io.close_file.address(), { io.user_data });
++    return copied && closed && static_cast<int32_t>(*closed) >= 0;
++}
++
+ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     const auto player_info = state->find(player_handle);
+@@ -250,47 +303,27 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+ 
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+ 
++    if (!thread)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     auto file_path = expand_path(emuenv.io, path.get(emuenv.mem), emuenv.vita_fs_path);
+-    if (!fs::exists(file_path) && player_info->file_manager.open_file && player_info->file_manager.close_file && player_info->file_manager.read_file && player_info->file_manager.file_size) {
+-        fs::create_directories(emuenv.cache_path);
+-
+-        // Create temp media file
+-        const auto temp_file_path = emuenv.cache_path / "temp_vita_media.mp4";
+-        std::ofstream temp_file(temp_file_path, std::ios::out | std::ios::binary);
+-
+-        const Address buf = alloc(emuenv.mem, KiB(512), "AvPlayer buffer");
+-        const auto buf_ptr = Ptr<char>(buf).get(emuenv.mem);
+-        thread->call_guest(player_info->file_manager.open_file.address(), { player_info->file_manager.user_data, path.address() });
+-        // TODO: support file_size > 4GB (callback function returns uint64_t, but I dont know how to get high dword of uint64_t)
+-        const std::optional<uint32_t> file_size = thread->call_guest(player_info->file_manager.file_size.address(), { player_info->file_manager.user_data });
+-        // A call the thread's or the app's end cut short reads nothing
+-        if (!file_size) {
+-            free(emuenv.mem, buf);
+-            return -1;
+-        }
+-        auto remaining = *file_size;
+-        uint32_t offset = 0;
+-        while (remaining) {
+-            const auto buf_size = std::min(static_cast<uint32_t>(KiB(512)), remaining);
+-            // zero in 5 parameter means high dword of uint64_t parameter. see previous todo
+-            thread->call_guest(player_info->file_manager.read_file.address(), { player_info->file_manager.user_data, buf, offset, 0, buf_size });
+-            temp_file.write(buf_ptr, buf_size);
+-            offset += buf_size;
+-            remaining -= buf_size;
+-        }
+-        free(emuenv.mem, buf);
+-        temp_file.close();
+-        thread->call_guest(player_info->file_manager.close_file.address(), { player_info->file_manager.user_data });
+-        if (fs::file_size(temp_file_path) != *file_size) {
+-            LOG_ERROR("File is corrupted or incomplete: {}", temp_file_path);
+-            return -1;
+-        }
+-        file_path = temp_file_path;
++    std::shared_ptr<AvPlayerTemporaryFile> temporary;
++    std::error_code ec;
++    const bool exists = fs::exists(file_path, ec);
++    if (ec)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++    if (!exists && player_info->file_manager.open_file && player_info->file_manager.close_file &&
++        player_info->file_manager.read_file && player_info->file_manager.file_size) {
++        CallbackReadGuard reading{player_info->callback_source_busy};
++        temporary = std::make_shared<AvPlayerTemporaryFile>();
++        if (!reading.acquired || !temporary->create(emuenv.cache_path) ||
++            !read_callback_source(emuenv, *thread, player_info, path, *temporary))
++            return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++        file_path = temporary->path;
+     }
+ 
+     {
+         const auto lock = lock_player(player_info);
+-        if (!lock || !player_info->player.queue(file_path.string()))
++        if (!lock || !player_info->player.queue(file_path.string(), std::move(temporary)))
+             return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     }
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_BUFFERING, 0, Ptr<void>(0)); // may be important for sound
+@@ -309,6 +342,7 @@ EXPORT(int, sceAvPlayerClose, SceUID player_handle) {
+         const std::lock_guard lock(player_info->playback_mutex);
+         player_info->closed = true;
+         player_info->player.free_video();
++        player_info->player.videos_queue = {};
+     }
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_STOP, 0, Ptr<void>(0));

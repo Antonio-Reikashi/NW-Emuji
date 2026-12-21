@@ -1,0 +1,80 @@
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 24d503cd8f..1fe0103a94 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -46,6 +46,10 @@
+ #include <util/log.h>
+ #include <util/string_utils.h>
+ 
++#include <array>
++#include <atomic>
++#include <mutex>
++#include <unordered_map>
+ #include <unordered_set>
+ 
+ static constexpr bool LOG_UNK_NIDS_ALWAYS = false;
+@@ -76,6 +80,33 @@ static const ImportFn *resolve_import(uint32_t nid) {
+     }
+ }
+ 
++struct ImportEntry {
++    uint32_t nid;
++    const ImportFn *fn;
++    uint32_t web_error;
++    bool web_lifecycle;
++};
++
++static const ImportEntry &find_import(uint32_t nid) {
++    static std::array<std::atomic<const ImportEntry *>, 4096> slots{};
++    auto &slot = slots[(nid ^ (nid >> 12) ^ (nid >> 24)) & (slots.size() - 1)];
++    if (const ImportEntry *entry = slot.load(std::memory_order_acquire); entry && entry->nid == nid) [[likely]]
++        return *entry;
++    static std::mutex mutex;
++    static std::unordered_map<uint32_t, ImportEntry> entries;
++    const std::lock_guard lock(mutex);
++    auto [it, added] = entries.try_emplace(nid, ImportEntry{ nid, nullptr, 0, false });
++    if (added) {
++        it->second.fn = resolve_import(nid);
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++        it->second.web_lifecycle = offline_web::lifecycle(nid);
++        it->second.web_error = offline_web::denied_result(nid, import_name(nid));
++#endif
++    }
++    slot.store(&it->second, std::memory_order_release);
++    return it->second;
++}
++
+ bool has_hle_implementation(uint32_t nid) {
+     return resolve_import(nid) != nullptr;
+ }
+@@ -205,22 +236,21 @@ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID
+         auto lr = cpu.get_lr();
+         log_import_call('H', nid, thread_id, hle_nid_blacklist, lr);
+     }
++    const ImportEntry &import = find_import(nid);
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
+     if (emuenv.kernel.offline_http_ssl) {
+-        if (offline_web::lifecycle(nid)) {
++        if (import.web_lifecycle) {
+             static std::mutex lifecycle_mutex;
+             const std::lock_guard lock(lifecycle_mutex);
+-            if (const auto *fn = resolve_import(nid))
+-                return (*fn)(emuenv, cpu, thread_id);
++            if (import.fn)
++                return (*import.fn)(emuenv, cpu, thread_id);
+         }
+-        const auto error = offline_web::denied_result(nid, import_name(nid));
+-        if (error)
+-            return { .regs = { error }, .count = 1 };
++        if (import.web_error)
++            return { .regs = { import.web_error }, .count = 1 };
+     }
+ #endif
+-    const ImportFn *fn = resolve_import(nid);
+-    if (fn)
+-        return (*fn)(emuenv, cpu, thread_id);
++    if (import.fn)
++        return (*import.fn)(emuenv, cpu, thread_id);
+ 
+     if (!emuenv.missing_nids.contains(nid) || LOG_UNK_NIDS_ALWAYS) {
+         const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);

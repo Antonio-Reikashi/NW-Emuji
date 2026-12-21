@@ -1,0 +1,1020 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Archivio compresso" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Komprimiertes Archiv"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compressed archive"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivo comprimido"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archive compressée"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivio compresso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圧縮アーカイブ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "압축 파일"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arquivo compactado"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "压缩文件"
+          }
+        }
+      }
+    },
+    "Cartuccia di gioco" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spielmodul"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Game cartridge"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cartucho de juego"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cartouche de jeu"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cartuccia di gioco"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲームカートリッジ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "게임 카트리지"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cartucho de jogo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "游戏卡带"
+          }
+        }
+      }
+    },
+    "Gioco Nintendo 3DS" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo 3DS-Spiel"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo 3DS game"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Juego de Nintendo 3DS"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeu Nintendo 3DS"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gioco Nintendo 3DS"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ニンテンドー3DSゲーム"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "닌텐도 3DS 게임"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jogo de Nintendo 3DS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo 3DS 游戏"
+          }
+        }
+      }
+    },
+    "Gioco PSP" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PSP-Spiel"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PSP game"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Juego de PSP"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeu PSP"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gioco PSP"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PSPゲーム"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PSP 게임"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jogo de PSP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PSP 游戏"
+          }
+        }
+      }
+    },
+    "Immagine disco" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disk-Image"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disc image"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imagen de disco"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Image disque"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Immagine disco"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ディスクイメージ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "디스크 이미지"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imagem de disco"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "光盘映像"
+          }
+        }
+      }
+    },
+    "NSBluetoothAlwaysUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird nur verwendet, um Bluetooth-Gamecontroller zu verbinden: Die Eingaben gehen an das Spiel, es wird nichts gespeichert oder gesendet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used only to connect Bluetooth game controllers: the input goes to the game and nothing is saved or sent."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo se usa para conectar mandos Bluetooth: las pulsaciones llegan al juego y no se guarda ni se envía nada."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé uniquement pour connecter des manettes Bluetooth : les commandes vont au jeu et rien n'est enregistré ni envoyé."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve solo per collegare i controller di gioco Bluetooth: i comandi arrivano al gioco e nulla viene salvato né inviato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bluetoothゲームコントローラーの接続にのみ使用します。入力はゲームに届くだけで、保存や送信は一切しません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "블루투스 게임 컨트롤러를 연결할 때만 쓰입니다. 입력은 게임으로만 전달되며 저장하거나 전송하지 않습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado apenas para conectar controles Bluetooth: os comandos vão para o jogo e nada é salvo nem enviado."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅用于连接蓝牙游戏手柄：按键输入只发送给游戏，不会保存或上传任何数据。"
+          }
+        }
+      }
+    },
+    "NSCameraUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird nur verwendet, wenn ein Spiel die Kamera der Konsole nutzt (PSP, PS Vita, EyeToy für PS2): Das Bild geht an das Spiel und wird nie gespeichert oder gesendet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used only when a game uses the console's camera (PSP, PS Vita, EyeToy for PS2): the picture goes to the game and is never saved or sent."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo se usa cuando un juego utiliza la cámara de la consola (PSP, PS Vita, EyeToy para PS2): la imagen va al juego y nunca se guarda ni se envía."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé uniquement quand un jeu se sert de la caméra de la console (PSP, PS Vita, EyeToy pour PS2) : l'image va au jeu et n'est jamais enregistrée ni envoyée."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve solo quando un gioco usa la fotocamera della console (PSP, PS Vita, EyeToy per PS2): l'immagine arriva al gioco, non viene mai salvata né inviata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲームが本体のカメラ（PSP、PS Vita、PS2 の EyeToy）を使うときだけ使用します。映像はゲームに渡されるだけで、保存も送信もされません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "게임이 콘솔 카메라(PSP, PS Vita, PS2용 EyeToy)를 사용할 때만 쓰입니다. 영상은 게임에만 전달되며 저장되거나 전송되지 않습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado apenas quando um jogo utiliza a câmera do console (PSP, PS Vita, EyeToy para PS2): a imagem vai para o jogo e nunca é salva nem enviada."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅在游戏使用主机摄像头（PSP、PS Vita、PS2 的 EyeToy）时使用：画面只传给游戏，绝不会保存或发送。"
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription" : {
+      "comment" : "Local network permission prompt: only for the AirPlay video stream / screen sharing to the TV.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird nur und ausschließlich für AirPlay und die Bildschirmfreigabe verwendet: Der Fernseher empfängt Bild und Ton des Spiels vom iPhone über das WLAN."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used only and exclusively for AirPlay and screen sharing: your TV receives the game's video and audio from your iPhone over the Wi-Fi network."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se usa única y exclusivamente para AirPlay y para compartir la pantalla: el televisor recibe del iPhone el vídeo y el audio del juego a través de la red Wi-Fi."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé uniquement et exclusivement pour AirPlay et le partage d'écran : le téléviseur reçoit de l'iPhone la vidéo et le son du jeu via le réseau Wi-Fi."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve solo ed esclusivamente per AirPlay e la condivisione dello schermo: la TV riceve dall'iPhone il video e l'audio del gioco tramite la rete Wi-Fi."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "AirPlayと画面共有のためだけに使用し、それ以外の目的には一切使用しません。テレビはWi-Fiネットワーク経由でiPhoneからゲームの映像と音声を受信します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오직 AirPlay와 화면 공유에만 사용됩니다. TV가 Wi-Fi 네트워크를 통해 iPhone에서 게임의 영상과 소리를 받습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado única e exclusivamente para AirPlay e compartilhamento de tela: a TV recebe do iPhone o vídeo e o áudio do jogo pela rede Wi-Fi."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅且专门用于 AirPlay 和屏幕共享：电视通过 Wi-Fi 网络从 iPhone 接收游戏的视频和音频。"
+          }
+        }
+      }
+    },
+    "NSLocationWhenInUseUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird nur von PSP-Spielen verwendet, die das GPS-Zubehör nutzen: Deine Position geht während des Spielens an das Spiel und wird nie gespeichert oder gesendet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used only by PSP games that use the GPS accessory: your position goes to the game while you play and is never saved or sent."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo lo usan los juegos de PSP que utilizan el accesorio GPS: tu posición va al juego mientras juegas y nunca se guarda ni se envía."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé uniquement par les jeux PSP qui se servent de l'accessoire GPS : ta position va au jeu pendant que tu joues et n'est jamais enregistrée ni envoyée."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve solo ai giochi PSP che usano l'accessorio GPS: la posizione arriva al gioco mentre lo usi e non viene mai salvata né inviata."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPS アクセサリーを使う PSP のゲームだけが使用します。位置情報はプレイ中にゲームへ渡されるだけで、保存も送信もされません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPS 액세서리를 사용하는 PSP 게임에서만 쓰입니다. 위치는 플레이 중에 게임에만 전달되며 저장되거나 전송되지 않습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado apenas por jogos de PSP que utilizam o acessório GPS: sua posição vai para o jogo enquanto você joga e nunca é salva nem enviada."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅供使用 GPS 配件的 PSP 游戏使用：位置只在游戏时传给游戏，绝不会保存或发送。"
+          }
+        }
+      }
+    },
+    "NSMicrophoneUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird nur verwendet, wenn ein Spiel das Mikrofon der Konsole nutzt (z. B. PSP- und PS-Vita-Spiele mit Sprachbefehlen): Der Ton geht an das Spiel und wird nie aufgenommen oder gesendet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used only when a game uses the console's microphone (for example PSP and PS Vita games with voice commands): the sound goes to the game and is never recorded or sent."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo se usa cuando un juego utiliza el micrófono de la consola (por ejemplo, juegos de PSP y PS Vita con comandos de voz): el sonido va al juego y nunca se graba ni se envía."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé uniquement quand un jeu se sert du micro de la console (par exemple les jeux PSP et PS Vita à commandes vocales) : le son va au jeu et n'est jamais enregistré ni envoyé."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve solo quando un gioco usa il microfono della console (ad esempio i giochi PSP e PS Vita con comandi vocali): l'audio arriva al gioco, non viene mai registrato né inviato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲームが本体のマイクを使うとき（音声コマンドのある PSP・PS Vita のゲームなど）だけ使用します。音声はゲームに渡されるだけで、録音も送信もされません。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "게임이 콘솔 마이크를 사용할 때만 쓰입니다(예: 음성 명령이 있는 PSP·PS Vita 게임). 소리는 게임에만 전달되며 녹음되거나 전송되지 않습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado apenas quando um jogo utiliza o microfone do console (por exemplo, jogos de PSP e PS Vita com comandos de voz): o som vai para o jogo e nunca é gravado nem enviado."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅在游戏使用主机麦克风时使用（例如带语音指令的 PSP、PS Vita 游戏）：声音只传给游戏，绝不会录制或发送。"
+          }
+        }
+      }
+    },
+    "NSMotionUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird für Bewegungssteuerung (Gyroskop und Beschleunigungssensor) in Spielen verwendet, die sie nutzen, und – falls aktiviert – um den Stick durch Neigen des Telefons zu steuern."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used for motion controls (gyroscope and accelerometer) in games that use them and, if you turn it on, to steer the stick by tilting the phone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se usa para los controles de movimiento (giroscopio y acelerómetro) en los juegos que los utilizan y, si lo activas, para mover el stick inclinando el teléfono."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé pour les commandes de mouvement (gyroscope et accéléromètre) dans les jeux qui s'en servent et, si tu l'actives, pour diriger le stick en inclinant le téléphone."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve per i comandi di movimento (giroscopio e accelerometro) nei giochi che li usano e, se la attivi, per controllare lo stick inclinando il telefono."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モーション操作（ジャイロと加速度センサー）に対応したゲームで使用します。オンにすると、本体を傾けてスティックを操作することもできます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모션 조작(자이로·가속도 센서)을 쓰는 게임에서 사용하며, 켜면 휴대폰을 기울여 스틱을 조작할 수도 있습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado para os controles de movimento (giroscópio e acelerômetro) nos jogos que os utilizam e, se você ativar, para mover o analógico inclinando o telefone."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于支持体感操作（陀螺仪和加速度计）的游戏；如果你开启，也可以倾斜手机来控制摇杆。"
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryAddUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird nur verwendet, wenn du einen Spiel-Screenshot in deiner Fotomediathek sichern möchtest."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used only when you choose to save a game screenshot to your Photos library."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo se usa cuando eliges guardar una captura de un juego en tu fototeca."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisé uniquement quand tu choisis d'enregistrer une capture d'écran de jeu dans ta photothèque."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serve solo quando scegli di salvare uno screenshot di gioco nella libreria Foto."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲームのスクリーンショットを写真ライブラリに保存すると選んだときだけ使用します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "게임 스크린샷을 사진 보관함에 저장하기로 선택할 때만 쓰입니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usado apenas quando você escolhe salvar uma captura de tela do jogo na biblioteca de Fotos."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅在你选择将游戏截图保存到“照片”图库时使用。"
+          }
+        }
+      }
+    },
+    "Pacchetto PS Vita" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PS Vita-Paket"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PS Vita package"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paquete de PS Vita"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paquet PS Vita"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pacchetto PS Vita"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PS Vitaパッケージ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PS Vita 패키지"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pacote de PS Vita"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PS Vita 软件包"
+          }
+        }
+      }
+    },
+    "Pacchetto compresso" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Komprimiertes Paket"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compressed pack"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paquete comprimido"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paquet compressé"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pacchetto compresso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圧縮パック"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "압축 팩"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pacote comprimido"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "压缩包"
+          }
+        }
+      }
+    },
+    "Programma ELF" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ELF-Programm"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ELF program"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programa ELF"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programme ELF"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programma ELF"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ELFプログラム"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ELF 프로그램"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programa ELF"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ELF 程序"
+          }
+        }
+      }
+    },
+    "Programma DOL" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DOL-Programm"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DOL program"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programa DOL"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programme DOL"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programma DOL"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DOLプログラム"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DOL 프로그램"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Programa DOL"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DOL 程序"
+          }
+        }
+      }
+    },
+    "Gioco Nintendo Switch" : {
+      "comment" : "Kind of game file shown by iOS for files the app opens (document type and type description).",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo Switch-Spiel"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo Switch game"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Juego de Nintendo Switch"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jeu Nintendo Switch"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gioco Nintendo Switch"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo Switchゲーム"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo Switch 게임"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jogo de Nintendo Switch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nintendo Switch 游戏"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

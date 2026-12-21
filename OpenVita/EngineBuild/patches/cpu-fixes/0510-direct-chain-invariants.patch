@@ -1,0 +1,128 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 34e3fcab39..ddc0a37fc1 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -87,6 +87,9 @@
+ #ifndef OPENVITA_CPU_OPT_DIRECT_NEON25
+ #define OPENVITA_CPU_OPT_DIRECT_NEON25 0
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_FASTLINK
++#define OPENVITA_CPU_OPT_DIRECT_FASTLINK (OPENVITA_CPU_OPT_DIRECT_ARM && OPENVITA_CPU_OPT_CHAIN_ENTRY)
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define OPENVITA_CPU_OPT_DIRECT_LIFT OPENVITA_CPU_OPT_DIRECT_NEON25
+ #endif
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index adb2fe969b..f120a346a6 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -139,7 +139,7 @@
+ #if OPENVITA_CPU_OPT_RUN_BATCH
+             if(stop_at&&DR[15]==stop_at->pc&&bool(DCP&0x20u)==stop_at->thumb)return;
+ #endif
+-            const uint32_t memo_aux=(state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u);
++            const uint32_t memo_aux=D_MEMO_AUX;
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             if(d_seam) {
+                 const DirectTraceSeam* sm=reinterpret_cast<const DirectTraceSeam*>(d_seam+1);
+@@ -161,7 +161,7 @@
+ #endif
+             }
+ #endif
+-            const uintptr_t frame=reinterpret_cast<uintptr_t>(scratch.data());
++            const uintptr_t frame=D_FRAME;
+             const PrivateExecutable* next;
+             uint64_t key;
+             if(!link) {
+@@ -186,6 +186,7 @@
+ #if OPENVITA_LIGHT_NATIVE_KERNELS && OPENVITA_CPU_OPT_DIRECT_KERNEL_CHAIN
+                 if(next->native_kernel&&!chain->single_step) {
+                     if(!run_native_kernel(next->native_kernel))return;
++                    D_REFRESH();
+                     chain->previous=next;++chain->count;chain->last_link=nullptr;
+                     chain->input=input=next;pp=&next->payload;d_sl=nullptr;
+                     goto d_chain_check;
+@@ -213,9 +214,9 @@
+             chain->input=input=next;pp=&next->payload;
+             goto d_block;
+         d_exit_memo:
+-            if(d_sl->next_uses_fp&&(state.fpscr&0x00009f00u))return;
+-            if(!th_condition(d_sl->next_condition,DCP))return;
+-            if(scratch.size()<d_sl->next_ops)return;
++            if(d_sl->next_uses_fp&&D_TRAPS)return;
++            if(!D_COND_OK(d_sl->next_condition))return;
++            if(D_SCRATCH_OPS<d_sl->next_ops)return;
+             next=static_cast<const PrivateExecutable*>(d_sl->next);
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             if(trace_head)trace_record(input,link,next);
+@@ -345,13 +346,13 @@
+ #if OPENVITA_CPU_OPT_RUN_BATCH
+         if(stop_at&&DR[15]==stop_at->pc&&bool(DCP&0x20u)==stop_at->thumb)return;
+ #endif
+-        const uint32_t memo_aux=(state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u);
+-        const uintptr_t frame=reinterpret_cast<uintptr_t>(scratch.data());
++        const uint32_t memo_aux=D_MEMO_AUX;
++        const uintptr_t frame=D_FRAME;
+         const PrivateExecutable* next;
+         if(sl->next&&sl->generation==private_generation&&sl->aux==memo_aux&&sl->frame==frame) {
+-            if(sl->next_uses_fp&&(state.fpscr&0x00009f00u))return;
+-            if(!th_condition(sl->next_condition,DCP))return;
+-            if(scratch.size()<sl->next_ops)return;
++            if(sl->next_uses_fp&&D_TRAPS)return;
++            if(!D_COND_OK(sl->next_condition))return;
++            if(D_SCRATCH_OPS<sl->next_ops)return;
+             next=static_cast<const PrivateExecutable*>(sl->next);
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+@@ -367,6 +368,7 @@
+ #if OPENVITA_LIGHT_NATIVE_KERNELS && OPENVITA_CPU_OPT_DIRECT_KERNEL_CHAIN && OPENVITA_CPU_OPT_CHAIN_ENTRY
+             if(next->native_kernel&&!chain->single_step) {
+                 if(!run_native_kernel(next->native_kernel))return;
++                    D_REFRESH();
+                 chain->previous=next;++chain->count;chain->last_link=nullptr;
+                 chain->input=input=next;pp=&next->payload;d_sl=nullptr;
+                 goto d_chain_check;
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index b5ca1d43a5..3503834e95 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1269,6 +1269,26 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+         const uint64_t hi=std::min<uint64_t>(lim>=1?(lim-1)<<12:0,uint64_t(1)<<32);
+         drc_words=direct_ram.words->data();drc_min=direct_ram.min_address;drc_range=hi>drc_min?hi-drc_min:0;
+     }
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_FASTLINK
++    uint32_t d_aux=(state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u);
++    uint32_t d_traps=state.fpscr&0x00009f00u;
++    const uintptr_t d_frame=reinterpret_cast<uintptr_t>(scratch.data());
++    const size_t d_scratch=scratch.size();
++    (void)d_aux;(void)d_traps;(void)d_frame;(void)d_scratch;
++#define D_MEMO_AUX d_aux
++#define D_FRAME d_frame
++#define D_SCRATCH_OPS d_scratch
++#define D_TRAPS d_traps
++#define D_COND_OK(c_) ((c_)==14u||th_condition((c_),DCP))
++#define D_REFRESH() do{d_aux=(state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u);d_traps=state.fpscr&0x00009f00u;}while(0)
++#else
++#define D_MEMO_AUX ((state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u))
++#define D_FRAME reinterpret_cast<uintptr_t>(scratch.data())
++#define D_SCRATCH_OPS scratch.size()
++#define D_TRAPS (state.fpscr&0x00009f00u)
++#define D_COND_OK(c_) th_condition((c_),DCP)
++#define D_REFRESH() do{}while(0)
+ #endif
+     try {
+     d_block: __attribute__((unused));
+@@ -1327,6 +1347,12 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #undef D_PAGE
+ #undef D_LD
+ #undef D_ST
++#undef D_MEMO_AUX
++#undef D_FRAME
++#undef D_SCRATCH_OPS
++#undef D_TRAPS
++#undef D_COND_OK
++#undef D_REFRESH
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
+     d_fast_entry:
+         if(fe_snapshot) {

@@ -1,0 +1,122 @@
+diff --git a/include/official_cpu/vita3k_cpu.h b/include/official_cpu/vita3k_cpu.h
+index e4bcb5bea3..8d805886da 100644
+--- a/include/official_cpu/vita3k_cpu.h
++++ b/include/official_cpu/vita3k_cpu.h
+@@ -15,3 +15,6 @@ CPUStatePtr create_official_private_certified_interpreter_cpu(MemState& mem,
+ #endif
+ 
+ std::string official_interpreter_diagnostic(CPUState& cpu);
++
++void official_guest_bulk_write(MemState& memory, uint32_t destination, uint32_t size,
++    bool backwards, void* context, void (*write_part)(void*, uint32_t offset, uint32_t count));
+diff --git a/src/vita3k_cpu.cpp b/src/vita3k_cpu.cpp
+index 2a40cf543a..74a7197040 100644
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -6,6 +6,7 @@
+ #endif
+ #include <cpu/disasm/functions.h>
+ #include <mem/ptr.h>
++#include <algorithm>
+ #include <bit>
+ #include <cstdio>
+ #include <mutex>
+@@ -115,8 +116,64 @@ public:
+         if(!mem.use_page_table&&mem.memory)
+             engine.configure_direct_ram({mem.memory.get(),&mem.allocator.words,&mem.allocator.max_offset,mem.host_page_size,&log_mem});
+ #endif
++#if OPENVITA_CPU_OPT_LOCKFREE_RAM && OPENVITA_CPU_OPT_GLOBAL_MONITOR && OPENVITA_CPU_OPT_STRICT_MONITOR
++        auto& monitor = global_monitor();
++        const std::lock_guard lock(monitor.lock);
++        next_cpu = monitor.cpus;
++        monitor.cpus = this;
++#endif
++    }
++    static void host_write(MemState& memory, uint32_t destination, uint32_t size, bool backwards,
++        void* context, void (*write_part)(void*, uint32_t, uint32_t)) {
++        if (size == 0) return;
++#if OPENVITA_CPU_OPT_LOCKFREE_RAM && OPENVITA_CPU_OPT_GLOBAL_MONITOR && OPENVITA_CPU_OPT_STRICT_MONITOR
++        constexpr uint32_t chunk_size = 64 * 1024;
++        auto& monitor = global_monitor();
++        for (uint32_t processed = 0; processed < size;) {
++            const uint32_t count = std::min(size - processed, chunk_size);
++            const uint32_t offset = backwards ? size - processed - count : processed;
++            const std::lock_guard lock(monitor.lock);
++            write_part(context, offset, count);
++            if (official_cpu::StoreMonitor::active.load(std::memory_order_relaxed)) {
++                const uint64_t first = (uint64_t(destination) + offset) >> 5;
++                const uint64_t last = (uint64_t(destination) + offset + count - 1) >> 5;
++                if (first == last) {
++                    const auto slot = GlobalMonitor::slot(uint32_t(first << 5));
++                    if (official_cpu::StoreMonitor::armed[slot].load(std::memory_order_relaxed))
++                        ++monitor.generation[slot];
++                } else {
++                    for (auto* cpu = monitor.cpus; cpu; cpu = cpu->next_cpu) {
++                        if (&cpu->mem == &memory && cpu->armed_slot >= 0 &&
++                            first <= cpu->armed_granule && cpu->armed_granule <= last)
++                            ++monitor.generation[cpu->armed_slot];
++                    }
++                }
++            }
++            processed += count;
+         }
++#elif !OPENVITA_CPU_OPT_LOCKFREE_RAM
++        (void)backwards;
++        const std::lock_guard lock(guest_memory_mutex);
++        write_part(context, 0, size);
++        invalidate_reservations(memory, destination, size);
++#else
++        (void)memory;
++        (void)destination;
++        (void)backwards;
++        write_part(context, 0, size);
++#endif
++    }
++
+     ~OfficialInterpreterCPU() override {
++#if OPENVITA_CPU_OPT_LOCKFREE_RAM && OPENVITA_CPU_OPT_GLOBAL_MONITOR && OPENVITA_CPU_OPT_STRICT_MONITOR
++        {
++            auto& monitor = global_monitor();
++            const std::lock_guard lock(monitor.lock);
++            auto** link = &monitor.cpus;
++            while (*link != this) link = &(*link)->next_cpu;
++            *link = next_cpu;
++        }
++#endif
+ #if OPENVITA_CPU_OPT_QUANTUM_BUS
+         {std::lock_guard bus(guest_memory_mutex);clear_reservation();}
+ #else
+@@ -238,6 +295,7 @@ private:
+         std::mutex lock;
+         uint32_t generation[4096]={};
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
++        OfficialInterpreterCPU* cpus = nullptr;
+         static unsigned slot(uint32_t address) {return official_cpu::StoreMonitor::slot(address);}
+         uint64_t aba_refused=0;
+ #else
+@@ -246,6 +304,8 @@ private:
+     };
+     static GlobalMonitor &global_monitor() {static GlobalMonitor monitor;return monitor;}
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
++    OfficialInterpreterCPU* next_cpu = nullptr;
++    uint32_t armed_granule = 0;
+     int armed_slot=-1;
+     void disarm_locked() {
+         if(armed_slot<0)return;
+@@ -375,6 +435,7 @@ private:
+         disarm_locked();
+         official_cpu::StoreMonitor::armed[GlobalMonitor::slot(address)].fetch_add(1,std::memory_order_seq_cst);
+         official_cpu::StoreMonitor::active.fetch_add(1,std::memory_order_seq_cst);
++        armed_granule = address >> 5;
+         armed_slot=int(GlobalMonitor::slot(address));
+ #endif
+         const uint64_t value=atomic_read(address,bytes,__ATOMIC_ACQUIRE);
+@@ -482,3 +543,8 @@ std::string official_interpreter_diagnostic(CPUState& cpu) {
+     if(auto* interpreter=dynamic_cast<OfficialInterpreterCPU*>(&cpu))return interpreter->diagnostic;
+     return {};
+ }
++
++void official_guest_bulk_write(MemState& memory, uint32_t destination, uint32_t size, bool backwards,
++    void* context, void (*write_part)(void*, uint32_t, uint32_t)) {
++    OfficialInterpreterCPU::host_write(memory, destination, size, backwards, context, write_part);
++}

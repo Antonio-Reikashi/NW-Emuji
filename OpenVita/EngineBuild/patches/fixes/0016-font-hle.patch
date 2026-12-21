@@ -1,0 +1,1252 @@
+diff --git a/vita3k/modules/CMakeLists.txt b/vita3k/modules/CMakeLists.txt
+index 74b3ef1158..554a886a6d 100644
+--- a/vita3k/modules/CMakeLists.txt
++++ b/vita3k/modules/CMakeLists.txt
+@@ -146,7 +146,6 @@ set(SOURCE_LIST
+ 	SceProcessmgr/SceProcessmgrForDriver.cpp
+ 	ScePromoterUtil/ScePromoterUtil.cpp
+ 	ScePspnetAdhoc/ScePspnetAdhoc.cpp
+-	ScePvf/ScePvf.cpp
+ 	SceRazorCapture/SceRazorCapture.cpp
+ 	SceRazorHud/SceRazorHud.cpp
+ 	SceRegistryMgr/SceRegMgr.cpp
+@@ -226,6 +225,13 @@ endif()
+ add_library(modules STATIC ${SOURCE_LIST})
+ target_include_directories(modules PUBLIC include)
+ target_include_directories(modules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/taiHEN)
++if(NWVITA_EXPERIMENTAL_FIRMWARE_HLE AND APPLE)
++    target_sources(modules PRIVATE ScePvf/ScePvfHLE.cpp ScePvf/hle_font.cpp)
++    target_link_libraries(modules PRIVATE "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation")
++else()
++    target_sources(modules PRIVATE ScePvf/ScePvf.cpp)
++endif()
++
+ target_link_libraries(modules PRIVATE app audio camera cheat codec ctrl dialog lang display dlmalloc gxm ime kernel mem motion net ngs np patch regmgr ssl packages printf renderer rtc SDL3::SDL3 substitute touch xxHash::xxhash)
+ target_link_libraries(modules PUBLIC module)
+ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
+diff --git a/vita3k/modules/ScePvf/ScePvfHLE.cpp b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+new file mode 100644
+index 0000000000..0cc3587753
+--- /dev/null
++++ b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+@@ -0,0 +1,864 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#include "hle_font.h"
++
++#include <module/module.h>
++
++#include <emuenv/state.h>
++#include <io/device.h>
++#include <io/functions.h>
++#include <io/io.h>
++#include <io/state.h>
++#include <kernel/state.h>
++#include <mem/functions.h>
++#include <util/fs.h>
++#include <util/tracy.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++TRACY_MODULE_NAME(ScePvf);
++
++enum ScePvfErrorCode : uint32_t {
++    SCE_PVF_ERROR_NOMEMORY = 0x80460001,
++    SCE_PVF_ERROR_LIBID = 0x80460002,
++    SCE_PVF_ERROR_ARG = 0x80460003,
++    SCE_PVF_ERROR_NOFILE = 0x80460004,
++    SCE_PVF_ERROR_FILEOPEN = 0x80460005,
++    SCE_PVF_ERROR_TOOMANYOPENED = 0x80460009,
++    SCE_PVF_ERROR_NOGLYPH = 0x8046000F,
++};
++
++enum : uint16_t {
++    SCE_PVF_FAMILY_SANSERIF = 1,
++    SCE_PVF_STYLE_REGULAR = 1,
++    SCE_PVF_STYLE_BOLD = 5,
++    SCE_PVF_STYLE_DB = 103,
++    SCE_PVF_LANGUAGE_J = 1,
++    SCE_PVF_LANGUAGE_LATIN = 2,
++};
++
++enum : uint32_t {
++    SCE_PVF_USERIMAGE_DIRECT4_L = 0,
++    SCE_PVF_USERIMAGE_DIRECT8 = 2,
++};
++
++struct ScePvfInitRec {
++    Ptr<void> userData;
++    uint32_t maxNumFonts;
++    Ptr<void> cache;
++    Ptr<void> reserved;
++    Ptr<void> allocFunc;
++    Ptr<void> reallocFunc;
++    Ptr<void> freeFunc;
++};
++static_assert(sizeof(ScePvfInitRec) == 0x1C);
++
++struct ScePvfFontStyleInfo {
++    float weight;
++    uint16_t familyCode;
++    uint16_t style;
++    uint16_t subStyle;
++    uint16_t languageCode;
++    uint16_t regionCode;
++    uint16_t countryCode;
++    char fontName[64];
++    char styleName[64];
++    char fileName[64];
++    uint32_t extraAttributes;
++    uint32_t expireDate;
++};
++static_assert(sizeof(ScePvfFontStyleInfo) == 0xD8);
++
++struct ScePvfIrect {
++    uint16_t width;
++    uint16_t height;
++};
++
++struct ScePvfUserImageBufferRec {
++    uint32_t pixelFormat;
++    int32_t xPos64;
++    int32_t yPos64;
++    ScePvfIrect rect;
++    uint16_t bytesPerLine;
++    uint16_t reserved;
++    Ptr<uint8_t> buffer;
++};
++static_assert(sizeof(ScePvfUserImageBufferRec) == 0x18);
++
++struct ScePvfIGlyphMetricsInfo {
++    uint32_t width64;
++    uint32_t height64;
++    int32_t ascender64;
++    int32_t descender64;
++    int32_t horizontalBearingX64;
++    int32_t horizontalBearingY64;
++    int32_t verticalBearingX64;
++    int32_t verticalBearingY64;
++    int32_t horizontalAdvance64;
++    int32_t verticalAdvance64;
++};
++static_assert(sizeof(ScePvfIGlyphMetricsInfo) == 0x28);
++
++struct ScePvfCharInfo {
++    uint32_t bitmapWidth;
++    uint32_t bitmapHeight;
++    uint32_t bitmapPitch;
++    int32_t bitmapLeft;
++    int32_t bitmapTop;
++    ScePvfIGlyphMetricsInfo glyphMetrics;
++    uint8_t reserved0[2];
++    uint16_t reserved1;
++};
++static_assert(sizeof(ScePvfCharInfo) == 0x40);
++
++struct ScePvfFGlyphMetricsInfo {
++    float width;
++    float height;
++    float ascender;
++    float descender;
++    float horizontalBearingX;
++    float horizontalBearingY;
++    float verticalBearingX;
++    float verticalBearingY;
++    float horizontalAdvance;
++    float verticalAdvance;
++};
++static_assert(sizeof(ScePvfFGlyphMetricsInfo) == 0x28);
++
++struct ScePvfFontInfo {
++    ScePvfIGlyphMetricsInfo maxIGlyphMetrics;
++    ScePvfFGlyphMetricsInfo maxFGlyphMetrics;
++    uint32_t numChars;
++    ScePvfFontStyleInfo fontStyleInfo;
++    uint8_t reserved[4];
++};
++static_assert(sizeof(ScePvfFontInfo) == 0x130);
++
++struct ScePvfKerningInfo {
++    int32_t xOffset64;
++    int32_t yOffset64;
++    float xOffset;
++    float yOffset;
++};
++static_assert(sizeof(ScePvfKerningInfo) == 0x10);
++
++namespace {
++
++using hle_font::FontBytes;
++
++struct SystemFont {
++    const char *file_name;
++    const char *style_name;
++    uint16_t style;
++    uint16_t language;
++    bool bold;
++};
++
++constexpr SystemFont system_fonts[] = {
++    { "ltn0.pvf", "Regular", SCE_PVF_STYLE_REGULAR, SCE_PVF_LANGUAGE_LATIN, false },
++    { "ltn4.pvf", "Bold", SCE_PVF_STYLE_BOLD, SCE_PVF_LANGUAGE_LATIN, true },
++    { "jpn0.pvf", "Regular", SCE_PVF_STYLE_DB, SCE_PVF_LANGUAGE_J, false },
++};
++constexpr int system_font_count = static_cast<int>(std::size(system_fonts));
++
++struct Library {
++    float h_res = 72.0f;
++    float v_res = 72.0f;
++    float em = 72.0f;
++    uint16_t alt_char = '?';
++    uint32_t open_fonts = 0;
++    uint32_t max_fonts = 0;
++};
++
++struct Font {
++    Address lib = 0;
++    hle_font::Face face;
++    ScePvfFontStyleInfo style{};
++    float h_size = 12.0f;
++    float v_size = 12.0f;
++    float embolden = 0.0f;
++    float skew_x = 0.0f;
++    float skew_y = 0.0f;
++};
++
++}
++
++struct PvfState {
++    std::mutex mutex;
++    FontBytes bundled[2];
++    std::map<Address, Library> libs;
++    std::map<Address, std::unique_ptr<Font>> fonts;
++};
++
++LIBRARY_INIT(ScePvf) {
++    emuenv.kernel.obj_store.create<PvfState>();
++}
++
++static void set_error(uint32_t *error, uint32_t value) {
++    if (error)
++        *error = value;
++}
++
++static void fill_style(ScePvfFontStyleInfo &style, const SystemFont &font) {
++    style = {};
++    style.weight = font.bold ? 700.0f : 400.0f;
++    style.familyCode = SCE_PVF_FAMILY_SANSERIF;
++    style.style = font.style;
++    style.languageCode = font.language;
++    std::strncpy(style.fontName, "Noto Sans JP", sizeof(style.fontName) - 1);
++    std::strncpy(style.styleName, font.style_name, sizeof(style.styleName) - 1);
++    std::strncpy(style.fileName, font.file_name, sizeof(style.fileName) - 1);
++}
++
++static Address open_font(EmuEnvState &emuenv, PvfState &state, Address lib_id, FontBytes data, const ScePvfFontStyleInfo &style, uint32_t *error, unsigned index = 0) {
++    auto lib = state.libs.find(lib_id);
++    if (lib == state.libs.end()) {
++        set_error(error, SCE_PVF_ERROR_LIBID);
++        return 0;
++    }
++    if (lib->second.max_fonts && lib->second.open_fonts >= lib->second.max_fonts) {
++        set_error(error, SCE_PVF_ERROR_TOOMANYOPENED);
++        return 0;
++    }
++    if (!data) {
++        set_error(error, SCE_PVF_ERROR_NOFILE);
++        return 0;
++    }
++    auto font = std::make_unique<Font>();
++    font->lib = lib_id;
++    font->style = style;
++    if (!font->face.open(std::move(data), index)) {
++        set_error(error, SCE_PVF_ERROR_FILEOPEN);
++        return 0;
++    }
++    const Address handle = alloc(emuenv.mem, 0x20, "ScePvfFont");
++    if (!handle) {
++        set_error(error, SCE_PVF_ERROR_NOMEMORY);
++        return 0;
++    }
++    ++lib->second.open_fonts;
++    state.fonts[handle] = std::move(font);
++    set_error(error, 0);
++    return handle;
++}
++
++static Address open_system_font(EmuEnvState &emuenv, PvfState &state, Address lib_id, int index, uint32_t *error) {
++    if (index < 0 || index >= system_font_count) {
++        set_error(error, SCE_PVF_ERROR_ARG);
++        return 0;
++    }
++    ScePvfFontStyleInfo style;
++    fill_style(style, system_fonts[index]);
++    auto &slot = state.bundled[system_fonts[index].bold ? 1 : 0];
++    if (!slot) {
++        auto data = std::make_shared<std::vector<uint8_t>>();
++        const char *name = system_fonts[index].bold ? "EmujiSansLatin-Bold.otf" : "NotoSansJP-Regular.otf";
++        if (fs_utils::read_data(emuenv.static_assets_path / "fonts" / name, *data) && !data->empty())
++            slot = std::move(data);
++    }
++    return open_font(emuenv, state, lib_id, slot, style, error);
++}
++
++static Address open_user_data(EmuEnvState &emuenv, Address lib_id, FontBytes data,
++    const char *name, unsigned face_index, uint32_t *error) {
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    ScePvfFontStyleInfo style{};
++    style.familyCode = SCE_PVF_FAMILY_SANSERIF;
++    style.style = SCE_PVF_STYLE_REGULAR;
++    std::strncpy(style.fileName, name, sizeof(style.fileName) - 1);
++    return open_font(emuenv, *state, lib_id, std::move(data), style, error, face_index);
++}
++
++static Font *find_font(PvfState &state, Address font_id) {
++    const auto it = state.fonts.find(font_id);
++    return it == state.fonts.end() ? nullptr : it->second.get();
++}
++
++static const Library *library_of(const PvfState &state, const Font &font) {
++    const auto it = state.libs.find(font.lib);
++    return it == state.libs.end() ? nullptr : &it->second;
++}
++
++static hle_font::Size size_of(const PvfState &state, const Font &font) {
++    const Library *lib = library_of(state, font);
++    hle_font::Size size;
++    size.px_h = std::min(2048.0, double(font.h_size) * (lib ? lib->h_res : 72.0f) / 72.0);
++    size.px_v = std::min(2048.0, double(font.v_size) * (lib ? lib->v_res : 72.0f) / 72.0);
++    if (font.embolden > 0.0f)
++        size.bold = std::max(1, static_cast<int>(size.px_h * font.embolden / 100.0f + 0.5f));
++    constexpr float radians = 0.01745329252f;
++    size.skew_x = std::tan(radians * font.skew_x);
++    size.skew_y = std::tan(radians * font.skew_y);
++    return size;
++}
++
++static int glyph_for(const PvfState &state, const Font &font, uint16_t code) {
++    const Library *lib = library_of(state, font);
++    return font.face.glyph(code, lib ? lib->alt_char : '?');
++}
++
++static void char_info(const PvfState &state, const Font &font, int glyph, ScePvfCharInfo &out) {
++    const auto m = hle_font::glyph_metrics(font.face, glyph, size_of(state, font));
++    out = {};
++    out.bitmapWidth = m.width;
++    out.bitmapHeight = m.height;
++    out.bitmapPitch = m.width;
++    out.bitmapLeft = m.left;
++    out.bitmapTop = m.top;
++    auto &g = out.glyphMetrics;
++    g.width64 = m.width * 64;
++    g.height64 = m.height * 64;
++    g.ascender64 = hle_font::to_26_6(m.ascender);
++    g.descender64 = hle_font::to_26_6(m.descender);
++    g.horizontalBearingX64 = m.left * 64;
++    g.horizontalBearingY64 = m.top * 64;
++    g.verticalBearingX64 = -(m.width * 64) / 2;
++    g.verticalBearingY64 = 0;
++    g.horizontalAdvance64 = hle_font::to_26_6(m.advance_h);
++    g.verticalAdvance64 = hle_font::to_26_6(m.advance_v);
++}
++
++static bool draw(EmuEnvState &emuenv, const PvfState &state, const Font &font, int glyph, const ScePvfUserImageBufferRec &image, int clip_x, int clip_y, uint32_t clip_w, uint32_t clip_h) {
++    hle_font::Target target;
++    if (image.pixelFormat != SCE_PVF_USERIMAGE_DIRECT8 && image.pixelFormat != SCE_PVF_USERIMAGE_DIRECT4_L)
++        return false;
++    target.width = image.rect.width;
++    target.height = image.rect.height;
++    const bool four_bit = image.pixelFormat == SCE_PVF_USERIMAGE_DIRECT4_L;
++    target.format = four_bit ? hle_font::PixelFormat::Gray4LowFirst : hle_font::PixelFormat::Gray8;
++    target.pitch = image.bytesPerLine ? image.bytesPerLine : (four_bit ? (target.width + 1) / 2 : target.width);
++    const uint32_t row = four_bit ? (target.width + 1) / 2 : target.width;
++    if (!row || !target.height)
++        return true;
++    const uint64_t bytes = uint64_t(target.height - 1) * target.pitch + row;
++    if (!image.buffer || target.pitch < int(row) || bytes > UINT32_MAX || !is_valid_addr_len(emuenv.mem, image.buffer.address(), static_cast<uint32_t>(bytes)))
++        return false;
++    target.pixels = image.buffer.get(emuenv.mem);
++    return hle_font::draw_glyph(font.face, glyph, size_of(state, font), target, image.xPos64 / 64.0f, image.yPos64 / 64.0f, clip_x, clip_y, clip_w, clip_h);
++}
++
++EXPORT(Address, scePvfNewLib, const ScePvfInitRec *initParam, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfNewLib, initParam, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!initParam) {
++        set_error(errorCode, SCE_PVF_ERROR_ARG);
++        return 0;
++    }
++    const Address handle = alloc(emuenv.mem, 0x40, "ScePvfLib");
++    if (!handle) {
++        set_error(errorCode, SCE_PVF_ERROR_NOMEMORY);
++        return 0;
++    }
++    Library lib;
++    lib.max_fonts = initParam->maxNumFonts;
++    state->libs[handle] = lib;
++    set_error(errorCode, 0);
++    return handle;
++}
++
++EXPORT(int, scePvfDoneLib, Address libID) {
++    TRACY_FUNC(scePvfDoneLib, libID);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->libs.contains(libID))
++        return RET_ERROR(SCE_PVF_ERROR_LIBID);
++    for (auto it = state->fonts.begin(); it != state->fonts.end();) {
++        if (it->second->lib == libID) {
++            free(emuenv.mem, it->first);
++            it = state->fonts.erase(it);
++        } else {
++            ++it;
++        }
++    }
++    state->libs.erase(libID);
++    free(emuenv.mem, libID);
++    return 0;
++}
++
++EXPORT(int, scePvfSetEM, Address libID, float emValue) {
++    TRACY_FUNC(scePvfSetEM, libID, emValue);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end())
++        return RET_ERROR(SCE_PVF_ERROR_LIBID);
++    if (!(emValue > 0.0f) || !std::isfinite(emValue))
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    it->second.em = emValue;
++    return 0;
++}
++
++EXPORT(int, scePvfSetResolution, Address libID, float hResolution, float vResolution) {
++    TRACY_FUNC(scePvfSetResolution, libID, hResolution, vResolution);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end())
++        return RET_ERROR(SCE_PVF_ERROR_LIBID);
++    if (!(hResolution > 0.0f) || !(vResolution > 0.0f) || !std::isfinite(hResolution) || !std::isfinite(vResolution))
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    it->second.h_res = hResolution;
++    it->second.v_res = vResolution;
++    return 0;
++}
++
++EXPORT(int, scePvfSetAltCharacterCode, Address libID, uint16_t charCode) {
++    TRACY_FUNC(scePvfSetAltCharacterCode, libID, charCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end())
++        return RET_ERROR(SCE_PVF_ERROR_LIBID);
++    it->second.alt_char = charCode;
++    return 0;
++}
++
++EXPORT(int, scePvfGetNumFontList, Address libID, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfGetNumFontList, libID, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->libs.contains(libID)) {
++        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        return 0;
++    }
++    set_error(errorCode, 0);
++    return system_font_count;
++}
++
++EXPORT(int, scePvfGetFontList, Address libID, ScePvfFontStyleInfo *fontStyleInfo, int arraySize) {
++    TRACY_FUNC(scePvfGetFontList, libID, fontStyleInfo, arraySize);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->libs.contains(libID))
++        return RET_ERROR(SCE_PVF_ERROR_LIBID);
++    if (!fontStyleInfo || arraySize < 0)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    for (int i = 0; i < std::min(arraySize, system_font_count); ++i)
++        fill_style(fontStyleInfo[i], system_fonts[i]);
++    return 0;
++}
++
++static int best_system_font(const ScePvfFontStyleInfo &request) {
++    int best = 0;
++    int best_score = -1;
++    for (int i = 0; i < system_font_count; ++i) {
++        ScePvfFontStyleInfo entry;
++        fill_style(entry, system_fonts[i]);
++        int score = 0;
++        if (request.fileName[0] && strncmp(request.fileName, entry.fileName, sizeof(entry.fileName)) == 0)
++            score += 100;
++        if (request.languageCode && request.languageCode == entry.languageCode)
++            score += 20;
++        if (request.style && request.style == entry.style)
++            score += 10;
++        if (request.weight > 0.0f && (request.weight >= 600.0f) == system_fonts[i].bold)
++            score += 5;
++        if (score > best_score) {
++            best = i;
++            best_score = score;
++        }
++    }
++    return best;
++}
++
++EXPORT(int, scePvfFindOptimumFont, Address libID, const ScePvfFontStyleInfo *fontStyleInfo, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfFindOptimumFont, libID, fontStyleInfo, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->libs.contains(libID)) {
++        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        return -1;
++    }
++    if (!fontStyleInfo) {
++        set_error(errorCode, SCE_PVF_ERROR_ARG);
++        return -1;
++    }
++    set_error(errorCode, 0);
++    return best_system_font(*fontStyleInfo);
++}
++
++EXPORT(int, scePvfFindFont, Address libID, const ScePvfFontStyleInfo *fontStyleInfo, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfFindFont, libID, fontStyleInfo, errorCode);
++    return CALL_EXPORT(scePvfFindOptimumFont, libID, fontStyleInfo, errorCode);
++}
++
++EXPORT(int, scePvfGetFontInfoByIndexNumber, Address libID, ScePvfFontStyleInfo *fontStyleInfo, int fontIndex) {
++    TRACY_FUNC(scePvfGetFontInfoByIndexNumber, libID, fontStyleInfo, fontIndex);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->libs.contains(libID))
++        return RET_ERROR(SCE_PVF_ERROR_LIBID);
++    if (!fontStyleInfo || fontIndex < 0 || fontIndex >= system_font_count)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    fill_style(*fontStyleInfo, system_fonts[fontIndex]);
++    return 0;
++}
++
++EXPORT(Address, scePvfOpen, Address libID, int fontIndex, uint32_t mode, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfOpen, libID, fontIndex, mode, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    return open_system_font(emuenv, *state, libID, fontIndex, errorCode);
++}
++
++static Address open_user_file(EmuEnvState &emuenv, Address lib, const char *filename, unsigned index, uint32_t *error) {
++    if (!filename) {
++        set_error(error, SCE_PVF_ERROR_ARG);
++        return 0;
++    }
++    const SceUID fd = open_file(emuenv.io, filename, SCE_O_RDONLY, emuenv.vita_fs_path, __func__);
++    if (fd < 0) {
++        if (fd == int(SCE_ERROR_ERRNO_ENOENT) && index == 0) {
++            for (int i = 0; i < system_font_count; ++i) {
++                if (std::string("sa0:/data/font/pvf/") + system_fonts[i].file_name == filename || std::string("sa0:data/font/pvf/") + system_fonts[i].file_name == filename) {
++                    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++                    const std::lock_guard<std::mutex> lock(state->mutex);
++                    return open_system_font(emuenv, *state, lib, i, error);
++                }
++            }
++        }
++        set_error(error, fd == int(SCE_ERROR_ERRNO_ENOENT) ? SCE_PVF_ERROR_NOFILE : SCE_PVF_ERROR_FILEOPEN);
++        return 0;
++    }
++    auto data = std::make_shared<std::vector<uint8_t>>();
++    const SceOff length = seek_file(fd, 0, SCE_SEEK_END, emuenv.io, __func__);
++    if (length > 0 && length <= hle_font::max_font_bytes && seek_file(fd, 0, SCE_SEEK_SET, emuenv.io, __func__) == 0) {
++        data->resize(size_t(length));
++        if (read_file(data->data(), emuenv.io, fd, data->size(), __func__) != length)
++            data->clear();
++    }
++    close_file(emuenv.io, fd, __func__);
++    return open_user_data(emuenv, lib, std::move(data), filename, index, error);
++}
++
++EXPORT(Address, scePvfOpenUserFile, Address libID, const char *filename, uint32_t mode, uint32_t *errorCode) {
++    return open_user_file(emuenv, libID, filename, 0, errorCode);
++}
++
++EXPORT(Address, scePvfOpenUserFileWithSubfontIndex, Address libID, const char *filename, uint32_t mode, uint32_t subFontIndex, uint32_t *errorCode) {
++    return open_user_file(emuenv, libID, filename, subFontIndex, errorCode);
++}
++
++static Address open_memory(EmuEnvState &emuenv, Address lib, Ptr<const uint8_t> addr, uint32_t size,
++    unsigned index, uint32_t *error) {
++    if (!addr || !size || size > hle_font::max_font_bytes || !is_valid_addr_len(emuenv.mem, addr.address(), size)) {
++        set_error(error, SCE_PVF_ERROR_ARG);
++        return 0;
++    }
++    const uint8_t *src = addr.get(emuenv.mem);
++    return open_user_data(emuenv, lib, std::make_shared<std::vector<uint8_t>>(src, src + size), "", index, error);
++}
++
++EXPORT(Address, scePvfOpenUserMemory, Address libID, Ptr<const uint8_t> addr, uint32_t size, uint32_t *errorCode) {
++    return open_memory(emuenv, libID, addr, size, 0, errorCode);
++}
++
++EXPORT(Address, scePvfOpenUserMemoryWithSubfontIndex, Address libID, Ptr<const uint8_t> addr, uint32_t size, uint32_t subFontIndex, uint32_t *errorCode) {
++    return open_memory(emuenv, libID, addr, size, subFontIndex, errorCode);
++}
++
++EXPORT(Address, scePvfOpenDefaultJapaneseFontOnSharedMemory, Address libID, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfOpenDefaultJapaneseFontOnSharedMemory, libID, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    return open_system_font(emuenv, *state, libID, 2, errorCode);
++}
++
++EXPORT(Address, scePvfOpenDefaultLatinFontOnSharedMemory, Address libID, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfOpenDefaultLatinFontOnSharedMemory, libID, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    return open_system_font(emuenv, *state, libID, 0, errorCode);
++}
++
++EXPORT(int, scePvfClose, Address fontID) {
++    TRACY_FUNC(scePvfClose, fontID);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->fonts.find(fontID);
++    if (it == state->fonts.end())
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    if (auto lib = state->libs.find(it->second->lib); lib != state->libs.end())
++        --lib->second.open_fonts;
++    state->fonts.erase(it);
++    free(emuenv.mem, fontID);
++    return 0;
++}
++
++EXPORT(int, scePvfFlush, Address fontID) {
++    TRACY_FUNC(scePvfFlush, fontID);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    return find_font(*state, fontID) ? 0 : RET_ERROR(SCE_PVF_ERROR_ARG);
++}
++
++EXPORT(int, scePvfSetCharSize, Address fontID, float hSize, float vSize) {
++    TRACY_FUNC(scePvfSetCharSize, fontID, hSize, vSize);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    Font *font = find_font(*state, fontID);
++    if (!font)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    if (!(hSize > 0.0f) || !(vSize > 0.0f) || !std::isfinite(hSize) || !std::isfinite(vSize))
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    font->h_size = hSize;
++    font->v_size = vSize;
++    return 0;
++}
++
++EXPORT(int, scePvfSetEmboldenRate, Address fontID, float emboldenRate) {
++    TRACY_FUNC(scePvfSetEmboldenRate, fontID, emboldenRate);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    Font *font = find_font(*state, fontID);
++    if (!font)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    if (!std::isfinite(emboldenRate) || emboldenRate < -20.0f || emboldenRate > 40.0f)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    font->embolden = emboldenRate;
++    return 0;
++}
++
++EXPORT(int, scePvfSetSkewValue, Address fontID, float angleX, float angleY) {
++    TRACY_FUNC(scePvfSetSkewValue, fontID, angleX, angleY);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    Font *font = find_font(*state, fontID);
++    if (!font)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    if (!std::isfinite(angleX) || !std::isfinite(angleY) || angleX < -30.0f || angleX > 30.0f || angleY < -30.0f || angleY > 30.0f)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    font->skew_x = angleX;
++    font->skew_y = angleY;
++    return 0;
++}
++
++EXPORT(uint32_t, scePvfIsElement, Address fontID, uint16_t charCode) {
++    TRACY_FUNC(scePvfIsElement, fontID, charCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    return font && font->face.glyph(charCode, 0) != 0 ? 1 : 0;
++}
++
++EXPORT(int, scePvfGetFontInfo, Address fontID, ScePvfFontInfo *fontInfo) {
++    TRACY_FUNC(scePvfGetFontInfo, fontID, fontInfo);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    if (!font || !fontInfo)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const auto m = hle_font::font_metrics(font->face, size_of(*state, *font));
++    *fontInfo = {};
++    auto &f = fontInfo->maxFGlyphMetrics;
++    f.width = m.max_width;
++    f.height = m.max_height;
++    f.ascender = m.ascender;
++    f.descender = m.descender;
++    f.horizontalBearingX = m.bearing_x;
++    f.horizontalBearingY = m.bearing_y;
++    f.verticalBearingX = -m.max_width / 2.0f;
++    f.verticalBearingY = 0.0f;
++    f.horizontalAdvance = m.max_width;
++    f.verticalAdvance = m.advance_v;
++    auto &i = fontInfo->maxIGlyphMetrics;
++    i.width64 = hle_font::to_26_6(f.width);
++    i.height64 = hle_font::to_26_6(f.height);
++    i.ascender64 = hle_font::to_26_6(f.ascender);
++    i.descender64 = hle_font::to_26_6(f.descender);
++    i.horizontalBearingX64 = hle_font::to_26_6(f.horizontalBearingX);
++    i.horizontalBearingY64 = hle_font::to_26_6(f.horizontalBearingY);
++    i.verticalBearingX64 = hle_font::to_26_6(f.verticalBearingX);
++    i.verticalBearingY64 = 0;
++    i.horizontalAdvance64 = hle_font::to_26_6(f.horizontalAdvance);
++    i.verticalAdvance64 = hle_font::to_26_6(f.verticalAdvance);
++    fontInfo->numChars = font->face.glyph_count();
++    fontInfo->fontStyleInfo = font->style;
++    return 0;
++}
++
++EXPORT(int, scePvfGetCharInfo, Address fontID, uint16_t charCode, ScePvfCharInfo *charInfo) {
++    TRACY_FUNC(scePvfGetCharInfo, fontID, charCode, charInfo);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    if (!font || !charInfo)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const int glyph = glyph_for(*state, *font, charCode);
++    if (!glyph)
++        return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
++    char_info(*state, *font, glyph, *charInfo);
++    return 0;
++}
++
++EXPORT(int, scePvfGetCharImageRect, Address fontID, uint16_t charCode, ScePvfIrect *rect) {
++    TRACY_FUNC(scePvfGetCharImageRect, fontID, charCode, rect);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    if (!font || !rect)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const int glyph = glyph_for(*state, *font, charCode);
++    if (!glyph)
++        return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
++    ScePvfCharInfo info;
++    char_info(*state, *font, glyph, info);
++    rect->width = static_cast<uint16_t>(info.bitmapWidth);
++    rect->height = static_cast<uint16_t>(info.bitmapHeight);
++    return 0;
++}
++
++EXPORT(int, scePvfGetKerningInfo, Address fontID, uint16_t leftCharCode, uint16_t rightCharCode, ScePvfKerningInfo *pKerningInfo) {
++    TRACY_FUNC(scePvfGetKerningInfo, fontID, leftCharCode, rightCharCode, pKerningInfo);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    if (!font || !pKerningInfo)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const float x = hle_font::kerning(font->face, leftCharCode, rightCharCode, size_of(*state, *font));
++    *pKerningInfo = {};
++    pKerningInfo->xOffset = x;
++    pKerningInfo->xOffset64 = hle_font::to_26_6(x);
++    return 0;
++}
++
++EXPORT(int, scePvfGetCharGlyphImage, Address fontID, uint16_t charCode, const ScePvfUserImageBufferRec *imageBuffer) {
++    TRACY_FUNC(scePvfGetCharGlyphImage, fontID, charCode, imageBuffer);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    if (!font || !imageBuffer)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const int glyph = glyph_for(*state, *font, charCode);
++    if (!glyph)
++        return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
++    return draw(emuenv, *state, *font, glyph, *imageBuffer, 0, 0, imageBuffer->rect.width, imageBuffer->rect.height) ? 0 : RET_ERROR(SCE_PVF_ERROR_ARG);
++}
++
++EXPORT(int, scePvfGetCharGlyphImage_Clip, Address fontID, uint16_t charCode, const ScePvfUserImageBufferRec *imageBuffer, int32_t clipX, int32_t clipY, uint32_t clipWidth, uint32_t clipHeight) {
++    TRACY_FUNC(scePvfGetCharGlyphImage_Clip, fontID, charCode, imageBuffer, clipX, clipY, clipWidth, clipHeight);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const Font *font = find_font(*state, fontID);
++    if (!font || !imageBuffer)
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const int glyph = glyph_for(*state, *font, charCode);
++    if (!glyph)
++        return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
++    return draw(emuenv, *state, *font, glyph, *imageBuffer, clipX, clipY, clipWidth, clipHeight) ? 0 : RET_ERROR(SCE_PVF_ERROR_ARG);
++}
++
++EXPORT(float, scePvfPixelToPointH, Address libID, float pixel, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfPixelToPointH, libID, pixel, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end()) {
++        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        return 0.0f;
++    }
++    set_error(errorCode, 0);
++    return pixel * 72.0f / it->second.h_res;
++}
++
++EXPORT(float, scePvfPixelToPointV, Address libID, float pixel, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfPixelToPointV, libID, pixel, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end()) {
++        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        return 0.0f;
++    }
++    set_error(errorCode, 0);
++    return pixel * 72.0f / it->second.v_res;
++}
++
++EXPORT(float, scePvfPointToPixelH, Address libID, float point, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfPointToPixelH, libID, point, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end()) {
++        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        return 0.0f;
++    }
++    set_error(errorCode, 0);
++    return point * it->second.h_res / 72.0f;
++}
++
++EXPORT(float, scePvfPointToPixelV, Address libID, float point, uint32_t *errorCode) {
++    TRACY_FUNC(scePvfPointToPixelV, libID, point, errorCode);
++    auto *state = emuenv.kernel.obj_store.get<PvfState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto it = state->libs.find(libID);
++    if (it == state->libs.end()) {
++        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        return 0.0f;
++    }
++    set_error(errorCode, 0);
++    return point * it->second.v_res / 72.0f;
++}
++
++EXPORT(int, __scePvfSetFt2DoneLibCHook) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, __scePvfSetFt2LibCHook) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfGetCharGlyphOutline) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfGetVertCharGlyphImage) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfGetVertCharGlyphImage_Clip) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfGetVertCharGlyphOutline) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfGetVertCharImageRect) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfGetVertCharInfo) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfIsVertElement) {
++    return UNIMPLEMENTED();
++}
++
++EXPORT(int, scePvfReleaseCharGlyphOutline) {
++    return UNIMPLEMENTED();
++}
+diff --git a/vita3k/modules/ScePvf/hle_font.cpp b/vita3k/modules/ScePvf/hle_font.cpp
+new file mode 100644
+index 0000000000..3a68b3bf3a
+--- /dev/null
++++ b/vita3k/modules/ScePvf/hle_font.cpp
+@@ -0,0 +1,204 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#include "hle_font.h"
++
++#include <CoreText/CoreText.h>
++
++#include <algorithm>
++#include <cmath>
++
++namespace hle_font {
++
++Face::~Face() {
++    if (font)
++        CFRelease(font);
++}
++
++int Face::glyph_count() const {
++    return CTFontGetGlyphCount(font);
++}
++
++bool Face::open(FontBytes bytes, unsigned index) {
++    if (!bytes || bytes->empty() || bytes->size() > max_font_bytes)
++        return false;
++    CFDataRef data = CFDataCreate(nullptr, bytes->data(), bytes->size());
++    if (!data)
++        return false;
++    CFArrayRef descriptors = CTFontManagerCreateFontDescriptorsFromData(data);
++    CFRelease(data);
++    if (!descriptors)
++        return false;
++    if (index < CFArrayGetCount(descriptors)) {
++        auto descriptor = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descriptors, index));
++        font = CTFontCreateWithFontDescriptor(descriptor, 1, nullptr);
++    }
++    CFRelease(descriptors);
++    return font != nullptr;
++}
++
++int Face::glyph(uint32_t code, uint32_t fallback) const {
++    UniChar c = code;
++    CGGlyph id = 0;
++    if (!CTFontGetGlyphsForCharacters(font, &c, &id, 1) && fallback) {
++        c = fallback;
++        CTFontGetGlyphsForCharacters(font, &c, &id, 1);
++    }
++    return id;
++}
++
++static CGAffineTransform matrix(const Size &s) {
++    return CGAffineTransformMake(s.px_h, s.skew_y * s.px_h, s.skew_x * s.px_v, s.px_v, 0, 0);
++}
++
++static CGRect bounds(const Face &face, CGGlyph glyph, const Size &s) {
++    CGRect rect = CTFontGetBoundingRectsForGlyphs(face.font, kCTFontOrientationHorizontal, &glyph, nullptr, 1);
++    rect = CGRectApplyAffineTransform(rect, matrix(s));
++    if (s.bold > 0 && !CGRectIsEmpty(rect))
++        rect = CGRectInset(rect, -s.bold / 2.0, -s.bold / 2.0);
++    return rect;
++}
++
++GlyphMetrics glyph_metrics(const Face &face, int glyph, const Size &s) {
++    CGRect rect = bounds(face, glyph, s);
++    GlyphMetrics m;
++    if (!CGRectIsEmpty(rect)) {
++        m.left = std::floor(CGRectGetMinX(rect));
++        m.top = std::ceil(CGRectGetMaxY(rect));
++        m.width = std::ceil(CGRectGetMaxX(rect)) - m.left;
++        m.height = m.top - std::floor(CGRectGetMinY(rect));
++    }
++    const CGGlyph id = glyph;
++    CGSize advance{};
++    CTFontGetAdvancesForGlyphs(face.font, kCTFontOrientationHorizontal, &id, &advance, 1);
++    m.advance_h = advance.width * s.px_h + s.bold;
++    m.ascender = CTFontGetAscent(face.font) * s.px_v;
++    m.descender = -CTFontGetDescent(face.font) * s.px_v;
++    m.advance_v = m.ascender - m.descender;
++    return m;
++}
++
++FontMetrics font_metrics(const Face &face, const Size &s) {
++    CGRect rect = CGRectApplyAffineTransform(CTFontGetBoundingBox(face.font), matrix(s));
++    FontMetrics m;
++    m.max_width = rect.size.width + s.bold;
++    m.max_height = rect.size.height + s.bold;
++    m.bearing_x = CGRectGetMinX(rect);
++    m.bearing_y = CGRectGetMaxY(rect);
++    m.ascender = CTFontGetAscent(face.font) * s.px_v;
++    m.descender = -CTFontGetDescent(face.font) * s.px_v;
++    m.advance_v = m.ascender - m.descender;
++    return m;
++}
++
++float kerning(const Face &face, uint32_t left, uint32_t right, const Size &s) {
++    const UniChar chars[] = { static_cast<UniChar>(left), static_cast<UniChar>(right) };
++    CGGlyph glyphs[2]{};
++    if (!CTFontGetGlyphsForCharacters(face.font, chars, glyphs, 2))
++        return 0;
++    const void *keys[] = { kCTFontAttributeName, kCTLigatureAttributeName };
++    int off = 0;
++    CFNumberRef zero = CFNumberCreate(nullptr, kCFNumberIntType, &off);
++    const void *values[] = { face.font, zero };
++    CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFStringRef string = CFStringCreateWithCharacters(nullptr, chars, 2);
++    CFAttributedStringRef text = CFAttributedStringCreate(nullptr, string, attrs);
++    CTLineRef line = CTLineCreateWithAttributedString(text);
++    CGFloat advance = CTFontGetAdvancesForGlyphs(face.font, kCTFontOrientationHorizontal, glyphs, nullptr, 1);
++    CGFloat origin = CTLineGetOffsetForStringIndex(line, 1, nullptr);
++    CFRelease(line);
++    CFRelease(text);
++    CFRelease(string);
++    CFRelease(attrs);
++    CFRelease(zero);
++    return (origin - advance) * s.px_h;
++}
++
++static bool render_tile(CGPathRef path, CGColorSpaceRef gray, const Size &size, const Target &target,
++    float pen_x, float pen_y, int tile_left, int tile_top, int w, int h,
++    int clip_left, int clip_top, int clip_right, int clip_bottom) {
++    std::vector<uint8_t> mask(size_t(w) * h);
++    CGContextRef ctx = CGBitmapContextCreate(mask.data(), w, h, 8, w, gray, kCGImageAlphaNone);
++    if (!ctx)
++        return false;
++    CGContextTranslateCTM(ctx, pen_x - tile_left, tile_top + h - pen_y);
++    CGContextAddPath(ctx, path);
++    CGContextSetGrayFillColor(ctx, 1, 1);
++    CGContextSetGrayStrokeColor(ctx, 1, 1);
++    CGContextSetLineWidth(ctx, size.bold);
++    CGContextSetLineJoin(ctx, kCGLineJoinRound);
++    CGContextDrawPath(ctx, size.bold ? kCGPathFillStroke : kCGPathFill);
++    CGContextRelease(ctx);
++    const bool packed = target.format == PixelFormat::Gray4LowFirst;
++    for (int y = std::max(tile_top, clip_top); y < std::min(tile_top + h, clip_bottom); ++y) {
++        uint8_t *row = target.pixels + size_t(y) * target.pitch;
++        for (int x = std::max(tile_left, clip_left); x < std::min(tile_left + w, clip_right); ++x) {
++            uint8_t value = mask[size_t(y - tile_top) * w + x - tile_left];
++            if (packed) {
++                unsigned shift = (x & 1) * 4;
++                auto &byte = row[x / 2];
++                unsigned coverage = std::max<unsigned>((byte >> shift) & 15, value >> 4);
++                byte = (byte & ~(15U << shift)) | (coverage << shift);
++            } else {
++                row[x] = std::max(row[x], value);
++            }
++        }
++    }
++    return true;
++}
++
++bool draw_glyph(const Face &face, int glyph, const Size &size, const Target &target, float pen_x, float pen_y,
++    int clip_x, int clip_y, uint32_t clip_w, uint32_t clip_h) {
++    if (!target.pixels || target.width < 0 || target.height < 0)
++        return false;
++    const int row = target.format == PixelFormat::Gray4LowFirst ? target.width / 2 + target.width % 2 : target.width;
++    if (target.pitch < row)
++        return false;
++    const CGRect b = bounds(face, glyph, size);
++    if (CGRectIsEmpty(b))
++        return true;
++    const int glyph_left = std::max(0, int(std::floor(pen_x + CGRectGetMinX(b))));
++    const int glyph_top = std::max(0, int(std::floor(pen_y - CGRectGetMaxY(b))));
++    const int glyph_right = std::min(target.width, int(std::ceil(pen_x + CGRectGetMaxX(b))));
++    const int glyph_bottom = std::min(target.height, int(std::ceil(pen_y - CGRectGetMinY(b))));
++    const int left = std::max(glyph_left, clip_x), top = std::max(glyph_top, clip_y);
++    const int right = std::min<int64_t>(glyph_right, int64_t(clip_x) + clip_w);
++    const int bottom = std::min<int64_t>(glyph_bottom, int64_t(clip_y) + clip_h);
++    if (right <= left || bottom <= top)
++        return true;
++    if (uint64_t(right - left) * (bottom - top) > 16 * 1024 * 1024)
++        return false;
++    const CGAffineTransform m = matrix(size);
++    CGPathRef path = CTFontCreatePathForGlyph(face.font, glyph, &m);
++    if (!path)
++        return true;
++    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
++    constexpr int tile = 256;
++    bool ok = gray != nullptr;
++    for (int y = glyph_top + (top - glyph_top) / tile * tile; ok && y < bottom; y += tile) {
++        for (int x = glyph_left + (left - glyph_left) / tile * tile; ok && x < right; x += tile) {
++            const int w = std::min(tile, glyph_right - x), h = std::min(tile, glyph_bottom - y);
++            ok = render_tile(path, gray, size, target, pen_x, pen_y, x, y, w, h, left, top, right, bottom);
++        }
++    }
++    if (gray)
++        CGColorSpaceRelease(gray);
++    CGPathRelease(path);
++    return ok;
++}
++
++}
+diff --git a/vita3k/modules/ScePvf/hle_font.h b/vita3k/modules/ScePvf/hle_font.h
+new file mode 100644
+index 0000000000..ad8d257815
+--- /dev/null
++++ b/vita3k/modules/ScePvf/hle_font.h
+@@ -0,0 +1,101 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++struct __CTFont;
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++struct EmuEnvState;
++
++namespace hle_font {
++
++using FontBytes = std::shared_ptr<const std::vector<uint8_t>>;
++
++enum class PixelFormat {
++    Gray4LowFirst,
++    Gray8,
++};
++
++constexpr uint32_t max_font_bytes = 64 * 1024 * 1024;
++
++struct Face {
++    const __CTFont *font = nullptr;
++    Face() = default;
++    Face(const Face &) = delete;
++    Face &operator=(const Face &) = delete;
++    ~Face();
++
++    bool open(FontBytes bytes, unsigned index);
++    int glyph(uint32_t code, uint32_t fallback) const;
++    int glyph_count() const;
++};
++
++struct Size {
++    float px_h = 16.0f;
++    float px_v = 16.0f;
++    int bold = 0;
++    float skew_x = 0;
++    float skew_y = 0;
++};
++
++struct GlyphMetrics {
++    int width = 0;
++    int height = 0;
++    int left = 0;
++    int top = 0;
++    float advance_h = 0.0f;
++    float advance_v = 0.0f;
++    float ascender = 0.0f;
++    float descender = 0.0f;
++};
++
++GlyphMetrics glyph_metrics(const Face &face, int glyph, const Size &size);
++
++struct FontMetrics {
++    float max_width = 0.0f;
++    float max_height = 0.0f;
++    float ascender = 0.0f;
++    float descender = 0.0f;
++    float bearing_x = 0.0f;
++    float bearing_y = 0.0f;
++    float advance_v = 0.0f;
++};
++
++FontMetrics font_metrics(const Face &face, const Size &size);
++
++float kerning(const Face &face, uint32_t left, uint32_t right, const Size &size);
++
++struct Target {
++    uint8_t *pixels = nullptr;
++    int width = 0;
++    int height = 0;
++    int pitch = 0;
++    PixelFormat format = PixelFormat::Gray8;
++};
++
++bool draw_glyph(const Face &face, int glyph, const Size &size, const Target &target, float pen_x, float pen_y,
++    int clip_x, int clip_y, uint32_t clip_w, uint32_t clip_h);
++
++inline int32_t to_26_6(float value) {
++    return static_cast<int32_t>(value * 64.0f + (value < 0 ? -0.5f : 0.5f));
++}
++
++}
+diff --git a/vita3k/modules/SceSysmem/SceSysmem.cpp b/vita3k/modules/SceSysmem/SceSysmem.cpp
+index 8befdbb4e2..293ab447f1 100644
+--- a/vita3k/modules/SceSysmem/SceSysmem.cpp
++++ b/vita3k/modules/SceSysmem/SceSysmem.cpp
+@@ -358,8 +358,19 @@ void create_system_font_blocks(EmuEnvState &emuenv) {
+     const std::lock_guard<std::mutex> guard(state->mutex);
+ 
+     for (const auto &[name, file] : fonts) {
++        auto path = emuenv.vita_fs_path / "sa0/data/font/pvf" / file;
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && defined(__APPLE__)
++        auto missing = [](const fs::path &entry) {
++            std::error_code ec;
++            const auto status = fs::symlink_status(entry, ec);
++            return status.type() == fs::file_type::not_found &&
++                (!ec || ec == std::errc::no_such_file_or_directory);
++        };
++        if (missing(path) && missing(emuenv.vita_fs_path / "vs0/sys/external/libpvf.suprx"))
++            path = emuenv.static_assets_path / "fonts/NotoSansJP-Regular.otf";
++#endif
+         std::vector<uint8_t> data;
+-        if (!fs_utils::read_data(emuenv.vita_fs_path / "sa0/data/font/pvf" / file, data) || data.empty()) {
++        if (!fs_utils::read_data(path, data) || data.empty()) {
+             LOG_WARN("Missing {} for {}, install the firmware font package", file, name);
+             continue;
+         }
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index 6aab0b71e9..58d6e3a91c 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -15,6 +15,9 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && defined(__APPLE__)
++LIBRARY(ScePvf)
++#endif
+ LIBRARY(SceAudiodec)
+ LIBRARY(SceAvPlayer)
+ LIBRARY(SceFiber)

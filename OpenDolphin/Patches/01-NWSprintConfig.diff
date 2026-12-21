@@ -1,0 +1,54 @@
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+new file mode 100644
+index 0000000000..5abab15556
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "Core/PowerPC/NWSprintLocal.h"
++
++#ifndef NW_CI_FAST_MEM1
++#define NW_CI_FAST_MEM1 1
++#endif
++
++#ifndef NW_CI_THREADED
++#define NW_CI_THREADED 1
++#endif
++
++#ifndef NW_CI_BLOCKLINK
++#define NW_CI_BLOCKLINK 1
++#endif
++
++#ifndef NW_CI_ENDBLOCK_FAST
++#define NW_CI_ENDBLOCK_FAST 1
++#endif
++
++#ifndef NW_CI_SPECIALIZED
++#define NW_CI_SPECIALIZED 1
++#endif
++
++#if NW_CI_BLOCKLINK && !NW_CI_THREADED
++#error "NW_CI_BLOCKLINK requires NW_CI_THREADED"
++#endif
++
++#ifndef NW_CI_HISTO
++#define NW_CI_HISTO 0
++#endif
++
++#ifndef NW_CI_DIRECT
++#define NW_CI_DIRECT 1
++#endif
++
++#ifndef NW_CI_GP_STORE
++#define NW_CI_GP_STORE 1
++#endif
++
++#ifndef NW_CI_FUSE_CMPBC
++#define NW_CI_FUSE_CMPBC 0
++#endif
+diff --git a/Source/Core/Core/PowerPC/NWSprintLocal.h b/Source/Core/Core/PowerPC/NWSprintLocal.h
+new file mode 100644
+index 0000000000..e69de29bb2

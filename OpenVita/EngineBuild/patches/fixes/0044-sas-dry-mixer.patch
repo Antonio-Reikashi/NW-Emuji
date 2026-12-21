@@ -1,0 +1,483 @@
+diff --git a/vita3k/modules/SceSas/SceSas.cpp b/vita3k/modules/SceSas/SceSas.cpp
+index 8132f764bc..e9254021d8 100644
+--- a/vita3k/modules/SceSas/SceSas.cpp
++++ b/vita3k/modules/SceSas/SceSas.cpp
+@@ -17,33 +17,57 @@
+ 
+ #include <module/module.h>
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "sas_service.inc"
++#endif
++
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasCore) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasCoreWithMix) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasExit) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasGetDryPeak) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetEndState) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasGetEnvelope) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetGrain) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ #include "sas_memory.h"
+@@ -65,102 +89,182 @@ EXPORT(int, sceSasGetNeededMemorySize) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetOutputmode) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasGetPauseState) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasGetPreMasterPeak) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasGetWetPeak) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasInit) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasInitWithGrain) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasSetADSR) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasSetADSRmode) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasSetDistortion) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasSetEffect) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasSetEffectParam) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasSetEffectType) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
+ EXPORT(int, sceSasSetEffectVolume) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetGrain) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetKeyOff) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetKeyOn) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasSetNoise) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetOutputmode) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasSetPause) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetPitch) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasSetSL) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetSimpleADSR) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetVoice) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasSetVoicePCM) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    return sas_unsupported;
++#else
+     return UNIMPLEMENTED();
++#endif
+ }
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetVolume) {
+     return UNIMPLEMENTED();
+ }
++#endif
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+new file mode 100644
+index 0000000000..9d41bb2451
+--- /dev/null
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "sas_voice.h"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace sas {
++struct MixingVoice {
++    std::vector<uint8_t> data;
++    AdpcmVoice decoder;
++    int pitch = 4096;
++    int left = 4096, right = 4096;
++    bool looping = false, started = false, paused = false;
++    int64_t phase{};
++    int fetched = -1;
++    int16_t current{}, next{};
++    bool have_current{}, have_next{};
++
++    void trigger() {
++        started = decoder.start(data.data(), data.size(), looping);
++        phase = -8 * 4096;
++        fetched = -1;
++        current = next = 0;
++        have_current = false;
++        have_next = started && decoder.next(next);
++    }
++    int tick() {
++        if (!started || paused)
++            return 0;
++        const int64_t here = phase;
++        phase += pitch;
++        if (here < 0)
++            return 0;
++        const int64_t index = here >> 12;
++        while (fetched < index) {
++            current = next;
++            have_current = have_next;
++            have_next = decoder.next(next);
++            ++fetched;
++            if (!have_current) {
++                started = false;
++                return 0;
++            }
++        }
++        phase -= int64_t(fetched) * 4096;
++        fetched = 0;
++        const int f = int(here & 4095);
++        return (int(current) * (4096 - f) + int(next) * f) >> 12;
++    }
++};
++struct Mixer {
++    int grain{};
++    int master_frame{};
++    bool enabled{};
++    std::array<MixingVoice,32> voices{};
++
++    void render(uint8_t *dst) {
++        for (int i = 0; i < grain; ++i) {
++            int32_t left = 0, right = 0;
++            for (auto &voice : voices) {
++                const int sample = voice.tick();
++                left += (sample * voice.left) >> 12;
++                right += (sample * voice.right) >> 12;
++            }
++            if (master_frame < 256) {
++                for (int stage = 0; stage < 3; ++stage) {
++                    left = (left * master_frame) >> 8;
++                    right = (right * master_frame) >> 8;
++                }
++                ++master_frame;
++            }
++            const int16_t pair[2] = {int16_t(std::clamp(left, -32768, 32767)), int16_t(std::clamp(right, -32768, 32767))};
++            std::memcpy(dst + size_t(i) * sizeof(pair), pair, sizeof(pair));
++        }
++    }
++};
++}
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+new file mode 100644
+index 0000000000..9d58f32b7d
+--- /dev/null
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "sas_memory.h"
++#include "sas_mixer.h"
++#include <emuenv/state.h>
++#include <kernel/state.h>
++#include <mutex>
++
++namespace {
++constexpr int sas_uninitialized = static_cast<int>(0x80420100u);
++constexpr int sas_already_initialized = static_cast<int>(0x80420101u);
++constexpr int sas_bad_grain = static_cast<int>(0x80420001u);
++constexpr int sas_bad_mode = static_cast<int>(0x80420003u);
++constexpr int sas_bad_voice = static_cast<int>(0x80420010u);
++constexpr int sas_bad_pitch = static_cast<int>(0x80420012u);
++constexpr int sas_bad_size = static_cast<int>(0x80420014u);
++constexpr int sas_bad_loop = static_cast<int>(0x80420015u);
++constexpr int sas_bad_volume = static_cast<int>(0x80420018u);
++constexpr int sas_unsupported = static_cast<int>(0x80020002u);
++struct SasState { std::mutex mutex; sas::Mixer mixer; };
++
++bool valid_grain(int grain) { return grain >= 64 && grain <= 2048 && (grain % 32 == 0); }
++template<class F> int with_mixer(EmuEnvState &env, F fn) {
++    auto &s = *env.kernel.obj_store.get<SasState>();
++    const std::lock_guard lock(s.mutex);
++    return s.mixer.enabled ? fn(s.mixer) : sas_uninitialized;
++}
++template<class F> int with_voice(EmuEnvState &env, int id, F fn) {
++    return with_mixer(env, [&](sas::Mixer &m) {
++        if (unsigned(id) >= m.voices.size()) return sas_bad_voice;
++        return fn(m.voices[id]);
++    });
++}
++int init_sas(EmuEnvState &env, Ptr<const uint8_t> options, int grain, Ptr<uint8_t> workspace, uint32_t size) {
++    auto &s = *env.kernel.obj_store.get<SasState>();
++    const std::lock_guard lock(s.mutex);
++    if (s.mixer.enabled) return sas_already_initialized;
++    if (!valid_grain(grain)) return sas_bad_grain;
++    auto config = sas::default_profile(env.mem, options);
++    if (config) return config;
++    if (!workspace || size != sas::default_workspace || !is_valid_addr_len(env.mem, workspace.address(), size))
++        return sas::invalid_address;
++    s.mixer = {};
++    s.mixer.grain = grain;
++    s.mixer.enabled = true;
++    return 0;
++}
++}
++LIBRARY_INIT(SceSas) { emuenv.kernel.obj_store.create<SasState>(); }
++EXPORT(int, sceSasInitWithGrain, Ptr<const uint8_t> opts, int grain, Ptr<uint8_t> work, uint32_t size) {
++    return init_sas(emuenv, opts, grain, work, size);
++}
++EXPORT(int, sceSasExit) {
++    return with_mixer(emuenv, [](sas::Mixer &m) { m = {}; return 0; });
++}
++EXPORT(int, sceSasGetGrain) {
++    return with_mixer(emuenv, [](sas::Mixer &m) { return m.grain; });
++}
++EXPORT(int, sceSasSetGrain, int grain) {
++    return with_mixer(emuenv, [&](sas::Mixer &m) {
++        if (!valid_grain(grain)) return sas_bad_grain;
++        m.grain = grain;
++        return 0;
++    });
++}
++EXPORT(int, sceSasGetOutputmode) {
++    return with_mixer(emuenv, [](sas::Mixer &) { return 0; });
++}
++EXPORT(int, sceSasSetOutputmode, int mode) {
++    return with_mixer(emuenv, [&](sas::Mixer &) { return mode == 0 ? 0 : mode == 1 ? sas_unsupported : sas_bad_mode; });
++}
++EXPORT(int, sceSasCore, Ptr<uint8_t> output) {
++    return with_mixer(emuenv, [&](sas::Mixer &m) {
++        if (!output || !is_valid_addr_len(emuenv.mem, output.address(), uint32_t(m.grain) * 4))
++            return sas::invalid_address;
++        m.render(output.get(emuenv.mem));
++        return 0;
++    });
++}
++EXPORT(int, sceSasSetVoice, int id, Ptr<const uint8_t> data, int bytes, int loop) {
++    return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
++        if (bytes <= 0 || bytes % 16) return sas_bad_size;
++        if (loop != 0 && loop != 1) return sas_bad_loop;
++        if (data && !is_valid_addr_len(emuenv.mem, data.address(), bytes)) return sas::invalid_address;
++        if (bytes > 16 * 1024 * 1024) return sas_bad_size;
++        std::vector<uint8_t> source;
++        if (data) source.assign(data.get(emuenv.mem), data.get(emuenv.mem) + bytes);
++        v.started = false;
++        v.decoder = {};
++        v.data = std::move(source);
++        v.looping = loop != 0;
++        return 0;
++    });
++}
++EXPORT(int, sceSasSetKeyOn, int id) {
++    return with_voice(emuenv, id, [](sas::MixingVoice &v) { v.trigger(); return 0; });
++}
++EXPORT(int, sceSasGetEndState, int id) {
++    return with_voice(emuenv, id, [](sas::MixingVoice &v) { return v.started ? 0 : 1; });
++}
++EXPORT(int, sceSasSetVolume, int id, int left, int right, int wet_l, int wet_r) {
++    return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
++        for (int level : {left, right, wet_l, wet_r}) if (level < -4096 || level > 4096) return sas_bad_volume;
++        if (wet_l || wet_r) return sas_unsupported;
++        v.left = left;
++        v.right = right;
++        return 0;
++    });
++}
++EXPORT(int, sceSasSetPitch, int id, int pitch) {
++    return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
++        if (pitch <= 0 || pitch > 16384) return sas_bad_pitch;
++        v.pitch = pitch;
++        return 0;
++    });
++}
++EXPORT(int, sceSasSetSimpleADSR, int id, unsigned attack_decay, unsigned sustain_release) {
++    return with_voice(emuenv, id, [&](sas::MixingVoice &) {
++        return attack_decay == 15 && sustain_release == 0 ? 0 : sas_unsupported;
++    });
++}
++EXPORT(int, sceSasSetKeyOff, int id) {
++    return with_voice(emuenv, id, [](sas::MixingVoice &v) { v.started = false; return 0; });
++}
+diff --git a/vita3k/modules/firmware_hle.h b/vita3k/modules/firmware_hle.h
+index d0142b745e..32ba8772fb 100644
+--- a/vita3k/modules/firmware_hle.h
++++ b/vita3k/modules/firmware_hle.h
+@@ -9,6 +9,7 @@ namespace firmware_hle {
+ inline bool has_service(std::string_view path) {
+     return path == "vs0:sys/external/libsystemgesture.suprx"
+         || path == "vs0:sys/external/libfiber.suprx"
++        || path == "vs0:sys/external/libsas.suprx"
+         || path == "vs0:sys/external/libpgf.suprx"
+         || path == "vs0:sys/external/libpvf.suprx"
+         || path == "vs0:sys/external/libsceavplayer.suprx";
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index 85122df165..c7c8ad3f0b 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -25,6 +25,7 @@ LIBRARY(taihen)
+ LIBRARY(SceSharedFb)
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ LIBRARY(ScePgf)
++LIBRARY(SceSas)
+ LIBRARY(SceSystemGesture)
+ #endif
+ LIBRARY(SceSysmem)

@@ -1,0 +1,335 @@
+diff --git a/vita3k/io/include/io/functions.h b/vita3k/io/include/io/functions.h
+index c1d4ea4c05..b4b46b2a8c 100644
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -38,8 +38,7 @@ bool init_savedata_app_path(IOState &io, const fs::path &vita_fs_path);
+ bool init(IOState &io, const fs::path &cache_path, const fs::path &log_path, const fs::path &vita_fs_path, bool redirect_stdio);
+ void io_deinit(IOState &io);
+ 
+-bool find_case_isens_path(IOState &io, VitaIoDevice &device, const fs::path &translated_path, const fs::path &system_path);
+-fs::path find_in_cache(IOState &io, const std::string &system_path);
++fs::path resolve_case_insensitive(IOState &io, const fs::path &root, const fs::path &system_path);
+ 
+ fs::path expand_path(IOState &io, const char *path, const fs::path &vita_fs_path);
+ std::string translate_path(const char *path, VitaIoDevice &device, const IOState::DevicePaths &device_paths);
+diff --git a/vita3k/io/include/io/state.h b/vita3k/io/include/io/state.h
+index 4059ba03e5..5db4b75fd9 100644
+--- a/vita3k/io/include/io/state.h
++++ b/vita3k/io/include/io/state.h
+@@ -133,7 +133,8 @@ struct IOState {
+     StdFiles std_files;
+     DirEntries dir_entries;
+ 
+-    std::unordered_map<std::string, std::string> cachemap;
++    std::mutex case_mutex;
++    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> case_dirs;
+     bool case_isens_find_enabled = false;
+ 
+     std::mutex overlay_mutex;
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index 5b0c00fef0..bfcaaffbf4 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -150,7 +150,10 @@ void io_deinit(IOState &io) {
+     io.title_id.clear();
+     io.app_path.clear();
+ 
+-    io.cachemap.clear();
++    {
++        std::lock_guard<std::mutex> lock(io.case_mutex);
++        io.case_dirs.clear();
++    }
+ 
+     {
+         std::lock_guard<std::mutex> lock(io.overlay_mutex);
+@@ -178,49 +181,61 @@ bool init_savedata_app_path(IOState &io, const fs::path &vita_fs_path) {
+     return true;
+ }
+ 
+-bool find_case_isens_path(IOState &io, VitaIoDevice &device, const fs::path &translated_path, const fs::path &system_path) {
+-    std::string final_path{};
+-
+-    switch (device) {
+-    case VitaIoDevice::app0: {
+-        std::string app_id = translated_path.string().substr(0, 14);
+-        final_path = system_path.string().substr(0, system_path.string().find(app_id)) + app_id;
+-        break;
+-    }
+-    case VitaIoDevice::addcont0: {
+-        std::string addcont_id = translated_path.string().substr(0, 18);
+-        final_path = system_path.string().substr(0, system_path.string().find(addcont_id)) + addcont_id;
+-        break;
+-    }
+-    case VitaIoDevice::vs0: {
+-        // This only works if ALL the parent folders of the path are the correct case or are in a case insensitive fs
+-        // Only the file's name is searched for, not the parent folders
+-        final_path = system_path.string().substr(0, system_path.string().find_last_of('/'));
+-        break;
+-    }
+-    default: {
+-        return false;
+-    }
+-    }
+-
+-    if (!fs::exists(final_path))
+-        return false;
+-
+-    for (const auto &file : fs::recursive_directory_iterator(final_path)) {
+-        io.cachemap.emplace(string_utils::tolower(file.path().string()), file.path().string());
+-    }
+-
+-    return true;
++static const std::unordered_map<std::string, std::string> *case_listing(IOState &io, const fs::path &dir, bool refresh) {
++    const std::string key = dir.string();
++    auto it = io.case_dirs.find(key);
++    if (it != io.case_dirs.end() && !refresh)
++        return &it->second;
++
++    std::unordered_map<std::string, std::string> names;
++    std::error_code ec;
++    for (fs::directory_iterator entry(dir, ec), end; !ec && entry != end; entry.increment(ec)) {
++        const std::string name = entry->path().filename().string();
++        names.emplace(string_utils::tolower(name), name);
++    }
++    if (ec)
++        return nullptr;
++    return &(io.case_dirs[key] = std::move(names));
+ }
+ 
+-fs::path find_in_cache(IOState &io, const std::string &system_path) {
+-    const auto find_path = io.cachemap.find(system_path);
+-
+-    if (find_path != io.cachemap.end()) {
+-        return fs::path{ find_path->second.c_str() };
+-    } else {
+-        return fs::path{};
++fs::path resolve_case_insensitive(IOState &io, const fs::path &root, const fs::path &system_path) {
++    const auto without_trailing_separator = [](fs::path path) {
++        path = path.lexically_normal();
++        return path.has_filename() ? path : path.parent_path();
++    };
++    const fs::path base = without_trailing_separator(root);
++    const fs::path relative = without_trailing_separator(system_path).lexically_relative(base);
++    if (relative.empty() || *relative.begin() == "..")
++        return {};
++
++    std::lock_guard lock(io.case_mutex);
++    fs::path current = base;
++    for (const auto &component : relative) {
++        if (component.empty() || component == ".")
++            continue;
++        fs::path exact = current / component;
++        std::error_code ec;
++        if (fs::exists(exact, ec)) {
++            current = std::move(exact);
++            continue;
++        }
++        const std::string wanted = string_utils::tolower(component.string());
++        const std::string *found = nullptr;
++        for (const bool refresh : { false, true }) {
++            const auto *names = case_listing(io, current, refresh);
++            if (!names)
++                break;
++            const auto match = names->find(wanted);
++            if (match != names->end()) {
++                found = &match->second;
++                break;
++            }
++        }
++        if (!found)
++            return {};
++        current /= *found;
+     }
++    return current;
+ }
+ 
+ std::string translate_path(const char *path, VitaIoDevice &device, const IOState::DevicePaths &device_paths) {
+@@ -340,7 +355,6 @@ static int host_open_error(const int error) {
+ 
+ SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name) {
+     auto device = device::get_device(path);
+-    auto device_for_icase = device;
+     if (device == VitaIoDevice::_INVALID) {
+         LOG_ERROR("Cannot find device for path: {}", path);
+         return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+@@ -378,36 +392,29 @@ SceUID open_file(IOState &io, const char *path, const int flags, const fs::path
+         return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+     }
+ 
++    if (!fs::exists(system_path) && io.case_isens_find_enabled) {
++        if (auto found = resolve_case_insensitive(io, vita_fs_path, system_path); !found.empty()) {
++            LOG_TRACE("Found file on case-sensitive filesystem at {}", found);
++            system_path = std::move(found);
++        } else if (flags & SCE_O_CREAT) {
++            if (auto parent = resolve_case_insensitive(io, vita_fs_path, system_path.parent_path()); !parent.empty())
++                system_path = parent / system_path.filename();
++        }
++    }
++
+     // Do not allow any new files if they do not have a write flag.
+     if (!fs::exists(system_path)) {
+         if (!(flags & SCE_O_CREAT)) {
+-            if (io.case_isens_find_enabled) {
+-                // Attempt a case-insensitive file search.
+-                const auto original_system_path = system_path;
+-                const auto cached_path = find_in_cache(io, string_utils::tolower(system_path.string()));
+-                if (!cached_path.empty()) {
+-                    system_path = cached_path;
+-                    LOG_TRACE("Found cached filepath at {}", system_path);
+-                } else {
+-                    const bool path_found = find_case_isens_path(io, device_for_icase, translated_path, system_path);
+-                    system_path = find_in_cache(io, string_utils::tolower(system_path.string()));
+-                    if (!system_path.empty() && path_found) {
+-                        LOG_TRACE("Found file on case-sensitive filesystem at {}", system_path);
+-                    } else {
+-                        LOG_ERROR("Missing file at {} (target path: {})", original_system_path, path);
+-                        return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+-                    }
+-                }
+-            } else {
+-                LOG_ERROR("Missing file at {} (target path: {})", system_path, path);
+-                return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+-            }
+-        } else {
+-            if (!fs::exists(system_path.parent_path())) {
+-                fs::create_directories(system_path.parent_path());
+-            }
+-            std::ofstream file(system_path);
++            LOG_ERROR("Missing file at {} (target path: {})", system_path, path);
++            return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+         }
++        if (!fs::exists(system_path.parent_path())) {
++            fs::create_directories(system_path.parent_path());
++        }
++        std::ofstream file(system_path);
++    } else if (fs::is_directory(system_path)) {
++        LOG_ERROR("Cannot open directory: {}", system_path);
++        return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+     }
+ 
+     const auto normalized_path = device::construct_normalized_path(device, translated_path);
+@@ -593,7 +600,6 @@ int stat_file(IOState &io, const char *file, SceIoStat *statp, const fs::path &v
+     fs::path file_path = "";
+     if (fd == invalid_fd) {
+         auto device = device::get_device(file);
+-        auto device_for_icase = device;
+         if (device == VitaIoDevice::_INVALID) {
+             LOG_ERROR("Cannot find device for path: {}", file);
+             return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+@@ -604,22 +610,13 @@ int stat_file(IOState &io, const char *file, SceIoStat *statp, const fs::path &v
+ 
+         if (!fs::exists(file_path)) {
+             if (io.case_isens_find_enabled) {
+-                // Attempt a case-insensitive file search.
+-                const auto original_file_path = file_path;
+-                const auto cached_path = find_in_cache(io, string_utils::tolower(file_path.string()));
+-                if (!cached_path.empty()) {
+-                    file_path = cached_path;
+-                    LOG_TRACE("Found cached filepath at {}", file_path);
+-                } else {
+-                    const bool path_found = find_case_isens_path(io, device_for_icase, translated_path, file_path);
+-                    file_path = find_in_cache(io, string_utils::tolower(file_path.string()));
+-                    if (!file_path.empty() && path_found) {
+-                        LOG_TRACE("Found file on case-sensitive filesystem at {}", file_path);
+-                    } else {
+-                        LOG_ERROR("Missing file at {} (target path: {})", original_file_path, file);
+-                        return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+-                    }
++                auto found = resolve_case_insensitive(io, vita_fs_path, file_path);
++                if (found.empty()) {
++                    LOG_ERROR("Missing file at {} (target path: {})", file_path, file);
++                    return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+                 }
++                LOG_TRACE("Found file on case-sensitive filesystem at {}", found);
++                file_path = std::move(found);
+             } else {
+                 LOG_ERROR("Missing file at {} (target path: {})", file_path, file);
+                 return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+@@ -801,28 +798,18 @@ int rename(IOState &io, const char *old_name, const char *new_name, const fs::pa
+ 
+ SceUID open_dir(IOState &io, const char *path, const fs::path &vita_fs_path, const char *export_name) {
+     auto device = device::get_device(path);
+-    auto device_for_icase = device;
+     const auto translated_path = translate_path(path, device, io.device_paths);
+ 
+     auto dir_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio) / "";
+     if (!fs::exists(dir_path)) {
+         if (io.case_isens_find_enabled) {
+-            // Attempt a case-insensitive file search.
+-            const auto original_dir_path = dir_path;
+-            const auto cached_path = find_in_cache(io, string_utils::tolower(dir_path.string()));
+-            if (!cached_path.empty()) {
+-                dir_path = cached_path;
+-                LOG_TRACE("Found cached directory path at {}", dir_path);
+-            } else {
+-                const bool path_found = find_case_isens_path(io, device_for_icase, translated_path, dir_path);
+-                dir_path = find_in_cache(io, string_utils::tolower(dir_path.string().substr(0, dir_path.string().size() - 1)));
+-                if (!dir_path.empty() && path_found) {
+-                    LOG_TRACE("Found directory on case-sensitive filesystem at {}", dir_path);
+-                } else {
+-                    LOG_ERROR("Directory does not exist at {} (target path: {})", original_dir_path, path);
+-                    return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+-                }
++            const auto found = resolve_case_insensitive(io, vita_fs_path, dir_path.parent_path());
++            if (found.empty() || !fs::is_directory(found)) {
++                LOG_ERROR("Directory does not exist at {} (target path: {})", dir_path, path);
++                return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+             }
++            LOG_TRACE("Found directory on case-sensitive filesystem at {}", found);
++            dir_path = found / "";
+         } else {
+             LOG_ERROR("Directory does not exist at: {} (target path: {})", dir_path, path);
+             return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index ac17bb222f..2d0f92e44c 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -241,7 +241,6 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+     };
+ 
+     VitaIoDevice device = device::get_device(module_path);
+-    auto device_for_icase = device;
+     fs::path translated_module_path = translate_path(module_path.c_str(), device, emuenv.io.device_paths);
+     auto system_path = device::construct_emulated_path(device, translated_module_path, emuenv.vita_fs_path, emuenv.io.redirect_stdio);
+ 
+@@ -263,33 +262,17 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+     }
+ 
+     if (emuenv.io.case_isens_find_enabled && !fs::exists(system_path)) {
+-        // Attempt a case-insensitive file search.
+-        const auto original_translated_module_path = translated_module_path;
+-        const auto cached_path = find_in_cache(emuenv.io, string_utils::tolower(translated_module_path.string()));
+-        if (!cached_path.empty()) {
+-            translated_module_path = cached_path;
+-            LOG_TRACE("Found cached filepath at {}", translated_module_path);
+-        } else {
+-            const bool path_found = find_case_isens_path(emuenv.io, device_for_icase, translated_module_path, system_path);
+-            translated_module_path = find_in_cache(emuenv.io, string_utils::tolower(system_path.string()));
+-            if (!translated_module_path.empty() && path_found) {
+-                LOG_TRACE("Found file on case-sensitive filesystem at {}", translated_module_path);
+-                translated_module_path = translated_module_path.string().substr(emuenv.vita_fs_path.string().length());
+-                translated_module_path = translated_module_path.string().substr(translated_module_path.string().find('/') + 1);
+-            } else {
+-                LOG_ERROR("Missing file at {} (target path: {})", original_translated_module_path.string(), module_path);
+-                return SCE_ERROR_ERRNO_ENOENT;
+-            }
++        auto found = resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, system_path);
++        if (found.empty()) {
++            LOG_ERROR("Missing file at {} (target path: {})", system_path, module_path);
++            return SCE_ERROR_ERRNO_ENOENT;
+         }
++        LOG_TRACE("Found file on case-sensitive filesystem at {}", found);
++        system_path = std::move(found);
+     }
+ 
+     vfs::FileBuffer module_buffer;
+-    bool res;
+-    if (device == VitaIoDevice::app0)
+-        res = vfs::read_app_file(module_buffer, emuenv.vita_fs_path, emuenv.io.app_path, translated_module_path);
+-    else
+-        res = vfs::read_file(device, module_buffer, emuenv.vita_fs_path, translated_module_path);
+-    if (!res) {
++    if (!fs_utils::read_data(system_path, module_buffer)) {
+         LOG_ERROR("Failed to read module file {}", module_path);
+         return SCE_ERROR_ERRNO_ENOENT;
+     }

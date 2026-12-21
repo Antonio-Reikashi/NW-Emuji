@@ -1,0 +1,84 @@
+{
+ "format": 1,
+ "note": "Decrypted-only variant: upstream line ranges removed before the patch series (console key tables, the registry de-obfuscation constant and the code that uses them). Digests only; applied by Tools/store_source_strip.py from Tools/build_engine.py --variant decrypted.",
+ "files": [
+  {
+   "path": "vita3k/packages/src/sce_utils.cpp",
+   "upstream": "48c720b7b976250ff14eaa07903d626bafd2292115f50059dbe97708fd8763df",
+   "delete": [
+    [
+     20,
+     20,
+     "76193dbd74c46bbf7aab2212f82a6290a3aae380dcc6cb64ac854da3305c775e"
+    ],
+    [
+     23,
+     25,
+     "a338f14cd11cc27229126199e487e0923c526ebbadaea16e2599090e88b4d497"
+    ],
+    [
+     27,
+     27,
+     "d5759df1e94c8eccd325de1e6f87337d445be651f0fa961e75cfd0e2e718e700"
+    ],
+    [
+     29,
+     1154,
+     "b72ca9c5ddaf242749b51102faecb384616ce316a76b5114e305c132af79fcf7"
+    ]
+   ],
+   "stripped": "9f81d403fc8d2472d4d503408fa331137384c65b4ccc98a53a41b46ee4b81fdf"
+  },
+  {
+   "path": "vita3k/regmgr/src/regmgr.cpp",
+   "upstream": "d978eadc61eb6838632f3f0302ba059f3af8de44d834646fb702e98cd622fd7c",
+   "delete": [
+    [
+     30,
+     36,
+     "ac6c4d34d55d2e24c890834e027e8fe40be1bd715fa3634e77fd1b91d749d8bd"
+    ],
+    [
+     39,
+     43,
+     "d12728d87ce2cb26c616e4463cc9e672c75847e50b5b4b65716d264fe53163b1"
+    ],
+    [
+     46,
+     54,
+     "822887d683a0c18e11c4b6038c4627554563b4025ebca6d9d098f46edd208def"
+    ],
+    [
+     385,
+     385,
+     "31f1c1a699f6e8527e5ea64039b986d2a60d5f26d01eb469681f2291f3d1876d"
+    ]
+   ],
+   "stripped": "a881b926532276f0b10cfda607eb482f42f55a48d9b2c624cb8f98835bab4878"
+  },
+  {
+   "path": "vita3k/packages/include/packages/pkg.h",
+   "upstream": "e132d813a2214404834479c16dcc018d01738d8ed20bd123fae5d14a2d2cacc2",
+   "delete": [
+    [
+     30,
+     32,
+     "a1259e239670e316c9b86a0730cfaf9239bcfcb3689d2a982b28f6857241ccf6"
+    ]
+   ],
+   "stripped": "da77db9c9897d4351f07fdf2ba0f3ec20a6cd05e236fe2e0fa33eb0cce34f28e"
+  },
+  {
+   "path": "vita3k/packages/include/packages/vci.h",
+   "upstream": "72c5da44204d95b65f063d4a5fad8d247a975e48e934c5427b7f0c0fac3e8749",
+   "delete": [
+    [
+     34,
+     34,
+     "479036baea41bb7427949972340dc6444a3eee22c436058eb0770291feab2210"
+    ]
+   ],
+   "stripped": "58527a39ada846b15eb456a116d6d3e92f69d4921ed7c591bed271412b991b1e"
+  }
+ ]
+}

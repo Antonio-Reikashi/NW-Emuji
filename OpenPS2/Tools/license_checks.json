@@ -1,0 +1,2147 @@
+{
+ "//": "SPDX-License-Identifier: GPL-3.0-or-later",
+ "format": 1,
+ "appFiles": [
+  {
+   "pattern": "PrivacyInfo.xcprivacy",
+   "note": "NW-Emuji iOS privacy manifest."
+  },
+  {
+   "pattern": "Emuji",
+   "note": "the app executable (PS2 core, shell, libraries listed above)"
+  },
+  {
+   "pattern": "Info.plist",
+   "note": "build output"
+  },
+  {
+   "pattern": "PkgInfo",
+   "note": "build output"
+  },
+  {
+   "pattern": "_CodeSignature",
+   "note": "build output"
+  },
+  {
+   "pattern": "embedded.mobileprovision",
+   "note": "signed builds"
+  },
+  {
+   "pattern": "Frameworks",
+   "note": "engine frameworks listed above"
+  },
+  {
+   "pattern": "Assets.car",
+   "note": "app icons and NW-Emuji artwork (WayfinderAssets.xcassets)"
+  },
+  {
+   "pattern": "*.lproj",
+   "note": "NW-Emuji localizations (Localizable.xcstrings, InfoPlist.xcstrings)"
+  },
+  {
+   "pattern": "Licenses",
+   "note": "this manifest and the licence texts"
+  },
+  {
+   "pattern": "GPL-3.0.txt",
+   "note": "licence of the app"
+  },
+  {
+   "pattern": "libarchive-BSD.txt",
+   "covers": "libarchive"
+  },
+  {
+   "pattern": "XZ-0BSD.txt",
+   "covers": "xz"
+  },
+  {
+   "pattern": "Ionicons.ttf",
+   "covers": "ionicons"
+  },
+  {
+   "pattern": "Ionicons-MIT.txt",
+   "covers": "ionicons"
+  },
+  {
+   "pattern": "WayfinderCompass.png",
+   "note": "NW-Emuji artwork"
+  },
+  {
+   "pattern": "WayfinderIcon*.png",
+   "note": "NW-Emuji app icon"
+  },
+  {
+   "pattern": "appicon-*.png",
+   "note": "alternate app icons (Info.plist)"
+  },
+  {
+   "pattern": "NWDiagnosticsKey.json",
+   "note": "NW-Emuji public key for the diagnostics the player chooses to share"
+  },
+  {
+   "pattern": "LauncherIdentity.json",
+   "note": "NW-Emuji shell data"
+  },
+  {
+   "pattern": "WayfinderIcons.json",
+   "note": "NW-Emuji shell data"
+  },
+  {
+   "pattern": "catalog.json",
+   "note": "engine source pins (UnifiedLauncher/Shared)"
+  },
+  {
+   "pattern": "VitaPatches",
+   "note": "NW-Emuji guest patches (OpenPS2/Resources/VitaPatches)"
+  },
+  {
+   "pattern": "BrandEmblem.png",
+   "covers": "brand-intro"
+  },
+  {
+   "pattern": "BrandJingle.m4a",
+   "covers": "brand-intro"
+  },
+  {
+   "pattern": "BrandLettering.txt",
+   "covers": "brand-intro"
+  },
+  {
+   "pattern": "LICENSE-BrandIntro.txt",
+   "covers": "brand-intro"
+  },
+  {
+   "pattern": "*.caf",
+   "covers": "lounge-music"
+  },
+  {
+   "pattern": "AlphaWaves.mp3",
+   "covers": "lounge-music"
+  },
+  {
+   "pattern": "LICENSE-LoungeMusic.txt",
+   "covers": "lounge-music"
+  },
+  {
+   "pattern": "default.metallib",
+   "note": "PCSX2 Metal shaders (pcsx2/GS/Renderers/Metal, GPL-3.0-or-later; AMD FFX headers)"
+  },
+  {
+   "pattern": "GameIndex.yaml",
+   "covers": "gameindex"
+  },
+  {
+   "pattern": "RedumpDatabase.yaml",
+   "covers": "redump-ps2"
+  },
+  {
+   "pattern": "game_controller_db.txt",
+   "covers": "gamecontrollerdb-ps2"
+  },
+  {
+   "pattern": "patches.zip",
+   "covers": "pcsx2-patches"
+  },
+  {
+   "pattern": "armsx2_overrides.yaml",
+   "note": "ARMSX2 GameDB overlay (bin/resources-overlay), part of ARMSX2"
+  },
+  {
+   "pattern": "fonts",
+   "note": "PS2 fonts listed above"
+  },
+  {
+   "pattern": "shaders",
+   "note": "PS2 shaders listed above"
+  },
+  {
+   "pattern": "upscale",
+   "covers": "raisr"
+  },
+  {
+   "pattern": "Vita",
+   "note": "PS Vita engine resources listed above"
+  },
+  {
+   "pattern": "Dolphin",
+   "note": "GameCube/Wii data listed above"
+  },
+  {
+   "pattern": "boot_intro.mp4",
+   "note": "ARMSX2 boot video (platforms/ios/assets/video), part of ARMSX2"
+  },
+  {
+   "pattern": "ic_controller_*.png",
+   "note": "ARMSX2 controller artwork"
+  },
+  {
+   "pattern": "controller_skins",
+   "note": "ARMSX2 controller skins"
+  },
+  {
+   "pattern": "*.armsx2-theme.json",
+   "note": "ARMSX2 themes"
+  },
+  {
+   "pattern": "icon-*.png",
+   "note": "ARMSX2 app icons (platforms/ios AppIcon set)"
+  },
+  {
+   "pattern": "*.dat",
+   "note": "Metal compiler dependency files (build artefacts with absolute local paths)"
+  },
+  {
+   "pattern": "WayfinderGarden.*",
+   "note": "NW-Emuji retro demo cartridges (\"Prova il giardino\")"
+  },
+  {
+   "pattern": "Ares-LICENSE.txt",
+   "covers": "ares"
+  },
+  {
+   "pattern": "SkyEmu-MIT.txt",
+   "covers": "skyemu"
+  },
+  {
+   "pattern": "ARMSX2iOS.debug.dylib",
+   "note": "Xcode debug dylib (stale incremental build output)"
+  },
+  {
+   "pattern": "__preview.dylib",
+   "note": "Xcode previews stub (stale incremental build output)"
+  },
+  {
+   "pattern": "Demos",
+   "note": "sample homebrew made for NW-Emuji (Word Garden for PSP and PS Vita, Wayfinder Garden and the guides), GPL-3.0-or-later, source in Homebrew/; the PSP folder carries its own LICENSE, CREDITS and the OFL text of its font"
+  }
+ ],
+ "components": {
+  "pcsx2": {
+   "kind": "engine",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "GSDeviceMTL|VMManager",
+   "variants": "all builds"
+  },
+  "armsx2": {
+   "kind": "engine",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ARMSX2",
+   "variants": "all builds"
+  },
+  "ppsspp": {
+   "kind": "engine",
+   "markerBinaries": [
+    "psp",
+    "vita"
+   ],
+   "marker": "PPSSPP",
+   "variants": "all builds"
+  },
+  "vita3k": {
+   "kind": "engine",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "EmuEnvState",
+   "variants": "all builds"
+  },
+  "azahar": {
+   "kind": "engine",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "citra|Citra",
+   "variants": "builds with --experimental-engine-slices (Simulator, or device with --experimental-device-3ds); decrypted-only builds link the -decrypted framework"
+  },
+  "dolphin": {
+   "kind": "engine",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "Dolphin",
+   "variants": "builds with --gamecube on (auto: Simulator); decrypted-only builds link Prebuilt/Dolphin-DecryptedOnly"
+  },
+  "eden": {
+   "kind": "engine",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "x360-xenia": {
+   "kind": "engine",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_x360c_create",
+   "variants": "NWX360Core"
+  },
+  "nw-emuji": {
+   "kind": "own",
+   "markerBinaries": [
+    "app"
+   ],
+   "variants": "all builds"
+  },
+  "emuji-bios": {
+   "kind": "own",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "EmujiBios|Emuji",
+   "variants": "all builds"
+  },
+  "firmware-emuji": {
+   "kind": "own",
+   "markerBinaries": [
+    "vita"
+   ],
+   "variants": "all builds"
+  },
+  "emuji-upscale": {
+   "kind": "own",
+   "markerBinaries": [
+    "app"
+   ],
+   "variants": "all builds"
+  },
+  "emuji-framegen": {
+   "kind": "own",
+   "markerBinaries": [
+    "app"
+   ],
+   "variants": "all builds"
+  },
+  "brand-intro": {
+   "kind": "own",
+   "variants": "only when OpenPS2/Resources/BrandIntro exists (official builds)"
+  },
+  "lounge-music": {
+   "kind": "own",
+   "variants": "only when OpenPS2/Resources/LoungeMusic exists (official builds)"
+  },
+  "libarchive": {
+   "kind": "library",
+   "markerBinaries": [
+    "app",
+    "psp"
+   ],
+   "marker": "_archive_read_new",
+   "variants": "all builds"
+  },
+  "xz": {
+   "kind": "library",
+   "markerBinaries": [
+    "app",
+    "psp"
+   ],
+   "marker": "_lzma_code",
+   "variants": "all builds"
+  },
+  "ionicons": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "source-serif-4": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "noto-sans-arabic": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "noto-sans-sc": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "sdl3": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "_SDL_Init",
+   "variants": "all builds"
+  },
+  "fmt-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "fmt::v\\d",
+   "variants": "all builds"
+  },
+  "fast-float": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "fast_float",
+   "variants": "all builds"
+  },
+  "rapidyaml": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "c4::yml",
+   "variants": "all builds"
+  },
+  "rapidjson-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "rapidjson::",
+   "variants": "all builds"
+  },
+  "vixl": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "vixl::",
+   "variants": "all builds"
+  },
+  "imgui-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ImGui::",
+   "variants": "all builds"
+  },
+  "libchdr-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "_chd_open",
+   "variants": "all builds"
+  },
+  "libzip-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "_zip_open|_zip_source_",
+   "variants": "all builds"
+  },
+  "cpuinfo": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "cpuinfo_initialize",
+   "variants": "all builds"
+  },
+  "cubeb": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "cubeb_init",
+   "variants": "all builds"
+  },
+  "rcheevos-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "rc_client_",
+   "variants": "all builds"
+  },
+  "simpleini": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "CSimpleIni",
+   "variants": "all builds"
+  },
+  "freesurround": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "FreeSurround",
+   "variants": "all builds"
+  },
+  "freetype": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "_FT_Init_FreeType|_FT_Stream_OpenGzip",
+   "variants": "all builds"
+  },
+  "lz4-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "LZ4_",
+   "variants": "all builds"
+  },
+  "soundtouch-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "soundtouch::",
+   "variants": "all builds"
+  },
+  "libjpeg-turbo": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "libjpeg-turbo|_jpeg_simd_cpu_support",
+   "variants": "all builds"
+  },
+  "libpng-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "_png_create_read_struct",
+   "variants": "all builds"
+  },
+  "libwebp": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "WebPDecode|WebPEncode",
+   "variants": "all builds"
+  },
+  "lzma-sdk-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "LzmaDec_",
+   "variants": "all builds"
+  },
+  "zstd-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ZSTD_decompress",
+   "variants": "all builds"
+  },
+  "demangler": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "cplus_demangle",
+   "variants": "all builds"
+  },
+  "ccc": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ccc::",
+   "variants": "all builds"
+  },
+  "plutovg": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "plutovg_",
+   "variants": "all builds"
+  },
+  "plutosvg": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "plutosvg_",
+   "variants": "all builds"
+  },
+  "xxhash-ps2": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "XXH",
+   "variants": "all builds"
+  },
+  "roboto": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "roboto-mono": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "font-awesome": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "promptfont": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "amd-ffx-ps2": {
+   "kind": "shader",
+   "variants": "all builds"
+  },
+  "raisr": {
+   "kind": "data",
+   "variants": "all builds"
+  },
+  "gameindex": {
+   "kind": "data",
+   "variants": "all builds"
+  },
+  "redump-ps2": {
+   "kind": "data",
+   "variants": "upstream only"
+  },
+  "gamecontrollerdb-ps2": {
+   "kind": "data",
+   "variants": "all builds"
+  },
+  "slang-shaders": {
+   "kind": "shader",
+   "variants": "upstream only"
+  },
+  "sgsr": {
+   "kind": "shader",
+   "variants": "upstream only"
+  },
+  "pspsdk": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "PPSSPP",
+   "variants": "all builds"
+  },
+  "ffmpeg-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "avcodec_|av_frame_alloc",
+   "variants": "all builds"
+  },
+  "at3-standalone": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "Atrac3|atrac3plus",
+   "variants": "all builds"
+  },
+  "glslang-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "TShader",
+   "variants": "all builds"
+  },
+  "spirv-cross-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "spirv_cross::",
+   "variants": "all builds"
+  },
+  "vma-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "Vma",
+   "variants": "all builds"
+  },
+  "zstd-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "ZSTD_decompress",
+   "variants": "all builds"
+  },
+  "libzip-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "zip_open",
+   "variants": "all builds"
+  },
+  "libchdr-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "chd_open",
+   "variants": "all builds"
+  },
+  "libpng-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "png_create_read",
+   "variants": "all builds"
+  },
+  "libdeflate": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "libdeflate_",
+   "variants": "all builds"
+  },
+  "lzma-sdk-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "LzmaDec|SzArEx",
+   "variants": "all builds"
+  },
+  "snappy": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "snappy::",
+   "variants": "all builds"
+  },
+  "xxhash-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "XXH",
+   "variants": "all builds"
+  },
+  "cityhash-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "CityHash",
+   "variants": "all builds"
+  },
+  "sfmt": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "sfmt_",
+   "variants": "all builds"
+  },
+  "imgui-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "ImGui::",
+   "variants": "all builds"
+  },
+  "lua": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "lua_State",
+   "variants": "all builds"
+  },
+  "sol2": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "sol::",
+   "variants": "all builds"
+  },
+  "armips": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "Armips",
+   "variants": "all builds"
+  },
+  "gason": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "jsonParse",
+   "variants": "all builds"
+  },
+  "rapidjson-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "rapidjson",
+   "variants": "all builds"
+  },
+  "miniupnpc": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "upnpDiscover",
+   "variants": "all builds"
+  },
+  "rcheevos-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "rc_client",
+   "variants": "all builds"
+  },
+  "pugixml-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "pugi::",
+   "variants": "all builds"
+  },
+  "basis-universal": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "basist::",
+   "variants": "all builds"
+  },
+  "libkirk": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "kirk_",
+   "variants": "all builds"
+  },
+  "aemu-postoffice": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "aemu_postoffice",
+   "variants": "all builds"
+  },
+  "enet-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "_enet_host_create",
+   "variants": "all builds"
+  },
+  "xbrz": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "xbrz::",
+   "variants": "all builds"
+  },
+  "jpge": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "jpge::|jpgd::",
+   "variants": "all builds"
+  },
+  "stb-psp": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "stbrp_",
+   "variants": "all builds"
+  },
+  "nanosvg": {
+   "kind": "library",
+   "markerBinaries": [
+    "psp"
+   ],
+   "marker": "nsvg__",
+   "variants": "all builds"
+  },
+  "psp-pgf-fonts": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "psp-shaders": {
+   "kind": "shader",
+   "variants": "all builds"
+  },
+  "gamecontrollerdb-psp": {
+   "kind": "data",
+   "variants": "all builds"
+  },
+  "ppsspp-debugger": {
+   "kind": "asset",
+   "variants": "Excluded from unified iOS builds"
+  },
+  "sdl3-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "_SDL_Init",
+   "variants": "all builds"
+  },
+  "dynarmic": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "Dynarmic::",
+   "variants": "all builds"
+  },
+  "mcl": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "mcl::",
+   "variants": "all builds"
+  },
+  "boost-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "boost::",
+   "variants": "all builds"
+  },
+  "fmt-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "fmt::v\\d",
+   "variants": "all builds"
+  },
+  "ffmpeg-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "avcodec_send_packet",
+   "variants": "all builds"
+  },
+  "openssl-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "OpenSSL 3\\.",
+   "variants": "all builds"
+  },
+  "curl-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "_curl_easy_init",
+   "variants": "all builds"
+  },
+  "zlib-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "inflate 1\\.3",
+   "variants": "all builds"
+  },
+  "spirv-cross-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "[^_]spirv_cross::",
+   "variants": "all builds"
+  },
+  "glslang-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "TShader|glslang::",
+   "variants": "all builds"
+  },
+  "spirv-tools-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "spvtools::",
+   "variants": "all builds"
+  },
+  "vulkan-headers-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "vk::",
+   "variants": "all builds"
+  },
+  "vma-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "_vmaCreateAllocator",
+   "variants": "all builds"
+  },
+  "spdlog": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "spdlog::",
+   "variants": "all builds"
+  },
+  "yaml-cpp": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "YAML::",
+   "variants": "all builds"
+  },
+  "pugixml-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "pugi::",
+   "variants": "all builds"
+  },
+  "miniz": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "mz_zip|tinfl",
+   "variants": "all builds"
+  },
+  "xxhash-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "XXH",
+   "variants": "all builds"
+  },
+  "capstone": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "_cs_open",
+   "variants": "all builds"
+  },
+  "libatrac9": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "Atrac9",
+   "variants": "all builds"
+  },
+  "printf-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "_ntoa_format",
+   "variants": "all builds"
+  },
+  "stb-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "_stbi_load",
+   "variants": "all builds"
+  },
+  "concurrentqueue": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "moodycamel",
+   "variants": "all builds"
+  },
+  "ddspp": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "ddspp::",
+   "variants": "all builds"
+  },
+  "cli11": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "CLI::",
+   "variants": "all builds"
+  },
+  "vita-toolchain": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "Sce",
+   "variants": "all builds"
+  },
+  "amd-fsr-vita": {
+   "kind": "shader",
+   "variants": "all builds"
+  },
+  "smaa": {
+   "kind": "shader",
+   "variants": "all builds"
+  },
+  "pvrtc": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "PVRTDecompress",
+   "variants": "all builds"
+  },
+  "noto-sans-jp": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "noto-sans-kr": {
+   "markerBinaries": [
+    "vita"
+   ],
+   "variants": "all builds",
+   "kind": "font"
+  },
+  "berkeley-softfloat": {
+   "markerBinaries": [
+    "vita"
+   ],
+   "variants": "all builds",
+   "kind": "library",
+   "marker": "softfloat_"
+  },
+  "vita-qt-themes": {
+   "kind": "asset",
+   "variants": "all builds"
+  },
+  "zstd-vita": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita"
+   ],
+   "marker": "ZSTD_decompress",
+   "variants": "all builds"
+  },
+  "moltenvk": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita",
+    "3ds"
+   ],
+   "marker": "MVK_spirv_cross",
+   "variants": "all builds"
+  },
+  "cereal": {
+   "kind": "library",
+   "markerBinaries": [
+    "vita",
+    "3ds"
+   ],
+   "marker": "cereal::",
+   "variants": "all builds"
+  },
+  "teakra": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "Teakra::",
+   "variants": "all builds"
+  },
+  "boost-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "boost::serialization",
+   "variants": "all builds"
+  },
+  "cryptopp": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "CryptoPP::",
+   "variants": "all builds: Open3DS/Patches/decrypted-only.patch removes key loading but keeps Crypto++ (hashing, AES for already-decrypted data)"
+  },
+  "httplib": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "httplib::",
+   "variants": "all builds"
+  },
+  "nlohmann-json": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "nlohmann",
+   "variants": "all builds"
+  },
+  "soundtouch-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "soundtouch::",
+   "variants": "all builds"
+  },
+  "faad2": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "NeAACDec",
+   "variants": "not shipped: the 3DS engine decodes AAC through the system (Open3DS/Patches/nw-system-aac.patch)"
+  },
+  "enet-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "enet_",
+   "variants": "all builds"
+  },
+  "glslang-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "glslang::",
+   "variants": "all builds"
+  },
+  "spirv-tools-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "spvtools::opt",
+   "variants": "all builds"
+  },
+  "spirv-headers-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "spvtools",
+   "variants": "all builds"
+  },
+  "sirit": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "Sirit::",
+   "variants": "all builds"
+  },
+  "vulkan-headers-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "VK_KHR_",
+   "variants": "all builds"
+  },
+  "vma-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "VmaAllocator|vmaCreateAllocator",
+   "variants": "all builds"
+  },
+  "fmt-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "fmt::v\\d",
+   "variants": "all builds"
+  },
+  "zstd-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "ZSTD_",
+   "variants": "all builds"
+  },
+  "xxhash-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "XXH",
+   "variants": "all builds"
+  },
+  "lodepng": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "lodepng",
+   "variants": "all builds"
+  },
+  "microtar": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "mtar_",
+   "variants": "all builds"
+  },
+  "nihstro": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "nihstro",
+   "variants": "all builds"
+  },
+  "dds-ktx": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "ddsktx",
+   "variants": "all builds"
+  },
+  "robin-map": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "tsl::",
+   "variants": "all builds"
+  },
+  "cityhash-3ds": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "CityHash",
+   "variants": "all builds"
+  },
+  "libretro-api": {
+   "kind": "library",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "_retro_run",
+   "variants": "all builds"
+  },
+  "3ds-emuji-sans": {
+   "kind": "font",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "built-in font",
+   "variants": "all builds"
+  },
+  "3ds-ng-word-list": {
+   "kind": "data",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "built-in list",
+   "variants": "all builds"
+  },
+  "3ds-country-list": {
+   "kind": "data",
+   "markerBinaries": [
+    "3ds"
+   ],
+   "marker": "built-in list",
+   "variants": "all builds"
+  },
+  "mbedtls": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "mbedtls_",
+   "variants": "all builds"
+  },
+  "curl-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "_curl_easy_init",
+   "variants": "all builds"
+  },
+  "bzip2-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "BZ2_bzDecompress",
+   "variants": "all builds"
+  },
+  "liblzma-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "_lzma_code",
+   "variants": "all builds"
+  },
+  "lzo": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "lzo1x",
+   "variants": "all builds"
+  },
+  "lz4-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "LZ4_",
+   "variants": "all builds"
+  },
+  "zstd-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "ZSTD_",
+   "variants": "all builds"
+  },
+  "libspng": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "spng_",
+   "variants": "all builds"
+  },
+  "xxhash-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "XXH",
+   "variants": "all builds"
+  },
+  "pugixml-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "pugi::",
+   "variants": "all builds"
+  },
+  "imgui-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "ImGui::",
+   "variants": "all builds"
+  },
+  "implot": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "ImPlot",
+   "variants": "all builds"
+  },
+  "glslang-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "glslang|TShader",
+   "variants": "all builds"
+  },
+  "spirv-cross-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "spirv_cross",
+   "variants": "all builds"
+  },
+  "fmt-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "fmt::v\\d",
+   "variants": "all builds"
+  },
+  "sfml": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "sf::",
+   "variants": "all builds"
+  },
+  "enet-gc": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "enet_",
+   "variants": "all builds"
+  },
+  "picojson": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "picojson",
+   "variants": "all builds"
+  },
+  "expr": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "expr_eval|expr_var",
+   "variants": "all builds"
+  },
+  "fatfs": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "f_mount",
+   "variants": "all builds"
+  },
+  "libiconv": {
+   "kind": "library",
+   "markerBinaries": [
+    "gc"
+   ],
+   "marker": "libiconv",
+   "variants": "all builds"
+  },
+  "droid-sans": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "vera-mono": {
+   "kind": "font",
+   "variants": "all builds"
+  },
+  "gecko-codehandler": {
+   "kind": "data",
+   "variants": "builds with --gamecube on"
+  },
+  "wiiu-cemu": {
+   "kind": "engine",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "_wiiuc_create"
+  },
+  "sameboy": {
+   "kind": "engine",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "GB_init",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "skyemu": {
+   "kind": "engine",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "NWSky|gba_bios_bin",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "ares": {
+   "kind": "engine",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ares::|nall::",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "n64-sse2neon": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ares::Nintendo64::RSP",
+   "variants": "every build with the Nintendo 64 core (NW_NATIVE_N64), the store build included"
+  },
+  "n64-parallel-rdp": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "RDP::CommandProcessor",
+   "variants": "every build with the Nintendo 64 core (NW_NATIVE_N64), the store build included"
+  },
+  "n64-volk": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "nw_n64_vkGetInstanceProcAddr",
+   "variants": "every build with the Nintendo 64 core (NW_NATIVE_N64), the store build included"
+  },
+  "n64-vulkan-headers": {
+   "kind": "library",
+   "markerBinaries": [],
+   "marker": "",
+   "variants": "every build with the Nintendo 64 core (NW_NATIVE_N64), the store build included"
+  },
+  "ps1-boot-brand": {
+   "kind": "own",
+   "variants": "official builds with the branded OpenBIOS image; never in the source export"
+  },
+  "sameboy-bootroms": {
+   "kind": "data",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "cult-of-gba-bios": {
+   "kind": "data",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "gba_bios_bin|NWSky",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "drastic-bios": {
+   "kind": "data",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "drastic|NWSky",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "nds-rom-database": {
+   "kind": "data",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "ymfm": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "ymfm",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "qon": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "qon|qoi",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "xxhash-retro": {
+   "kind": "library",
+   "markerBinaries": [
+    "app"
+   ],
+   "marker": "XXH",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "snes-ipl": {
+   "kind": "data",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "snes-boards": {
+   "kind": "data",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "cbios": {
+   "kind": "data",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "openbios": {
+   "kind": "data",
+   "variants": "builds with NW_EMUJI_RETRO (default ON for unified builds)"
+  },
+  "jmdict": {
+   "kind": "data",
+   "variants": "not bundled"
+  },
+  "metal-driver": {
+   "kind": "library",
+   "variants": "device builds with the Nintendo Switch engine"
+  },
+  "spirv-cross-metal-driver": {
+   "kind": "library",
+   "variants": "device builds with the Nintendo Switch engine"
+  },
+  "vulkan-headers-metal-driver": {
+   "kind": "library",
+   "variants": "device builds with the Nintendo Switch engine"
+  },
+  "dynarmic-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "boost-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "jacinth": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "yyjson": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "lz4-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "zstd-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "opus": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "ffmpeg-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "sirit-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "spirv-headers-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "vulkan-headers-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "vma-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "bc-decoder": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "stb-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "cityhash-nx": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "renderdoc-api": {
+   "kind": "library",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "tzdata-nx": {
+   "kind": "data",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "fsr-nx": {
+   "kind": "shader",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "smaa-nx": {
+   "kind": "shader",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "sgsr-nx": {
+   "kind": "shader",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "noto-sans-jp-nx": {
+   "kind": "font",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "noto-sans-kr-nx": {
+   "kind": "font",
+   "variants": "builds with the Nintendo Switch engine (--switch on)"
+  },
+  "x360-boost": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_jump_fcontext",
+   "variants": "NWX360Core"
+  },
+  "x360-cxxopts": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "7cxxopts",
+   "variants": "NWX360Core"
+  },
+  "x360-date": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "date::year_month_day",
+   "variants": "NWX360Core"
+  },
+  "x360-imgui": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_GImGui",
+   "variants": "NWX360Core"
+  },
+  "x360-disruptor": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "disruptorplus::ring_buffer",
+   "variants": "NWX360Core"
+  },
+  "x360-ffmpeg": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_avcodec_open2",
+   "variants": "NWX360Core"
+  },
+  "x360-fmt": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "3fmt3v12",
+   "variants": "NWX360Core"
+  },
+  "x360-glslang": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "3spv7Builder",
+   "variants": "NWX360Core"
+  },
+  "x360-mspack": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "lzxd_init",
+   "variants": "NWX360Core"
+  },
+  "x360-llvm": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "llvm::BitVector",
+   "variants": "NWX360Core"
+  },
+  "x360-mbedtls": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_mbedtls_aes_init",
+   "variants": "NWX360Core"
+  },
+  "x360-metal": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "MTL::Device",
+   "variants": "NWX360Core"
+  },
+  "x360-microprofile": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "MicroProfileFlip",
+   "variants": "NWX360Core"
+  },
+  "x360-pugixml": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "4pugi",
+   "variants": "NWX360Core"
+  },
+  "x360-renderdoc": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "RenderDocAPI::CreateIfConnected",
+   "variants": "not in the Xbox 360 engine: no code of it is linked"
+  },
+  "x360-snappy": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "snappy::Uncompress",
+   "variants": "not in the Xbox 360 engine: no code of it is linked"
+  },
+  "x360-spirv": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "11spirv_cross",
+   "variants": "NWX360Core"
+  },
+  "x360-stb": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "stbi__get8",
+   "variants": "NWX360Core"
+  },
+  "x360-toml": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "4toml2v3",
+   "variants": "NWX360Core"
+  },
+  "x360-utf8": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "utf8::invalid_utf8",
+   "variants": "NWX360Core"
+  },
+  "x360-vulkan": {
+   "kind": "library",
+   "markerBinaries": [],
+   "variants": "NWX360Core"
+  },
+  "x360-xxhash": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_XXH3_64bits",
+   "variants": "NWX360Core"
+  },
+  "x360-zarchive": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "ZArchiveReader::",
+   "variants": "NWX360Core"
+  },
+  "x360-zlib": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_zng_crc32",
+   "variants": "NWX360Core"
+  },
+  "x360-zstd": {
+   "kind": "library",
+   "markerBinaries": [
+    "Frameworks/NWX360Core.framework/NWX360Core"
+   ],
+   "marker": "_ZSTD_DDict",
+   "variants": "NWX360Core"
+  },
+  "wiiu-zarchive": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "ZArchiveReader::"
+  },
+  "wiiu-zstd": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "_ZSTD_decompress"
+  },
+  "wiiu-xxhash": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "_ZSTD_XXH64"
+  },
+  "wiiu-pugixml": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "pugi::"
+  },
+  "wiiu-fmt": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "fmt::v"
+  },
+  "wiiu-glm": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "glm::"
+  },
+  "wiiu-boost": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "boost::"
+  },
+  "wiiu-metal": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "MTL::"
+  },
+  "wiiu-imgui": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "ImGui::"
+  },
+  "wiiu-stb": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "ImGui::"
+  },
+  "wiiu-md5": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "__GLOBAL__sub_I_md5"
+  },
+  "wiiu-flat": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "ska::detailv3"
+  },
+  "wiiu-robin": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "robin_hood::"
+  },
+  "wiiu-fastfloat": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "fast_float::"
+  },
+  "wiiu-g721": {
+   "kind": "library",
+   "variants": "NWWiiUCore",
+   "markerBinaries": [
+    "Frameworks/NWWiiUCore.framework/NWWiiUCore"
+   ],
+   "marker": "__GLOBAL__sub_I_g721"
+  },
+  "wiiu-khronos": {
+   "kind": "library",
+   "variants": "NWWiiUCore"
+  },
+  "wiiu-cafecn": {
+   "kind": "font",
+   "variants": "NWWiiUCore"
+  },
+  "wiiu-cafekr": {
+   "kind": "font",
+   "variants": "NWWiiUCore"
+  },
+  "wiiu-cafestd": {
+   "kind": "font",
+   "variants": "NWWiiUCore"
+  },
+  "wiiu-cafetw": {
+   "kind": "font",
+   "variants": "NWWiiUCore"
+  }
+ }
+}

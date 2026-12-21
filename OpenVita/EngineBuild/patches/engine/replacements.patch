@@ -1,0 +1,1946 @@
+diff --git a/vita3k/CMakeLists.txt b/vita3k/CMakeLists.txt
+index a8a1f71206..25a6dd3785 100644
+--- a/vita3k/CMakeLists.txt
++++ b/vita3k/CMakeLists.txt
+@@ -143,7 +143,6 @@ add_subdirectory(module)
+ add_subdirectory(modules)
+ add_subdirectory(motion)
+ add_subdirectory(nids)
+-add_subdirectory(overlay)
+ add_subdirectory(regmgr)
+ add_subdirectory(renderer)
+ add_subdirectory(rtc)
+diff --git a/vita3k/app/src/app_init.cpp b/vita3k/app/src/app_init.cpp
+index 4fd2d77340..ac3257f78d 100644
+--- a/vita3k/app/src/app_init.cpp
++++ b/vita3k/app/src/app_init.cpp
+@@ -45,9 +45,6 @@
+ #include <np/functions.h>
+ #include <np/state.h>
+ #include <np/trophy/context.h>
+-#include <overlay/display_manager.h>
+-#include <overlay/input.h>
+-#include <overlay/trophy_notification.h>
+ #include <packages/sfo.h>
+ #include <regmgr/state.h>
+ #include <renderer/functions.h>
+@@ -81,92 +78,6 @@
+ 
+ namespace app {
+ 
+-static float sdl_axis_to_float(int16_t axis, float mult) {
+-    const float unsigned_axis = static_cast<float>(axis - INT16_MIN);
+-    const float f = unsigned_axis / static_cast<float>(UINT16_MAX);
+-    return std::clamp(((f * 2.0f) - 1.0f) * mult, -1.0f, 1.0f);
+-}
+-
+-static overlay::button_states poll_overlay_input(EmuEnvState &emuenv) {
+-    overlay::button_states states{};
+-    uint32_t buttons = 0;
+-    float axes[4] = {};
+-
+-    std::lock_guard<std::mutex> lock(emuenv.ctrl.mutex);
+-
+-    auto &kb = emuenv.ctrl.keyboard_state;
+-    buttons |= kb.buttons_ext;
+-    axes[0] += kb.axes[0];
+-    axes[1] += kb.axes[1];
+-    axes[2] += kb.axes[2];
+-    axes[3] += kb.axes[3];
+-
+-    for (const auto &[_, controller] : emuenv.ctrl.controllers) {
+-        SDL_Gamepad *gp = controller.controller.get();
+-        for (const auto &binding : get_controller_bindings_ext(emuenv)) {
+-            if (SDL_GetGamepadButton(gp, binding.controller))
+-                buttons |= binding.button;
+-        }
+-
+-        const auto &axis_binds = emuenv.cfg.controller_axis_binds;
+-        if (axis_binds.size() > 5) {
+-            if (SDL_GetGamepadAxis(gp, static_cast<SDL_GamepadAxis>(axis_binds[4])) > 0x3FFF)
+-                buttons |= SCE_CTRL_L2;
+-            if (SDL_GetGamepadAxis(gp, static_cast<SDL_GamepadAxis>(axis_binds[5])) > 0x3FFF)
+-                buttons |= SCE_CTRL_R2;
+-        }
+-
+-        if (axis_binds.size() > 3) {
+-            const float mult = emuenv.cfg.controller_analog_multiplier;
+-            axes[0] += sdl_axis_to_float(SDL_GetGamepadAxis(gp, static_cast<SDL_GamepadAxis>(axis_binds[0])), mult);
+-            axes[1] += sdl_axis_to_float(SDL_GetGamepadAxis(gp, static_cast<SDL_GamepadAxis>(axis_binds[1])), mult);
+-            axes[2] += sdl_axis_to_float(SDL_GetGamepadAxis(gp, static_cast<SDL_GamepadAxis>(axis_binds[2])), mult);
+-            axes[3] += sdl_axis_to_float(SDL_GetGamepadAxis(gp, static_cast<SDL_GamepadAxis>(axis_binds[3])), mult);
+-        }
+-    }
+-
+-    auto set = [&](uint32_t mask, overlay::pad_button btn) {
+-        if (buttons & mask)
+-            states[static_cast<size_t>(btn)] = true;
+-    };
+-    set(SCE_CTRL_UP, overlay::pad_button::dpad_up);
+-    set(SCE_CTRL_DOWN, overlay::pad_button::dpad_down);
+-    set(SCE_CTRL_LEFT, overlay::pad_button::dpad_left);
+-    set(SCE_CTRL_RIGHT, overlay::pad_button::dpad_right);
+-    set(SCE_CTRL_TRIANGLE, overlay::pad_button::triangle);
+-    set(SCE_CTRL_CIRCLE, overlay::pad_button::circle);
+-    set(SCE_CTRL_CROSS, overlay::pad_button::cross);
+-    set(SCE_CTRL_SQUARE, overlay::pad_button::square);
+-    set(SCE_CTRL_START, overlay::pad_button::start);
+-    set(SCE_CTRL_SELECT, overlay::pad_button::select);
+-    set(SCE_CTRL_L1, overlay::pad_button::L1);
+-    set(SCE_CTRL_R1, overlay::pad_button::R1);
+-    set(SCE_CTRL_L2, overlay::pad_button::L2);
+-    set(SCE_CTRL_R2, overlay::pad_button::R2);
+-    set(SCE_CTRL_L3, overlay::pad_button::L3);
+-    set(SCE_CTRL_R3, overlay::pad_button::R3);
+-
+-    constexpr float threshold = 0.5f;
+-    if (axes[0] < -threshold)
+-        states[static_cast<size_t>(overlay::pad_button::ls_left)] = true;
+-    if (axes[0] > threshold)
+-        states[static_cast<size_t>(overlay::pad_button::ls_right)] = true;
+-    if (axes[1] < -threshold)
+-        states[static_cast<size_t>(overlay::pad_button::ls_up)] = true;
+-    if (axes[1] > threshold)
+-        states[static_cast<size_t>(overlay::pad_button::ls_down)] = true;
+-    if (axes[2] < -threshold)
+-        states[static_cast<size_t>(overlay::pad_button::rs_left)] = true;
+-    if (axes[2] > threshold)
+-        states[static_cast<size_t>(overlay::pad_button::rs_right)] = true;
+-    if (axes[3] < -threshold)
+-        states[static_cast<size_t>(overlay::pad_button::rs_up)] = true;
+-    if (axes[3] > threshold)
+-        states[static_cast<size_t>(overlay::pad_button::rs_down)] = true;
+-
+-    return states;
+-}
+-
+ static void set_backend_renderer(EmuEnvState &emuenv, const std::string &backend_renderer) {
+ #ifndef __APPLE__
+     emuenv.backend_renderer = (string_utils::toupper(backend_renderer) == "OPENGL")
+@@ -493,7 +404,6 @@ void shutdown_app_runtime(EmuEnvState &state) {
+     gxm::destroy_all_contexts(state, true);
+     gxm::destroy_all_render_targets(state, true);
+     state.gxm.deinit();
+-    state.overlay_manager.reset();
+ 
+     state.display.deinit(state.kernel);
+ 
+@@ -611,13 +521,6 @@ void apply_renderer_config(EmuEnvState &emuenv) {
+ #endif
+     emuenv.display.fps_hack = cc.fps_hack;
+ 
+-    if (!emuenv.overlay_manager)
+-        emuenv.overlay_manager = std::make_unique<overlay::display_manager>();
+-    r.overlay_manager = emuenv.overlay_manager.get();
+-    emuenv.overlay_manager->set_flip_request_callback([&r]() {
+-        r.async_flip_requested.store(true, std::memory_order_relaxed);
+-        nwvita::official::native_queue_wake(r);
+-    });
+     r.common_dialog = &emuenv.common_dialog;
+     r.sys_date_format = cc.sys_date_format;
+     r.sys_lang = cc.sys_lang;
+@@ -625,58 +528,6 @@ void apply_renderer_config(EmuEnvState &emuenv) {
+ 
+     r.show_compile_shaders = emuenv.cfg.show_compile_shaders;
+     app::sync_perf_overlay_config(emuenv);
+-
+-    // overlay input callbacks
+-    emuenv.overlay_manager->set_input_callbacks(
+-        [&emuenv]() -> overlay::button_states {
+-            return poll_overlay_input(emuenv);
+-        },
+-        [&emuenv](bool intercepted) {
+-            auto &ctrl = emuenv.ctrl;
+-            if (intercepted) {
+-                ctrl.overlay_input_intercepted.store(true, std::memory_order_relaxed);
+-            } else {
+-                ctrl.overlay_input_intercepted.store(false, std::memory_order_relaxed);
+-            }
+-        },
+-        [&emuenv]() -> overlay::overlay_touch_state {
+-            auto &mouse = emuenv.ctrl.overlay_mouse;
+-            overlay::overlay_touch_state state;
+-            state.x = mouse.x.load(std::memory_order_relaxed);
+-            state.y = mouse.y.load(std::memory_order_relaxed);
+-            state.pressed = mouse.pressed.load(std::memory_order_relaxed);
+-            return state;
+-        });
+-
+-    emuenv.np.trophy_state.add_trophy_unlock_callback([&emuenv](NpTrophyUnlockCallbackData &data) {
+-        if (!emuenv.overlay_manager)
+-            return;
+-        auto notif = emuenv.overlay_manager->get<overlay::trophy_notification>();
+-        if (!notif)
+-            notif = emuenv.overlay_manager->create<overlay::trophy_notification>();
+-
+-        std::vector<uint8_t> grade_icon_buf;
+-        const char *grade_name = nullptr;
+-        switch (data.trophy_kind) {
+-        case np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_PLATINUM: grade_name = "platinum"; break;
+-        case np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_GOLD: grade_name = "gold"; break;
+-        case np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_SILVER: grade_name = "silver"; break;
+-        case np::trophy::SceNpTrophyGrade::SCE_NP_TROPHY_GRADE_BRONZE: grade_name = "bronze"; break;
+-        default: break;
+-        }
+-        if (grade_name) {
+-            const auto icon_path = emuenv.static_assets_path / "icons" / (std::string(grade_name) + ".png");
+-            std::ifstream file(icon_path.c_str(), std::ios::binary | std::ios::ate);
+-            if (file) {
+-                const auto size = file.tellg();
+-                file.seekg(0);
+-                grade_icon_buf.resize(static_cast<size_t>(size));
+-                file.read(reinterpret_cast<char *>(grade_icon_buf.data()), size);
+-            }
+-        }
+-
+-        notif->enqueue(data.trophy_name, data.icon_buf, grade_icon_buf);
+-    });
+ }
+ 
+ void apply_runtime_settings(EmuEnvState &emuenv) {
+diff --git a/vita3k/emuenv/CMakeLists.txt b/vita3k/emuenv/CMakeLists.txt
+index f80f5527eb..6dee96511b 100644
+--- a/vita3k/emuenv/CMakeLists.txt
++++ b/vita3k/emuenv/CMakeLists.txt
+@@ -5,4 +5,4 @@ add_library(
+ 
+ target_include_directories(emuenv INTERFACE include)
+ target_link_libraries(emuenv PUBLIC mem)
+-target_link_libraries(emuenv PRIVATE app audio camera cheat compat config ctrl dialog display ime io kernel motion net ngs nids np overlay regmgr renderer touch gdbstub packages http)
++target_link_libraries(emuenv PRIVATE app audio camera cheat compat config ctrl dialog display ime io kernel motion net ngs nids np regmgr renderer touch gdbstub packages http)
+diff --git a/vita3k/emuenv/include/emuenv/state.h b/vita3k/emuenv/include/emuenv/state.h
+index 4bec29503a..752c9ceed8 100644
+--- a/vita3k/emuenv/include/emuenv/state.h
++++ b/vita3k/emuenv/include/emuenv/state.h
+@@ -68,10 +68,6 @@ struct GDBState;
+ struct HTTPState;
+ struct CameraState;
+ 
+-namespace overlay {
+-class display_manager;
+-}
+-
+ using SceFloat = float;
+ struct FVector2 {
+     SceFloat x;
+@@ -185,8 +181,6 @@ public:
+     int max_font_level = 0;
+     int current_font_level = 0;
+ 
+-    std::unique_ptr<overlay::display_manager> overlay_manager;
+-
+     void post_app_launch_request(AppLaunchRequest request) {
+         std::scoped_lock lock(_launch_request_mutex);
+         _pending_launch_request = std::move(request);
+diff --git a/vita3k/emuenv/src/emuenv.cpp b/vita3k/emuenv/src/emuenv.cpp
+index ba4ce91545..296e2a5805 100644
+--- a/vita3k/emuenv/src/emuenv.cpp
++++ b/vita3k/emuenv/src/emuenv.cpp
+@@ -36,7 +36,6 @@
+ #include <ngs/state.h>
+ #include <nids/types.h>
+ #include <np/state.h>
+-#include <overlay/display_manager.h>
+ #include <packages/license.h>
+ #include <packages/sfo.h>
+ #include <regmgr/state.h>
+diff --git a/vita3k/gdbstub/CMakeLists.txt b/vita3k/gdbstub/CMakeLists.txt
+index 26c6c7c5af..962c028f3b 100644
+--- a/vita3k/gdbstub/CMakeLists.txt
++++ b/vita3k/gdbstub/CMakeLists.txt
+@@ -3,7 +3,7 @@ add_library(
+     STATIC
+     include/gdbstub/functions.h
+     include/gdbstub/state.h
+-    src/gdb.cpp
++    src/gdb_disabled.cpp
+ )
+ 
+ target_include_directories(gdbstub PUBLIC include)
+diff --git a/vita3k/gdbstub/src/gdb_disabled.cpp b/vita3k/gdbstub/src/gdb_disabled.cpp
+new file mode 100644
+index 0000000000..709a79680d
+--- /dev/null
++++ b/vita3k/gdbstub/src/gdb_disabled.cpp
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <cstdint>
++
++#include <gdbstub/functions.h>
++#include <util/log.h>
++
++void server_open(EmuEnvState &state) {
++    LOG_WARN("The GDB server is not part of this build");
++}
++
++void server_close(EmuEnvState &state) {
++}
++
++void add_breakpoint(EmuEnvState &state, uint32_t address) {
++}
++
++void remove_breakpoint(EmuEnvState &state, uint32_t address) {
++}
+diff --git a/vita3k/kernel/include/kernel/object_store.h b/vita3k/kernel/include/kernel/object_store.h
+new file mode 100644
+index 0000000000..68ee20405e
+--- /dev/null
++++ b/vita3k/kernel/include/kernel/object_store.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <cassert>
++#include <memory>
++#include <mutex>
++#include <typeindex>
++#include <unordered_map>
++#include <utility>
++
++class ObjectStore {
++public:
++    template <typename T, typename... Args>
++    bool create(Args &&...args) {
++        std::lock_guard<std::mutex> guard(lock);
++        instances.try_emplace(key<T>(), std::make_shared<T>(std::forward<Args>(args)...));
++        return true;
++    }
++
++    template <typename T>
++    T *get() {
++        T *instance = find<T>();
++        assert(instance);
++        return instance;
++    }
++
++    template <typename T>
++    T *find() {
++        std::lock_guard<std::mutex> guard(lock);
++        const auto entry = instances.find(key<T>());
++        return entry == instances.end() ? nullptr : static_cast<T *>(entry->second.get());
++    }
++
++    template <typename T>
++    void erase() {
++        std::lock_guard<std::mutex> guard(lock);
++        instances.erase(key<T>());
++    }
++
++    void clear() {
++        std::lock_guard<std::mutex> guard(lock);
++        instances.clear();
++    }
++
++private:
++    template <typename T>
++    static std::type_index key() {
++        return std::type_index(typeid(T));
++    }
++
++    std::mutex lock;
++    std::unordered_map<std::type_index, std::shared_ptr<void>> instances;
++};
+diff --git a/vita3k/motion/include/motion/motion_input.h b/vita3k/motion/include/motion/motion_input.h
+new file mode 100644
+index 0000000000..a6c71002f9
+--- /dev/null
++++ b/vita3k/motion/include/motion/motion_input.h
+@@ -0,0 +1,92 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "util/quaternion.h"
++#include "util/types.h"
++#include "util/vector_math.h"
++
++class MotionInput {
++public:
++    static constexpr float GyroMaxValue = 5.0f;
++    static constexpr float AccelMaxValue = 7.0f;
++
++    explicit MotionInput();
++
++    MotionInput(const MotionInput &) = default;
++    MotionInput &operator=(const MotionInput &) = default;
++
++    MotionInput(MotionInput &&) = default;
++    MotionInput &operator=(MotionInput &&) = default;
++
++    void SetPID(SceFloat new_kp, SceFloat new_ki, SceFloat new_kd);
++    void SetAcceleration(const Util::Vec3f &acceleration);
++    void SetGyroscope(const Util::Vec3f &gyroscope);
++    void SetQuaternion(const Util::Quaternion<SceFloat> &quaternion);
++    void SetDeadband(SceFloat threshold);
++    void SetAngleThreshold(SceFloat threshold);
++    void RotateYaw(SceFloat radians);
++
++    void EnableGyroBias(bool enable);
++    void EnableTiltCorrection(bool enable);
++    void EnableDeadband(bool enable);
++    void EnableReset(bool reset);
++    void ResetRotations();
++    void ResetQuaternion();
++
++    void UpdateRotation(SceULong64 elapsed_time);
++    void UpdateOrientation(SceULong64 elapsed_time);
++    void UpdateBasicOrientation();
++
++    [[nodiscard]] Util::Quaternion<SceFloat> GetOrientation() const;
++    [[nodiscard]] Util::Vec3f GetAcceleration() const;
++    [[nodiscard]] Util::Vec3f GetGyroscope() const;
++    [[nodiscard]] Util::Vec3f GetRotations() const;
++    [[nodiscard]] SceFVector3 GetBasicOrientation() const;
++    [[nodiscard]] SceFloat GetAngleThreshold() const;
++
++    [[nodiscard]] bool IsMoving(SceFloat sensitivity) const;
++    [[nodiscard]] bool IsCalibrated(SceFloat sensitivity) const;
++    SceBool IsGyroBiasEnabled() const;
++    SceBool IsTiltCorrectionEnabled() const;
++    SceBool IsDeadbandEnabled() const;
++
++private:
++    void LevelFromAccelerometer();
++    void UpdateGyroBias(SceFloat dt);
++    void ApplyGyroscopeFilters();
++    [[nodiscard]] Util::Vec3f PredictedGravity() const;
++    [[nodiscard]] SceFloat AccelerometerWeight() const;
++
++    SceFloat kp = 1.0f;
++    SceFloat ki = 0.02f;
++    SceFloat kd = 0.0f;
++
++    Util::Quaternion<SceFloat> orientation = Util::Quaternion<SceFloat>::Identity();
++    bool level_pending = true;
++
++    Util::Vec3f gravity_error{};
++    Util::Vec3f gravity_error_integral{};
++    Util::Vec3f gravity_error_rate{};
++
++    Util::Vec3f accel{};
++    Util::Vec3f previous_accel{};
++    Util::Vec3f gyro_raw{};
++    bool has_accel = false;
++    bool has_gyro = false;
++
++    Util::Vec3f gyro{};
++    Util::Vec3f gyro_bias{};
++    SceFloat gyro_deadband = 0.002f;
++
++    Util::Vec3f rotations{};
++
++    SceFloat angle_threshold = 20.0f;
++    SceFVector3 basic_orientation = {};
++
++    bool reset_enabled = true;
++    bool bias_enabled = true;
++    bool deadband_enabled = true;
++    bool tilt_correction_enabled = true;
++};
+diff --git a/vita3k/motion/src/motion_input.cpp b/vita3k/motion/src/motion_input.cpp
+new file mode 100644
+index 0000000000..76944eb724
+--- /dev/null
++++ b/vita3k/motion/src/motion_input.cpp
+@@ -0,0 +1,300 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "motion/motion_input.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++namespace {
++
++using Util::Quaternion;
++using Util::Vec3f;
++
++constexpr SceFloat two_pi = 2.0f * std::numbers::pi_v<SceFloat>;
++
++constexpr Vec3f world_up{ 0.0f, 1.0f, 0.0f };
++constexpr Vec3f world_down{ 0.0f, -1.0f, 0.0f };
++
++constexpr SceFloat max_step_seconds = 0.25f;
++
++constexpr SceFloat gravity_tolerance = 0.25f;
++
++constexpr SceFloat max_error_integral = 0.2f;
++
++constexpr SceFloat still_rate = 0.01f;
++constexpr SceFloat still_accel = 0.05f;
++constexpr SceFloat still_jitter = 0.01f;
++constexpr SceFloat bias_time_constant = 3.0f;
++constexpr SceFloat max_bias = 0.02f;
++
++bool finite(const Vec3f &v) {
++    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
++}
++
++bool finite(const Quaternion<SceFloat> &q) {
++    return finite(q.xyz) && std::isfinite(q.w);
++}
++
++Vec3f clamp_components(const Vec3f &v, SceFloat limit) {
++    return { std::clamp(v.x, -limit, limit), std::clamp(v.y, -limit, limit), std::clamp(v.z, -limit, limit) };
++}
++
++Vec3f clamp_length(const Vec3f &v, SceFloat limit) {
++    const SceFloat length = v.Length();
++    return length > limit ? v * (limit / length) : v;
++}
++
++Quaternion<SceFloat> rotation_between(const Vec3f &from, const Vec3f &to) {
++    const SceFloat cosine = Util::Dot(from, to);
++    if (cosine < -0.9999f) {
++        Vec3f axis = Util::Cross(from, Vec3f{ 1.0f, 0.0f, 0.0f });
++        if (axis.Length2() < 1e-6f)
++            axis = Util::Cross(from, Vec3f{ 0.0f, 1.0f, 0.0f });
++        return { axis.Normalized(), 0.0f };
++    }
++    return Quaternion<SceFloat>{ Util::Cross(from, to), 1.0f + cosine }.Normalized();
++}
++
++Quaternion<SceFloat> to_stored(const Quaternion<SceFloat> &q) {
++    return { { q.xyz.z, -q.xyz.x, -q.w }, -q.xyz.y };
++}
++
++Quaternion<SceFloat> from_stored(const Quaternion<SceFloat> &s) {
++    return { { -s.xyz.y, -s.w, s.xyz.x }, -s.xyz.z };
++}
++
++void rotate_body(Quaternion<SceFloat> &q, const Vec3f &rate, SceFloat dt) {
++    const SceFloat angle = rate.Length() * dt;
++    if (angle > 0.0f)
++        q = (q * Util::MakeQuaternion(rate, angle)).Normalized();
++}
++
++}
++
++MotionInput::MotionInput() = default;
++
++void MotionInput::SetPID(SceFloat new_kp, SceFloat new_ki, SceFloat new_kd) {
++    kp = new_kp;
++    ki = new_ki;
++    kd = new_kd;
++}
++
++void MotionInput::SetAcceleration(const Util::Vec3f &acceleration) {
++    if (!finite(acceleration))
++        return;
++    const Vec3f clamped = clamp_components(acceleration, AccelMaxValue);
++    previous_accel = has_accel ? accel : clamped;
++    accel = clamped;
++    has_accel = true;
++}
++
++void MotionInput::SetGyroscope(const Util::Vec3f &gyroscope) {
++    if (!finite(gyroscope))
++        return;
++    gyro_raw = clamp_components(gyroscope, GyroMaxValue);
++    has_gyro = true;
++    ApplyGyroscopeFilters();
++}
++
++void MotionInput::ApplyGyroscopeFilters() {
++    Vec3f rate = bias_enabled ? gyro_raw - gyro_bias : gyro_raw;
++    if (deadband_enabled && rate.Length() < gyro_deadband)
++        rate = {};
++    gyro = rate;
++}
++
++void MotionInput::SetQuaternion(const Util::Quaternion<SceFloat> &quaternion) {
++    const Quaternion<SceFloat> q = from_stored(quaternion);
++    if (!finite(q) || !(q.Length2() > 0.0f))
++        return;
++    orientation = q.Normalized();
++    level_pending = false;
++}
++
++void MotionInput::SetDeadband(SceFloat threshold) {
++    if (std::isfinite(threshold))
++        gyro_deadband = std::max(threshold, 0.0f);
++    ApplyGyroscopeFilters();
++}
++
++void MotionInput::SetAngleThreshold(SceFloat threshold) {
++    if (std::isfinite(threshold))
++        angle_threshold = std::clamp(threshold, 0.0f, 45.0f);
++}
++
++void MotionInput::RotateYaw(SceFloat radians) {
++    if (!std::isfinite(radians))
++        return;
++    orientation = (Util::MakeQuaternion(world_up, radians) * orientation).Normalized();
++}
++
++void MotionInput::EnableGyroBias(bool enable) {
++    bias_enabled = enable;
++    ApplyGyroscopeFilters();
++}
++
++void MotionInput::EnableTiltCorrection(bool enable) {
++    tilt_correction_enabled = enable;
++    gravity_error_integral = {};
++}
++
++void MotionInput::EnableDeadband(bool enable) {
++    deadband_enabled = enable;
++    ApplyGyroscopeFilters();
++}
++
++void MotionInput::EnableReset(bool reset) {
++    reset_enabled = reset;
++}
++
++void MotionInput::ResetRotations() {
++    rotations = {};
++}
++
++void MotionInput::ResetQuaternion() {
++    orientation = Quaternion<SceFloat>::Identity();
++    gravity_error = {};
++    gravity_error_integral = {};
++    gravity_error_rate = {};
++    level_pending = true;
++}
++
++void MotionInput::UpdateRotation(SceULong64 elapsed_time) {
++    const SceFloat dt = std::min(static_cast<SceFloat>(elapsed_time) * 1e-6f, max_step_seconds);
++    rotations += gyro * dt;
++}
++
++Util::Vec3f MotionInput::PredictedGravity() const {
++    return Util::QuaternionRotate(orientation.Conjugate(), world_down);
++}
++
++SceFloat MotionInput::AccelerometerWeight() const {
++    if (!has_accel)
++        return 0.0f;
++    const SceFloat deviation = std::abs(accel.Length() - 1.0f);
++    return std::clamp(1.0f - deviation / gravity_tolerance, 0.0f, 1.0f);
++}
++
++void MotionInput::LevelFromAccelerometer() {
++    const Vec3f measured = accel.Normalized();
++    orientation = (orientation * rotation_between(measured, PredictedGravity())).Normalized();
++    gravity_error = {};
++    gravity_error_integral = {};
++    gravity_error_rate = {};
++}
++
++void MotionInput::UpdateGyroBias(SceFloat dt) {
++    if (!bias_enabled || !has_accel || !has_gyro)
++        return;
++    const bool still = (gyro_raw - gyro_bias).Length() < still_rate
++        && std::abs(accel.Length() - 1.0f) < still_accel
++        && (accel - previous_accel).Length() < still_jitter;
++    if (!still)
++        return;
++    const SceFloat blend = std::min(dt / bias_time_constant, 1.0f);
++    gyro_bias = clamp_length(gyro_bias + (gyro_raw - gyro_bias) * blend, max_bias);
++    ApplyGyroscopeFilters();
++}
++
++void MotionInput::UpdateOrientation(SceULong64 elapsed_time) {
++    if (reset_enabled && !finite(orientation))
++        ResetQuaternion();
++
++    const SceFloat weight = AccelerometerWeight();
++    if (level_pending && weight > 0.5f) {
++        LevelFromAccelerometer();
++        level_pending = false;
++    }
++
++    const SceFloat dt = std::min(static_cast<SceFloat>(elapsed_time) * 1e-6f, max_step_seconds);
++    if (!(dt > 0.0f))
++        return;
++
++    if (!has_gyro) {
++        if (weight > 0.0f)
++            LevelFromAccelerometer();
++        return;
++    }
++
++    UpdateGyroBias(dt);
++
++    rotate_body(orientation, gyro * two_pi, dt);
++
++    if (tilt_correction_enabled && weight > 0.0f) {
++        const Vec3f error = Util::Cross(accel.Normalized(), PredictedGravity()) * weight;
++        gravity_error_rate = (error - gravity_error) / dt;
++        gravity_error = error;
++        gravity_error_integral = clamp_length(gravity_error_integral + error * (ki * dt), max_error_integral);
++        rotate_body(orientation, error * kp + gravity_error_integral + gravity_error_rate * kd, dt);
++    }
++
++    if (reset_enabled && !finite(orientation))
++        ResetQuaternion();
++}
++
++void MotionInput::UpdateBasicOrientation() {
++    if (level_pending)
++        return;
++    const Vec3f up = Util::QuaternionRotate(orientation.Conjugate(), world_up);
++
++    int axis = 0;
++    for (int i = 1; i < 3; ++i)
++        if (std::abs(up[i]) > std::abs(up[axis]))
++            axis = i;
++    Vec3f candidate{};
++    candidate[axis] = up[axis] < 0.0f ? -1.0f : 1.0f;
++
++    const Vec3f current{ basic_orientation.x, basic_orientation.y, basic_orientation.z };
++    if (candidate == current)
++        return;
++
++    const SceFloat limit = (45.0f - angle_threshold) * std::numbers::pi_v<SceFloat> / 180.0f;
++    if (current.Length2() == 0.0f || Util::Dot(up.Normalized(), candidate) > std::cos(limit))
++        basic_orientation = { candidate.x, candidate.y, candidate.z };
++}
++
++SceFVector3 MotionInput::GetBasicOrientation() const {
++    return basic_orientation;
++}
++
++Util::Quaternion<SceFloat> MotionInput::GetOrientation() const {
++    return to_stored(orientation);
++}
++
++Util::Vec3f MotionInput::GetAcceleration() const {
++    return accel;
++}
++
++Util::Vec3f MotionInput::GetGyroscope() const {
++    return gyro;
++}
++
++Util::Vec3f MotionInput::GetRotations() const {
++    return rotations;
++}
++
++SceFloat MotionInput::GetAngleThreshold() const {
++    return angle_threshold;
++}
++
++bool MotionInput::IsMoving(SceFloat sensitivity) const {
++    return gyro.Length() > sensitivity || (has_accel && std::abs(accel.Length() - 1.0f) > sensitivity);
++}
++
++bool MotionInput::IsCalibrated(SceFloat sensitivity) const {
++    return !level_pending && gravity_error.Length() < sensitivity;
++}
++
++SceBool MotionInput::IsGyroBiasEnabled() const {
++    return bias_enabled;
++}
++
++SceBool MotionInput::IsTiltCorrectionEnabled() const {
++    return tilt_correction_enabled;
++}
++
++SceBool MotionInput::IsDeadbandEnabled() const {
++    return deadband_enabled;
++}
+diff --git a/vita3k/renderer/CMakeLists.txt b/vita3k/renderer/CMakeLists.txt
+index 9181375714..1e3d587601 100644
+--- a/vita3k/renderer/CMakeLists.txt
++++ b/vita3k/renderer/CMakeLists.txt
+@@ -1,21 +1,6 @@
+ add_library(
+ 	renderer
+ 	STATIC
+-	src/gl/attribute_formats.cpp
+-	src/gl/color_formats.cpp
+-	src/gl/compile_program.cpp
+-	src/gl/draw.cpp
+-	src/gl/fence.cpp
+-	src/gl/renderer.cpp
+-	src/gl/ring_buffer.cpp
+-	src/gl/overlay_renderer.cpp
+-	src/gl/screen_render.cpp
+-	src/gl/surface_cache.cpp
+-	src/gl/sync_state.cpp
+-	src/gl/texture_formats.cpp
+-	src/gl/texture.cpp
+-	src/gl/uniforms.cpp
+-
+ 	src/vulkan/allocator.cpp
+ 	src/vulkan/context.cpp
+ 	src/vulkan/creation.cpp
+@@ -23,7 +8,6 @@ add_library(
+ 	src/vulkan/pipeline_cache.cpp
+ 	src/vulkan/renderer.cpp
+ 	src/vulkan/scene.cpp
+-	src/vulkan/overlay_renderer.cpp
+ 	src/vulkan/screen_filters.cpp
+ 	src/vulkan/screen_renderer.cpp
+ 	src/vulkan/surface_cache.cpp
+@@ -48,7 +32,7 @@ add_library(
+ )
+ 
+ target_include_directories(renderer PUBLIC include)
+-target_link_libraries(renderer PUBLIC display mem stb shader glutil threads config util vkutil overlay)
++target_link_libraries(renderer PUBLIC display mem stb shader threads config util vkutil)
+ target_link_libraries(renderer PRIVATE dialog ddspp SDL3::SDL3 stb ffmpeg xxHash::xxhash concurrentqueue)
+ 
+ if(ANDROID)
+diff --git a/vita3k/renderer/include/renderer/state.h b/vita3k/renderer/include/renderer/state.h
+index 882e2ce266..57a9072931 100644
+--- a/vita3k/renderer/include/renderer/state.h
++++ b/vita3k/renderer/include/renderer/state.h
+@@ -40,10 +40,6 @@ struct DisplayState;
+ struct GxmState;
+ struct Config;
+ 
+-namespace overlay {
+-class display_manager;
+-}
+-
+ namespace app {
+ class AppSessionController;
+ }
+@@ -121,7 +117,7 @@ struct State {
+     int last_scene_id = 0;
+ 
+     // on Vulkan, this is actually the number of pipelines compiled
+-    uint32_t shaders_count_compiled = 0;
++    std::atomic<uint32_t> shaders_count_compiled{ 0 };
+     uint32_t programs_count_pre_compiled = 0;
+ 
+     std::atomic<bool> should_display{false};
+@@ -147,17 +143,11 @@ struct State {
+     bool is_adreno_stock = false;
+     bool is_adreno_turnip = false;
+ 
+-    // Non-owning pointer to the overlay display manager
+-    overlay::display_manager *overlay_manager = nullptr;
+     bool show_compile_shaders = true;
+ 
+-    uint32_t m_shaders_compiled_count = 0;
+-    std::chrono::steady_clock::time_point m_shaders_compiled_time{};
+-
+     std::atomic<bool> paused{ false };
+     std::optional<std::reference_wrapper<app::AppSessionController>> app_session_controller;
+ 
+-    // Non-owning pointer to dialog state for native common dialog overlays.
+     DialogState *common_dialog = nullptr;
+     int sys_date_format = 0;
+     int sys_lang = 0;
+@@ -165,9 +155,6 @@ struct State {
+ 
+     PerformanceOverlayState perf_overlay;
+ 
+-    void update_overlays();
+-    void init_overlay_font_dirs();
+-
+     virtual bool init() = 0;
+     virtual void cleanup() {};
+     virtual void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) = 0;
+diff --git a/vita3k/renderer/include/renderer/vulkan/state.h b/vita3k/renderer/include/renderer/vulkan/state.h
+index e91d602124..7f97e9c793 100644
+--- a/vita3k/renderer/include/renderer/vulkan/state.h
++++ b/vita3k/renderer/include/renderer/vulkan/state.h
+@@ -20,7 +20,6 @@
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+ 
+-#include <renderer/vulkan/overlay_renderer.h>
+ #include <renderer/vulkan/pipeline_cache.h>
+ #include <renderer/vulkan/screen_renderer.h>
+ #include <renderer/vulkan/surface_cache.h>
+@@ -64,7 +63,6 @@ struct VKState : public renderer::State {
+     vk::Device device;
+ 
+     ScreenRenderer screen_renderer;
+-    OverlayRenderer overlay_renderer;
+ 
+     // Used for memory allocation and general query later.
+     vk::PhysicalDevice physical_device;
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index b6ceb96dd3..8a5df6ac52 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -33,8 +33,6 @@
+ #include <config/state.h>
+ #include <display/state.h>
+ #include <functional>
+-#include <overlay/display_manager.h>
+-#include <overlay/shader_precompile_progress.h>
+ #include <util/log.h>
+ 
+ #include <memory>
+@@ -222,16 +220,6 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState
+     if(!graphics.enabled){state.precompile_queue.clear();state.precompile_requested=false;}
+     graphics.total=state.precompile_queue.size();
+     if (state.precompile_requested) {
+-        auto progress_overlay = (!state.frame && state.overlay_manager)
+-            ? state.overlay_manager->create<overlay::shader_precompile_progress>()
+-            : std::shared_ptr<overlay::shader_precompile_progress>();
+-
+-        if (progress_overlay && !state.precompile_bg_path.empty()) {
+-            auto bg = std::make_unique<overlay::image_info>(state.precompile_bg_path);
+-            if (bg->get_data())
+-                progress_overlay->set_background_image(std::move(bg));
+-        }
+-
+         const int total = static_cast<int>(state.precompile_queue.size());
+         state.precompile_total = total;
+ 
+@@ -244,27 +232,9 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState
+             state.precompile_shader(state.precompile_queue[i]);
+             state.precompile_progress = i + 1;
+             graphics.done.fetch_add(1,std::memory_order_relaxed);
+-
+-            if (progress_overlay) {
+-                progress_overlay->set_progress(i + 1, total);
+-                state.render_frame(display, gxm, mem);
+-                state.swap_window();
+-            }
+         }
+ 
+         state.precompile_queue.clear();
+-
+-        if (progress_overlay) {
+-            if (!state.set_current()) {
+-                state.done_current();
+-                return;
+-            }
+-            progress_overlay->set_background_only();
+-            state.render_frame(display, gxm, mem);
+-            state.swap_window();
+-        }
+-
+-
+     }
+ 
+     if(state.current_backend==Backend::Vulkan && !state.render_abort)
+@@ -273,23 +243,6 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState
+     graphics.active=false;
+     state.precompile_complete.store(true,std::memory_order_release);
+ 
+-    if (!state.precompile_requested
+-        && state.overlay_manager
+-        && !state.precompile_bg_path.empty()) {
+-        auto loading = state.overlay_manager->create<overlay::shader_precompile_progress>();
+-        if (loading) {
+-            if (!state.set_current()) {
+-                state.done_current();
+-                return;
+-            }
+-            auto bg = std::make_unique<overlay::image_info>(state.precompile_bg_path);
+-            if (bg->get_data())
+-                loading->set_background_image(std::move(bg));
+-            loading->set_background_only();
+-            state.render_frame(display, gxm, mem);
+-            state.swap_window();
+-        }
+-    }
+     while (!state.render_abort.load(std::memory_order_relaxed)) {
+         if (!nwvita::official::native_renderer_wait(state))
+             break;
+@@ -307,20 +260,6 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState
+         if (state.render_abort.load(std::memory_order_relaxed))
+             break;
+ 
+-        if (state.overlay_manager) {
+-            auto precompile = state.overlay_manager->get<overlay::shader_precompile_progress>();
+-            if (precompile) {
+-                DisplayFrameInfo peek;
+-                {
+-                    std::lock_guard<std::mutex> guard(display.display_info_mutex);
+-                    peek = display.next_rendered_frame;
+-                }
+-                if (peek.base) {
+-                    state.overlay_manager->remove<overlay::shader_precompile_progress>();
+-                }
+-            }
+-        }
+-
+         state.render_frame(display, gxm, mem);
+         state.swap_window();
+         state.async_flip_requested.store(false, std::memory_order_relaxed);
+diff --git a/vita3k/renderer/src/creation.cpp b/vita3k/renderer/src/creation.cpp
+index e54ed83851..8de78b4a3d 100644
+--- a/vita3k/renderer/src/creation.cpp
++++ b/vita3k/renderer/src/creation.cpp
+@@ -21,11 +21,10 @@
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+ 
+-#include <renderer/gl/functions.h>
+-#include <renderer/gl/state.h>
+ #include <renderer/vulkan/functions.h>
+ #include <renderer/vulkan/state.h>
+ 
++#include <config/state.h>
+ #include <gxm/functions.h>
+ #include <renderer/functions.h>
+ #include <util/align.h>
+@@ -56,11 +55,6 @@ COMMAND(handle_create_context) {
+     bool result = false;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL: {
+-        result = gl::create(*ctx);
+-        break;
+-    }
+-
+     case Backend::Vulkan: {
+         result = vulkan::create(dynamic_cast<vulkan::VKState &>(renderer), *ctx, mem);
+         break;
+@@ -104,10 +98,6 @@ COMMAND(handle_create_render_target) {
+     bool result = false;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        result = gl::create(dynamic_cast<gl::GLState &>(renderer), *render_target, *params, features);
+-        break;
+-
+     case Backend::Vulkan:
+         result = vulkan::create(dynamic_cast<vulkan::VKState &>(renderer), *render_target, *params, features);
+         break;
+@@ -136,9 +126,6 @@ COMMAND(handle_destroy_render_target) {
+     std::unique_ptr<RenderTarget> *render_target = helper.pop<std::unique_ptr<RenderTarget> *>();
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::destroy(dynamic_cast<vulkan::VKState &>(renderer), *render_target);
+         break;
+@@ -180,10 +167,6 @@ COMMAND(handle_memory_unmap) {
+ // Client
+ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProgram &program, const SceGxmBlendInfo *blend, GXPPtrMap &gxp_ptr_map) {
+     switch (state.current_backend) {
+-    case Backend::OpenGL:
+-        gl::create(fp, dynamic_cast<gl::GLState &>(state), program, blend);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::create(fp, dynamic_cast<vulkan::VKState &>(state), program, blend);
+         break;
+@@ -208,8 +191,7 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
+ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgram &program, GXPPtrMap &gxp_ptr_map, const std::vector<SceGxmVertexAttribute> &attributes) {
+     switch (state.current_backend) {
+     case Backend::OpenGL:
+-        gl::create(vp, dynamic_cast<gl::GLState &>(state), program);
+-        break;
++        return false;
+ 
+     case Backend::Vulkan:
+         vulkan::create(vp, dynamic_cast<vulkan::VKState &>(state), program);
+@@ -256,14 +238,6 @@ void destroy(SceGxmSyncObject *sync, State &state) {
+ 
+ bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, const Config &config, const Root &root_paths) {
+     switch (backend) {
+-    case Backend::OpenGL:
+-        state = std::make_unique<gl::GLState>();
+-        state->frame = &frame;
+-        state->init_paths(root_paths);
+-        if (!gl::create(state, config))
+-            return false;
+-        break;
+-
+     case Backend::Vulkan:
+         state = std::make_unique<vulkan::VKState>(config.current_config.gpu_idx);
+         state->frame = &frame;
+diff --git a/vita3k/renderer/src/renderer.cpp b/vita3k/renderer/src/renderer.cpp
+index 24a868b975..909b889b75 100644
+--- a/vita3k/renderer/src/renderer.cpp
++++ b/vita3k/renderer/src/renderer.cpp
+@@ -21,14 +21,6 @@
+ #include <renderer/types.h>
+ 
+ #include <dialog/state.h>
+-#include <overlay/common_dialog.h>
+-#include <overlay/display_manager.h>
+-#include <overlay/font.h>
+-#include <overlay/pause_overlay.h>
+-#include <overlay/perf_overlay.h>
+-#include <overlay/shader_compile_notice.h>
+-#include <renderer/gl/state.h>
+-#include <renderer/gl/types.h>
+ #include <renderer/vulkan/functions.h>
+ 
+ #include <gxm/functions.h>
+@@ -36,152 +28,6 @@
+ 
+ namespace renderer {
+ 
+-// The higher on this list the higher the priority of input
+-constexpr auto overlay_input_priorities = std::to_array<std::string_view>({
+-    "pause_overlay",
+-    "common_dialog",
+-});
+-
+-constexpr static int get_overlay_input_priority(std::string_view key) {
+-    for (size_t i = 0; i < overlay_input_priorities.size(); ++i) {
+-        if (overlay_input_priorities[i] == key)
+-            return static_cast<uint32_t>(i);
+-    }
+-    assert(false && "Overlay input priority not found");
+-    return UINT32_MAX; // Not found
+-}
+-
+-void State::update_overlays() {
+-    if (!overlay_manager)
+-        return;
+-
+-    if (show_compile_shaders) {
+-        const auto now = std::chrono::steady_clock::now();
+-        const uint32_t newly_compiled = shaders_count_compiled;
+-        if (newly_compiled > 0) {
+-            m_shaders_compiled_count += newly_compiled;
+-            shaders_count_compiled = 0;
+-            m_shaders_compiled_time = now;
+-
+-            auto notice = overlay_manager->get<overlay::shader_compile_notice>();
+-            if (!notice)
+-                notice = overlay_manager->create<overlay::shader_compile_notice>();
+-            notice->update_count(m_shaders_compiled_count, current_backend == Backend::Vulkan);
+-        } else if (m_shaders_compiled_count > 0) {
+-            auto notice = overlay_manager->get<overlay::shader_compile_notice>();
+-            if (notice && notice->should_hide()) {
+-                overlay_manager->remove<overlay::shader_compile_notice>();
+-                m_shaders_compiled_count = 0;
+-            }
+-        }
+-    }
+-
+-    // Performance overlay
+-    {
+-        if (perf_overlay.enabled && perf_overlay.has_data) {
+-            auto perf = overlay_manager->get<overlay::perf_overlay>();
+-            if (!perf)
+-                perf = overlay_manager->create<overlay::perf_overlay>();
+-
+-            perf->set_position(static_cast<overlay::screen_quadrant>(perf_overlay.position));
+-            perf->set_detail_level(static_cast<overlay::perf_detail_level>(perf_overlay.detail));
+-            perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
+-                perf_overlay.max_fps, perf_overlay.ms_per_frame,
+-                perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
+-                perf_overlay.current_fps_offset);
+-        } else {
+-            auto perf = overlay_manager->get<overlay::perf_overlay>();
+-            if (perf)
+-                overlay_manager->remove<overlay::perf_overlay>();
+-        }
+-    }
+-
+-    // Pause overlay
+-    const bool is_paused = paused.load(std::memory_order_relaxed);
+-    overlay_manager->set_paused(is_paused);
+-    if (is_paused) {
+-        bool just_created = false;
+-        auto pause_overlay = overlay_manager->get<overlay::pause_overlay>();
+-        if (!pause_overlay) {
+-            if (!app_session_controller.has_value()) {
+-                LOG_ERROR_ONCE("Pause overlay requested while app session controller is unavailable.");
+-                return;
+-            }
+-
+-            auto &session_controller = app_session_controller.value().get();
+-            pause_overlay = overlay_manager->create<overlay::pause_overlay>(session_controller);
+-            just_created = true;
+-        }
+-        if (pause_overlay->poll_dialog(*common_dialog, sys_date_format, sys_button)) {
+-            if ((just_created || pause_overlay->input_loop_exited())) {
+-                pause_overlay->reset_input_loop();
+-                constexpr auto priority = get_overlay_input_priority("pause_overlay");
+-                overlay_manager->attach_thread_input("pause_overlay", pause_overlay, priority);
+-            }
+-        }
+-    } else {
+-        auto pause_overlay = overlay_manager->get<overlay::pause_overlay>();
+-        if (pause_overlay) {
+-            overlay_manager->remove<overlay::pause_overlay>();
+-        }
+-    }
+-
+-    // Common dialog
+-    if (!is_paused) {
+-        auto dlg = overlay_manager->get<overlay::common_dialog_overlay>();
+-        if (common_dialog && common_dialog->type != NO_DIALOG && common_dialog->status == SCE_COMMON_DIALOG_STATUS_RUNNING) {
+-            bool just_created = false;
+-            if (!dlg) {
+-                dlg = overlay_manager->create<overlay::common_dialog_overlay>();
+-                just_created = true;
+-            }
+-            if (dlg->poll_dialog(*common_dialog, sys_date_format, sys_button)
+-                && common_dialog->type != TROPHY_SETUP_DIALOG) {
+-                if ((just_created || dlg->input_loop_exited())) {
+-                    dlg->reset_input_loop();
+-                    constexpr auto priority = get_overlay_input_priority("common_dialog");
+-                    overlay_manager->attach_thread_input("common_dialog", dlg, priority);
+-                }
+-            }
+-        } else {
+-            if (dlg) {
+-                overlay_manager->remove<overlay::common_dialog_overlay>();
+-            }
+-        }
+-    }
+-}
+-
+-void State::init_overlay_font_dirs() {
+-    overlay::fontmgr::set_system_lang(sys_lang);
+-
+-    if (frame) {
+-        overlay::fontmgr::set_system_font_dirs(frame->font_dirs());
+-    }
+-
+-    if (!vita_fs_path.empty()) {
+-        auto fw_dir = fs_utils::path_to_utf8(vita_fs_path / "sa0" / "data" / "font" / "pvf");
+-        if (!fw_dir.empty()) {
+-            if (fw_dir.back() != '/' && fw_dir.back() != '\\')
+-                fw_dir += '/';
+-            overlay::fontmgr::set_firmware_font_dir(fw_dir);
+-        }
+-    }
+-
+-    {
+-        auto icons_dir = fs_utils::path_to_utf8(static_assets / "icons");
+-        if (!icons_dir.empty()) {
+-            if (icons_dir.back() != '/' && icons_dir.back() != '\\')
+-                icons_dir += '/';
+-            overlay::resource_config::set_icons_dir(icons_dir);
+-        }
+-    }
+-
+-    LOG_INFO("Overlay font firmware dir: {}", overlay::fontmgr::get_firmware_font_dir().empty() ? "(none)" : overlay::fontmgr::get_firmware_font_dir());
+-    LOG_INFO("Overlay font system dirs: {} entries", overlay::fontmgr::get_system_font_dirs().size());
+-    for (const auto &d : overlay::fontmgr::get_system_font_dirs())
+-        LOG_DEBUG("  system font dir: {}", d);
+-}
+-
+ void set_depth_bias(State &state, Context *ctx, bool is_front, int factor, int units) {
+     renderer::add_state_set_command(ctx, renderer::GXMState::DepthBias, is_front, factor, units);
+ }
+diff --git a/vita3k/renderer/src/scene.cpp b/vita3k/renderer/src/scene.cpp
+index b445738bbd..41cbe70982 100644
+--- a/vita3k/renderer/src/scene.cpp
++++ b/vita3k/renderer/src/scene.cpp
+@@ -22,9 +22,6 @@
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+ 
+-#include <renderer/gl/functions.h>
+-#include <renderer/gl/types.h>
+-
+ #include <renderer/vulkan/functions.h>
+ 
+ #include <config/state.h>
+@@ -81,10 +78,6 @@ COMMAND(handle_set_context) {
+     destroy_command_payload(*helper.cmd);
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::set_context(dynamic_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context), mem, reinterpret_cast<const gl::GLRenderTarget *>(rt), features);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::set_context(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, reinterpret_cast<vulkan::VKRenderTarget *>(rt), features);
+         break;
+@@ -168,14 +161,6 @@ COMMAND(handle_sync_surface_data) {
+     const std::size_t total_size = height * gxm::get_stride_in_bytes(surface->colorFormat, stride_in_pixels);
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        if (helper.cmd->status) {
+-            gl::lookup_and_get_surface_data(static_cast<gl::GLState &>(renderer), mem, *surface);
+-        } else {
+-            gl::get_surface_data(static_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context), pixels, *surface);
+-        }
+-        break;
+-
+     case Backend::Vulkan:
+         break;
+ 
+@@ -229,11 +214,6 @@ COMMAND(handle_draw) {
+     const std::uint32_t instance_count = helper.pop<const std::uint32_t>();
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::draw(dynamic_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context),
+-            features, type, format, indices.cast<void>().get(mem), count, instance_count, mem, config);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::draw(*reinterpret_cast<vulkan::VKContext *>(render_context), type, format, indices.cast<void>(),
+             count, instance_count, mem, config);
+diff --git a/vita3k/renderer/src/state_set.cpp b/vita3k/renderer/src/state_set.cpp
+index e983487efd..7383d87c24 100644
+--- a/vita3k/renderer/src/state_set.cpp
++++ b/vita3k/renderer/src/state_set.cpp
+@@ -21,10 +21,6 @@
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+ 
+-#include <renderer/gl/functions.h>
+-#include <renderer/gl/state.h>
+-#include <renderer/gl/types.h>
+-
+ #include <renderer/vulkan/functions.h>
+ #include <renderer/vulkan/state.h>
+ #include <renderer/vulkan/types.h>
+@@ -61,10 +57,6 @@ COMMAND_SET_STATE(region_clip) {
+     render_context->record.region_clip_max.y = static_cast<SceInt>(align(yMax, SCE_GXM_TILE_SIZEY)) - 1;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_clipping(static_cast<gl::GLState &>(renderer), *static_cast<gl::GLContext *>(render_context));
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::sync_clipping(*static_cast<vulkan::VKContext *>(render_context));
+         break;
+@@ -87,10 +79,6 @@ COMMAND_SET_STATE(program) {
+         render_context->record.is_maskupdate = gxm_program->is_maskupdate;
+ 
+         switch (renderer.current_backend) {
+-        case Backend::OpenGL:
+-            gl::sync_blending(render_context->record, mem);
+-            break;
+-
+         case Backend::Vulkan:
+             break;
+ 
+@@ -120,10 +108,6 @@ COMMAND_SET_STATE(uniform_buffer) {
+                                                  : reinterpret_cast<ShaderProgram *>(render_context->record.fragment_program.get(mem)->renderer_data.get());
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::set_uniform_buffer(*reinterpret_cast<gl::GLContext *>(render_context), program, is_vertex, block_num, size, data.get(mem));
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::set_uniform_buffer(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, program, is_vertex, block_num, size, data);
+         break;
+@@ -177,10 +161,6 @@ COMMAND_SET_STATE(viewport) {
+         render_context->record.z_scale = zScale;
+ 
+         switch (renderer.current_backend) {
+-        case Backend::OpenGL:
+-            gl::sync_viewport_real(static_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context), xOffset, yOffset, zOffset, xScale, yScale, zScale);
+-            break;
+-
+         case Backend::Vulkan:
+             vulkan::sync_viewport_real(*reinterpret_cast<vulkan::VKContext *>(render_context), xOffset, yOffset, zOffset, xScale, yScale, zScale);
+             break;
+@@ -198,10 +178,6 @@ COMMAND_SET_STATE(viewport) {
+         render_context->record.z_scale = 1.0f;
+ 
+         switch (renderer.current_backend) {
+-        case Backend::OpenGL:
+-            gl::sync_viewport_flat(static_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context));
+-            break;
+-
+         case Backend::Vulkan:
+             vulkan::sync_viewport_flat(*reinterpret_cast<vulkan::VKContext *>(render_context));
+             break;
+@@ -214,12 +190,6 @@ COMMAND_SET_STATE(viewport) {
+ 
+     if (previous_flip_y != render_context->record.viewport_flip[1]) {
+         switch (renderer.current_backend) {
+-        case Backend::OpenGL:
+-            // We need to sync again state that uses the flip
+-            gl::sync_cull(render_context->record);
+-            gl::sync_clipping(static_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context));
+-            break;
+-
+         case Backend::Vulkan:
+             // We need to sync again state that uses the flip
+             vulkan::sync_clipping(*reinterpret_cast<vulkan::VKContext *>(render_context));
+@@ -242,11 +212,6 @@ COMMAND_SET_STATE(depth_bias) {
+     render_context->record.depth_bias_slope = factor;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        if (is_front)
+-            gl::sync_depth_bias(factor, unit, is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         if (is_front)
+             vulkan::sync_depth_bias(*reinterpret_cast<vulkan::VKContext *>(render_context));
+@@ -270,10 +235,6 @@ COMMAND_SET_STATE(depth_func) {
+     }
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_depth_func(depth_func, is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+         break;
+@@ -295,10 +256,6 @@ COMMAND_SET_STATE(depth_write_enable) {
+         render_context->record.back_depth_write_mode = mode;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_depth_write_enable(mode, is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+         break;
+@@ -319,10 +276,6 @@ COMMAND_SET_STATE(polygon_mode) {
+         render_context->record.back_polygon_mode = mode;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_polygon_mode(mode, is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+         break;
+@@ -341,10 +294,6 @@ COMMAND_SET_STATE(point_line_width) {
+         render_context->record.line_width = width;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_point_line_width(static_cast<gl::GLState &>(renderer), width, is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::sync_point_line_width(*reinterpret_cast<vulkan::VKContext *>(render_context), is_front);
+         break;
+@@ -381,10 +330,6 @@ COMMAND_SET_STATE(stencil_func) {
+     }
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_stencil_func(stencil_state_op, stencil_state_vals, mem, !is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::refresh_pipeline(dynamic_cast<vulkan::VKContext &>(*render_context));
+         vulkan::sync_stencil_func(dynamic_cast<vulkan::VKContext &>(*render_context), !is_front);
+@@ -407,10 +352,6 @@ COMMAND_SET_STATE(stencil_ref) {
+     stencil_state_vals.ref = sref;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_stencil_func(stencil_state_op, stencil_state_vals, mem, !is_front);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::sync_stencil_func(dynamic_cast<vulkan::VKContext &>(*render_context), !is_front);
+         break;
+@@ -427,11 +368,6 @@ COMMAND_SET_STATE(texture) {
+     SceGxmTexture texture = helper.pop<SceGxmTexture>();
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_texture(dynamic_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context), mem, texture_index, texture,
+-            config);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::sync_texture(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, texture_index, texture,
+             config);
+@@ -449,10 +385,6 @@ COMMAND_SET_STATE(two_sided) {
+     render_context->record.two_sided = two_sided;
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        // TODO: something should be done here
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+         vulkan::sync_stencil_func(dynamic_cast<vulkan::VKContext &>(*render_context), false);
+@@ -471,10 +403,6 @@ COMMAND_SET_STATE(cull_mode) {
+     render_context->record.cull_mode = helper.pop<SceGxmCullMode>();
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        gl::sync_cull(render_context->record);
+-        break;
+-
+     case Backend::Vulkan:
+         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+         break;
+diff --git a/vita3k/renderer/src/sync.cpp b/vita3k/renderer/src/sync.cpp
+index 684c12cab2..4064eb3231 100644
+--- a/vita3k/renderer/src/sync.cpp
++++ b/vita3k/renderer/src/sync.cpp
+@@ -22,9 +22,8 @@
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+ 
++#include <config/state.h>
+ #include <display/state.h>
+-#include <renderer/gl/functions.h>
+-#include <renderer/gl/state.h>
+ #include <renderer/vulkan/functions.h>
+ #include <renderer/vulkan/state.h>
+ #include <renderer/vulkan/types.h>
+@@ -79,10 +78,6 @@ COMMAND(handle_set_screen_filter) {
+     std::unique_ptr<std::string> filter(helper.pop<std::string *>());
+ 
+     switch (renderer.current_backend) {
+-    case Backend::OpenGL:
+-        dynamic_cast<gl::GLState &>(renderer).set_screen_filter(*filter);
+-        break;
+-
+     case Backend::Vulkan:
+         dynamic_cast<vulkan::VKState &>(renderer).screen_renderer.set_filter(*filter);
+         break;
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index d3267b3672..bebffcc833 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -274,17 +274,7 @@ void PipelineCache::init(bool support_rasterized_order_access) {
+     support_coherent_framebuffer_fetch = support_rasterized_order_access;
+ 
+     const int nb_logical_threads = SDL_GetNumLogicalCPUCores();
+-    // took this from RPCS3 (slightly modified)
+-    if (nb_logical_threads > 12)
+-        nb_worker_threads = 6;
+-    else if (nb_logical_threads > 8)
+-        nb_worker_threads = 4;
+-    else if (nb_logical_threads >= 8)
+-        nb_worker_threads = 3;
+-    else if (nb_logical_threads >= 6)
+-        nb_worker_threads = 2;
+-    else
+-        nb_worker_threads = 1;
++    nb_worker_threads = std::clamp(nb_logical_threads / 3, 1, 6);
+ 
+     if (use_async_compilation) {
+         // we could not initialize the worker threads previously
+diff --git a/vita3k/renderer/src/vulkan/renderer.cpp b/vita3k/renderer/src/vulkan/renderer.cpp
+index 51f082b723..e682b63bd3 100644
+--- a/vita3k/renderer/src/vulkan/renderer.cpp
++++ b/vita3k/renderer/src/vulkan/renderer.cpp
+@@ -38,7 +38,6 @@
+ #include <util/warning.h>
+ #include <vkutil/vkutil.h>
+ 
+-#include <overlay/display_manager.h>
+ 
+ #include <algorithm>
+ #include <mutex>
+@@ -1010,12 +1009,6 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
+     if (!screen_renderer.setup())
+         return false;
+ 
+-    init_overlay_font_dirs();
+-
+-    if (!overlay_renderer.init(*this)) {
+-        LOG_WARN("Failed to initialize Vulkan overlay renderer, overlays will be disabled");
+-    }
+-
+     support_fsr &= static_cast<bool>(screen_renderer.surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage);
+     // The FSR storage shaders write rgba8; BGRA8 swapchain views are not format-compatible.
+     support_fsr &= screen_renderer.surface_format.format == vk::Format::eR8G8B8A8Unorm;
+@@ -1128,8 +1121,6 @@ void VKState::cleanup() {
+ 
+     screen_renderer.cleanup();
+ 
+-    overlay_renderer.destroy();
+-
+     surface_cache.cleanup();
+ 
+     texture_cache.cleanup();
+@@ -1215,15 +1206,7 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState
+         frame = display.next_rendered_frame;
+     }
+ 
+-    update_overlays();
+-    bool has_overlays = false;
+-    if (overlay_manager) {
+-        overlay_manager->lock_shared();
+-        has_overlays = overlay_manager->has_visible();
+-        overlay_manager->unlock_shared();
+-    }
+-
+-    if (!frame.base && !has_overlays)
++    if (!frame.base)
+         return;
+ 
+     if (!screen_renderer.acquire_swapchain_image())
+@@ -1260,13 +1243,6 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState
+         }
+     }
+ 
+-    if (has_overlays && screen_renderer.current_cmd_buffer) {
+-        overlay_renderer.prepare(screen_renderer.current_cmd_buffer,
+-            *overlay_manager,
+-            display.viewport_w, display.viewport_h,
+-            screen_renderer.swapchain_image_idx);
+-    }
+-
+     if (frame.base) {
+         // Check if the surface exists
+         Viewport viewport;
+@@ -1318,16 +1294,6 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState
+         }
+ 
+         screen_renderer.render(surface_handle, layout, viewport);
+-    } else if (has_overlays) {
+-        screen_renderer.begin_default_render_pass();
+-    }
+-
+-    if (has_overlays && screen_renderer.current_cmd_buffer) {
+-        overlay_renderer.render(screen_renderer.current_cmd_buffer,
+-            screen_renderer.default_render_pass,
+-            screen_renderer.extent,
+-            display.viewport_x, display.viewport_y,
+-            display.viewport_w, display.viewport_h);
+     }
+ }
+ 
+diff --git a/vita3k/shaders-builtin/opengl/render_main_bicubic.frag b/vita3k/shaders-builtin/opengl/render_main_bicubic.frag
+new file mode 100644
+index 0000000000..5d992f7848
+--- /dev/null
++++ b/vita3k/shaders-builtin/opengl/render_main_bicubic.frag
+@@ -0,0 +1,43 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++in vec2 uv_frag;
++out vec4 color_frag;
++
++uniform sampler2D fb;
++
++const float B = 1.0 / 3.0;
++const float C = 1.0 / 3.0;
++
++float cubic_weight(float x) {
++    x = abs(x);
++    if (x < 1.0)
++        return ((12.0 - 9.0 * B - 6.0 * C) * x * x * x + (-18.0 + 12.0 * B + 6.0 * C) * x * x + (6.0 - 2.0 * B)) / 6.0;
++    if (x < 2.0)
++        return ((-B - 6.0 * C) * x * x * x + (6.0 * B + 30.0 * C) * x * x + (-12.0 * B - 48.0 * C) * x + (8.0 * B + 24.0 * C)) / 6.0;
++    return 0.0;
++}
++
++void main() {
++    ivec2 size = textureSize(fb, 0);
++    ivec2 last = size - ivec2(1);
++
++    vec2 position = uv_frag * vec2(size) - 0.5;
++    vec2 base = floor(position);
++    vec2 f = position - base;
++
++    vec4 wx = vec4(cubic_weight(f.x + 1.0), cubic_weight(f.x), cubic_weight(1.0 - f.x), cubic_weight(2.0 - f.x));
++    vec4 wy = vec4(cubic_weight(f.y + 1.0), cubic_weight(f.y), cubic_weight(1.0 - f.y), cubic_weight(2.0 - f.y));
++
++    vec3 sum = vec3(0.0);
++    for (int j = 0; j < 4; ++j) {
++        vec3 row = vec3(0.0);
++        for (int i = 0; i < 4; ++i) {
++            ivec2 texel = clamp(ivec2(base) + ivec2(i - 1, j - 1), ivec2(0), last);
++            row += wx[i] * texelFetch(fb, texel, 0).rgb;
++        }
++        sum += wy[j] * row;
++    }
++
++    color_frag = vec4(sum / (dot(wx, vec4(1.0)) * dot(wy, vec4(1.0))), 1.0);
++}
+diff --git a/vita3k/shaders-builtin/vulkan/render_main_bicubic.frag b/vita3k/shaders-builtin/vulkan/render_main_bicubic.frag
+new file mode 100644
+index 0000000000..31b2a6f046
+--- /dev/null
++++ b/vita3k/shaders-builtin/vulkan/render_main_bicubic.frag
+@@ -0,0 +1,45 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 450 core
++
++layout(location = 0) in vec2 uv_frag;
++layout(location = 0) out vec4 color_frag;
++
++layout(binding = 0) uniform sampler2D fb;
++
++const float B = 1.0 / 3.0;
++const float C = 1.0 / 3.0;
++
++float cubic_weight(float x) {
++    x = abs(x);
++    if (x < 1.0)
++        return ((12.0 - 9.0 * B - 6.0 * C) * x * x * x + (-18.0 + 12.0 * B + 6.0 * C) * x * x + (6.0 - 2.0 * B)) / 6.0;
++    if (x < 2.0)
++        return ((-B - 6.0 * C) * x * x * x + (6.0 * B + 30.0 * C) * x * x + (-12.0 * B - 48.0 * C) * x + (8.0 * B + 24.0 * C)) / 6.0;
++    return 0.0;
++}
++
++void main() {
++    ivec2 size = textureSize(fb, 0);
++    ivec2 last = size - ivec2(1);
++
++    vec2 position = uv_frag * vec2(size) - 0.5;
++    vec2 base = floor(position);
++    vec2 f = position - base;
++
++    vec4 wx = vec4(cubic_weight(f.x + 1.0), cubic_weight(f.x), cubic_weight(1.0 - f.x), cubic_weight(2.0 - f.x));
++    vec4 wy = vec4(cubic_weight(f.y + 1.0), cubic_weight(f.y), cubic_weight(1.0 - f.y), cubic_weight(2.0 - f.y));
++
++    vec3 sum = vec3(0.0);
++    for (int j = 0; j < 4; ++j) {
++        vec3 row = vec3(0.0);
++        for (int i = 0; i < 4; ++i) {
++            ivec2 texel = clamp(ivec2(base) + ivec2(i - 1, j - 1), ivec2(0), last);
++            row += wx[i] * texelFetch(fb, texel, 0).rgb;
++        }
++        sum += wy[j] * row;
++    }
++
++    color_frag = vec4(sum / (dot(wx, vec4(1.0)) * dot(wy, vec4(1.0))), 1.0);
++}
+diff --git a/vita3k/shaders-builtin/vulkan/render_main_bicubic.frag.spv b/vita3k/shaders-builtin/vulkan/render_main_bicubic.frag.spv
+new file mode 100644
+index 0000000000000000000000000000000000000000..962645d0ce0a526361765c69972f6125583c0af9
+GIT binary patch
+literal 4868
+zcmZ9OhjSNY5Qa}uKtMnRQBe%yhzg=0C`yYXf+7m2*fj|u2~i-J1cTTT6tQB*u86?`
+z_TB}1@4f#Owiz9t=W-j5`^~(w@4ma=etY|UcS%W);XRXNo1{<DEBQ6)`fZ=|KuHqq
+zSZtr9JoRVHI$_r6mevKM$BjSG%zjCUCXMw^dM2fCvACvjiTWwvGcbTWbvA;PP&G;3
+zV1qK$e0~`jy@}N>o8MSl)mGQou&{NX`Y{uc$Sp~>#V${IX)+z#(zv1ylg4IZ>*sgX
+zoDE-8)6&`%D@#s-ENyCOY;9~x`*L4<TXtSmeREAi+DA41{F;{TdbRlVz<nFBZEWni
+zCiv2t=9<N6tTZ{d;M-q5e$iHbNz#trc79i_Ra?bMlhp-(O~JouE59VU4ZmgC;<U#*
+z;b#N;?Zh@WwWWLm-2UzTQEY47^14N-UzVOtZPTKr=B_a$Gstm{!+^i=_v~_0-?<IV
+z`JQk1J94s~?J#=qX2^Gfm18SXl%{vUd!ROq{d#3wZ6v;We~={YQwLIE04(%@ss3AK
+z_(M{^a!dI3y=mjd?)dODzPZ~Uk@`uuKN5f5yg{2|y>~rHDi05TLh7&Uu0IKX)5iU}
+z<CSSVNe0pP5%3DI4H%3+4Xfr1D)5iQ`i$zkaFb_XeOB}Hzwn1Jx1$J{=lY|wB(;f|
+z?^*e?U-z1odjI=#@vS$C(|6zFfts+#6S4LXJ<fyMqq=*ZjCH-fd+K}sYB8fT;rymr
+zuK{AcQsDZ9SnH`fBkyMg@aKB{b5ierzXRX;)?16UUJ0<?tyt@+k0PSI9aQFE-W~Yn
+zIg^;pdboYXES`fqFX5U`vF>B9KC8ZWTWu88)V~DY%{*cbzo2vXrX0+you_;GbN!zv
+zWmxNa52geA3x9Ub_Y6)d_|*l!Hs?EI-|wiWZ7TSFqw?|P1>bK}#I4t!^VL@s{M7~D
+z?^LYU`ke~jGrKM4dp3Tn^6}1`Z+t_}cV2$C%%9Bsy#L1l@BRY(8Q5bp%`f>h_;H!$
+z*-qgEoVS|mjn4sUE3^C)GR^nHe9uG8eDD6Lz<VF-PlLO@DT|*DS6f9r^UnaTQJ<4(
+zXTg0}#HE>51vl52`+Dwbv2P7rtuJ@oy7PhWMlWE@HPu-4ShE1`n(*u3)gbn)hnu7B
+zdhe3j;q>H;7XdZjOKX&4{adHrL5}{CO!GakhWAbF&@8?b-W#Y#-DY^PZVQ^aHN2zx
+zQKJ=Z4fUw83|_2p9-6w(XK!u5zSOPjT~~{`{OL{Wsz==w@M7Hy(A1;uh42wT-MYRr
+zYEk!Mxc#cnVUi8lOMtWRS=`qg*ZRI1i~U!^-M<6G%rAwjcVy3X8C)%9z6!1u`(F-s
+zfAy$)1-w}IN;Gx*SdG<>8dt%sp&m7^h8JsGgQgy{xfX6;>egL@Rg1dU!L6$vb+3mP
+z>)wE-9(8YoJ9BmG-h@?)x;MkEs~$7I1@0_-7WXyBwe47Aa=%BnXZ%j=EbtfK=)16f
+ztF^y#_wT{p3;Y>hhc&MCoQ}ZW2dwcV=QIF&f2OU+{!Nbl-N0I|mD@unHhS0qj~*V#
+z^0fBw5cXl<&mJ~nt)q<|Ho>hCJv;(eiyrhJ1lDq`+_fiS9|P533H~(f<3KHHKLNM4
+z-%6kNNuV|tM9x!iXAn70!`003`)A!}fNPDlXWFxH_cLZK^PUH@L0`Ud`Y!;#dHVzN
+zp9AJN!$+~kqmLKi_8NEWCAjaJx;f?8mw~$eQP@|&%*=PcSAlioZ_8_NbE>j;`gORP
+zc|CyVHk)48VmAZh!k>Mcvxet2z6ERs_Tc_%Z-7qFk>$LZY39Z~QS<D*2cDlcp7|}f
+z&+JS+pSOXUvv<8QHP?HmT<<-I_3ywvyO`O#@OGeXPC52HpdLNH5AOu=Tpz&I%!`~4
+z;l5|_Tpz*J%(X9LYWC$jW?$Oq>tncm#dCcESBvK|rsn#1Z+*vN|Igv>q2GZ00yKh~
+znUl}-Ri=H3jhwIH?I3c#fvcJ0-*(r13tVe#4vJ^^9Z(Nkk)7rDX!c=zZnpjhxVpd4
+zeuS%eUqbsS)4V_NZTlJSdh?C<2hQ>{tg(NnFah{KsJ-?E{(6B!$m@yS7C7rZSfAUx
+zzM1a-8T#7+dnpCR+{1P1v8Eqf?FIJoySF`1v!_4E-x2H2Z=kUqfSP;Dqs}0>bz;6d
+z!3P5M$QcaJ=j@Dco_gf$QpnjA-#qom*{zVXJN^)$9yvn`IeXxnr|w;LJ{7?F#zNZ@
+zUIB&y&)>YgfckLoFVC&-^E-#wZ*O>hj{D%NjR4MZKde9JXl!4gW*vFd83oVJXn*{X
+zKs|Cs7jh23H%~os4lLx1!8cDmat<owjKd!b)FWqnA?ILx^VDNzhrq3GEY=+g&p*du
+l_!EG7teXgTt+CK1!__B&nEw>Gddy$nxj8@2qY~@;@*n@(#F+p9
+
+literal 0
+HcmV?d00001
+
+diff --git a/vita3k/util/CMakeLists.txt b/vita3k/util/CMakeLists.txt
+index e55d7bec04..3f6d291578 100644
+--- a/vita3k/util/CMakeLists.txt
++++ b/vita3k/util/CMakeLists.txt
+@@ -9,7 +9,6 @@ add_library(
+ 	src/logging.cpp
+ 	src/net_utils.cpp
+ 	src/string_utils.cpp
+-	src/sysinfo.cpp
+ 	src/tracy.cpp
+ 	src/vita_theme_utils.cpp
+ )
+diff --git a/vita3k/util/include/util/quaternion.h b/vita3k/util/include/util/quaternion.h
+new file mode 100644
+index 0000000000..b34af284d1
+--- /dev/null
++++ b/vita3k/util/include/util/quaternion.h
+@@ -0,0 +1,103 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "util/vector_math.h"
++
++#include <array>
++#include <cmath>
++
++namespace Util {
++
++template <typename T>
++class Quaternion {
++public:
++    Vec3<T> xyz;
++    T w{};
++
++    [[nodiscard]] static constexpr Quaternion Identity() {
++        return { {}, T{ 1 } };
++    }
++
++    [[nodiscard]] constexpr Quaternion Conjugate() const {
++        return { -xyz, w };
++    }
++
++    [[nodiscard]] Quaternion Inverse() const {
++        const T norm2 = Length2();
++        if (!(norm2 > T{}))
++            return *this;
++        return Conjugate() * (T{ 1 } / norm2);
++    }
++
++    [[nodiscard]] constexpr Quaternion operator+(const Quaternion &other) const {
++        return { xyz + other.xyz, w + other.w };
++    }
++
++    [[nodiscard]] constexpr Quaternion operator-(const Quaternion &other) const {
++        return { xyz - other.xyz, w - other.w };
++    }
++
++    [[nodiscard]] constexpr Quaternion operator-() const {
++        return { -xyz, -w };
++    }
++
++    [[nodiscard]] constexpr Quaternion operator*(const Quaternion &other) const {
++        return {
++            other.xyz * w + xyz * other.w + Cross(xyz, other.xyz),
++            w * other.w - Dot(xyz, other.xyz),
++        };
++    }
++
++    [[nodiscard]] constexpr Quaternion operator*(T scale) const {
++        return { xyz * scale, w * scale };
++    }
++
++    [[nodiscard]] constexpr T Length2() const {
++        return Dot(xyz, xyz) + w * w;
++    }
++
++    [[nodiscard]] T Length() const {
++        return std::sqrt(Length2());
++    }
++
++    [[nodiscard]] Quaternion Normalized() const {
++        const T length = Length();
++        if (!(length > T{}))
++            return Identity();
++        return *this * (T{ 1 } / length);
++    }
++
++    [[nodiscard]] std::array<T, 16> ToMatrix() const {
++        const T x = xyz.x, y = xyz.y, z = xyz.z;
++        const T one{ 1 }, two{ 2 };
++        return {
++            one - two * (y * y + z * z), two * (x * y + z * w), two * (x * z - y * w), T{},
++            two * (x * y - z * w), one - two * (x * x + z * z), two * (y * z + x * w), T{},
++            two * (x * z + y * w), two * (y * z - x * w), one - two * (x * x + y * y), T{},
++            T{}, T{}, T{}, one,
++        };
++    }
++};
++
++template <typename T>
++[[nodiscard]] constexpr T Dot(const Quaternion<T> &a, const Quaternion<T> &b) {
++    return Dot(a.xyz, b.xyz) + a.w * b.w;
++}
++
++template <typename T>
++[[nodiscard]] Vec3<T> QuaternionRotate(const Quaternion<T> &q, const Vec3<T> &v) {
++    const Vec3<T> t = Cross(q.xyz, v) * T{ 2 };
++    return v + t * q.w + Cross(q.xyz, t);
++}
++
++[[nodiscard]] inline Quaternion<float> MakeQuaternion(const Vec3<float> &axis, float angle) {
++    const float length = axis.Length();
++    if (!(length > 0.0f))
++        return Quaternion<float>::Identity();
++    const float half = angle * 0.5f;
++    return { axis * (std::sin(half) / length), std::cos(half) };
++}
++
++}
+diff --git a/vita3k/util/include/util/vector_math.h b/vita3k/util/include/util/vector_math.h
+new file mode 100644
+index 0000000000..4213adec03
+--- /dev/null
++++ b/vita3k/util/include/util/vector_math.h
+@@ -0,0 +1,73 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "util/types.h"
++
++#include <cmath>
++#include <cstddef>
++
++namespace Util {
++
++template <typename T>
++struct Vec3 {
++    T x{};
++    T y{};
++    T z{};
++
++    constexpr T &operator[](std::size_t index) {
++        return index == 0 ? x : (index == 1 ? y : z);
++    }
++    constexpr const T &operator[](std::size_t index) const {
++        return index == 0 ? x : (index == 1 ? y : z);
++    }
++
++    constexpr Vec3 operator-() const { return { -x, -y, -z }; }
++    constexpr Vec3 operator+(const Vec3 &other) const { return { x + other.x, y + other.y, z + other.z }; }
++    constexpr Vec3 operator-(const Vec3 &other) const { return { x - other.x, y - other.y, z - other.z }; }
++    constexpr Vec3 operator*(const Vec3 &other) const { return { x * other.x, y * other.y, z * other.z }; }
++    constexpr Vec3 operator*(T scale) const { return { x * scale, y * scale, z * scale }; }
++    constexpr Vec3 operator/(T scale) const { return { x / scale, y / scale, z / scale }; }
++
++    constexpr Vec3 &operator+=(const Vec3 &other) { return *this = *this + other; }
++    constexpr Vec3 &operator-=(const Vec3 &other) { return *this = *this - other; }
++    constexpr Vec3 &operator*=(T scale) { return *this = *this * scale; }
++    constexpr Vec3 &operator/=(T scale) { return *this = *this / scale; }
++
++    constexpr bool operator==(const Vec3 &other) const = default;
++
++    constexpr T Length2() const { return x * x + y * y + z * z; }
++    T Length() const { return std::sqrt(Length2()); }
++
++    Vec3 Normalized() const {
++        const T length = Length();
++        return length > T{} ? *this / length : Vec3{};
++    }
++
++    T Normalize() {
++        const T length = Length();
++        if (length > T{})
++            *this /= length;
++        return length;
++    }
++};
++
++template <typename T>
++constexpr Vec3<T> operator*(T scale, const Vec3<T> &v) {
++    return v * scale;
++}
++
++template <typename T>
++constexpr T Dot(const Vec3<T> &a, const Vec3<T> &b) {
++    return a.x * b.x + a.y * b.y + a.z * b.z;
++}
++
++template <typename T>
++constexpr Vec3<T> Cross(const Vec3<T> &a, const Vec3<T> &b) {
++    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
++}
++
++using Vec3f = Vec3<SceFloat>;
++
++}

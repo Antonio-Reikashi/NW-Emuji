@@ -1,0 +1,182 @@
+diff --git a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+index 4b3c6eccd0..5c67f5a2cd 100644
+--- a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
++++ b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+@@ -73,6 +73,12 @@ struct Recognizer {
+     uint64_t primitive_serial = 0;
+     std::vector<SceSystemGestureTouchEvent> events;
+ 
++    struct Drag {
++        uint16_t id;
++        uint64_t began_at_serial;
++        SceSystemGestureVector2 last_delta;
++    };
++    std::vector<Drag> drags;
+     uint32_t active_event = 0;
+     uint16_t tracked[2] = {};
+     int tracked_count = 0;
+@@ -95,7 +101,7 @@ struct SystemGestureState {
+     uint64_t sample_time[2] = {};
+     std::vector<Primitive> live;
+     std::vector<SceSystemGesturePrimitiveTouchEvent> primitive_events;
+-    std::vector<uint8_t> primitive_event_ports;
++    std::vector<uint64_t> primitive_begins;
+     std::map<Address, Recognizer> recognizers;
+ };
+ 
+@@ -141,7 +147,7 @@ static SceSystemGesturePrimitiveTouchEvent make_primitive_event(const Primitive
+ static void update_primitives(SystemGestureState &state, const SceTouchData *front, const SceTouchData *back) {
+     const uint64_t fallback_time = now_us();
+     std::vector<SceSystemGesturePrimitiveTouchEvent> events;
+-    std::vector<uint8_t> event_ports;
++    std::vector<uint64_t> begins;
+     std::vector<Primitive> next;
+ 
+     const SceTouchData *ports[2] = { front, back };
+@@ -170,7 +176,7 @@ static void update_primitives(SystemGestureState &state, const SceTouchData *fro
+                 p.pressed_force = p.current_force = report.force;
+                 p.pressed_time = p.current_time = time;
+                 events.push_back(make_primitive_event(p, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, pos, report.force, time));
+-                event_ports.push_back(port);
++                begins.push_back(p.began_at_serial);
+                 next.push_back(p);
+             } else {
+                 Primitive p = *it;
+@@ -181,7 +187,7 @@ static void update_primitives(SystemGestureState &state, const SceTouchData *fro
+                 p.current_force = report.force;
+                 p.current_time = time;
+                 events.push_back(make_primitive_event(p, SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, previous, previous_force, previous_time));
+-                event_ports.push_back(port);
++                begins.push_back(p.began_at_serial);
+                 next.push_back(p);
+             }
+         }
+@@ -193,14 +199,14 @@ static void update_primitives(SystemGestureState &state, const SceTouchData *fro
+                 Primitive ended = p;
+                 ended.current_time = time;
+                 events.push_back(make_primitive_event(ended, SCE_SYSTEM_GESTURE_TOUCH_STATE_END, p.current, p.current_force, p.current_time));
+-                event_ports.push_back(port);
++                begins.push_back(p.began_at_serial);
+             }
+         }
+     }
+ 
+     state.live = std::move(next);
+     state.primitive_events = std::move(events);
+-    state.primitive_event_ports = std::move(event_ports);
++    state.primitive_begins = std::move(begins);
+     ++state.serial;
+ }
+ 
+@@ -283,6 +289,44 @@ static void update_rotation(SystemGestureState &state, Recognizer &rec, uint64_t
+         rec.tracked_count = 0;
+ }
+ 
++static void update_drag(SystemGestureState &state, Recognizer &rec, uint64_t time) {
++    std::erase_if(rec.drags, [&](const Recognizer::Drag &drag) {
++        for (const auto &p : state.live)
++            if (p.id == drag.id && p.began_at_serial == drag.began_at_serial)
++                return false;
++        for (size_t i = 0; i < state.primitive_events.size(); ++i)
++            if (state.primitive_events[i].primitiveID == drag.id && state.primitive_begins[i] == drag.began_at_serial)
++                return false;
++        return true;
++    });
++
++    for (size_t i = state.primitive_events.size(); i > 0; --i) {
++        const auto &e = state.primitive_events[i - 1];
++        if ((e.primitiveID >> 8) != rec.port || e.eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN)
++            continue;
++        const auto begin = state.primitive_begins[i - 1];
++        auto it = std::ranges::find_if(rec.drags, [&](const Recognizer::Drag &d) {
++            return d.id == e.primitiveID && d.began_at_serial == begin;
++        });
++        const bool ended = e.eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END;
++        if (it == rec.drags.end() && (ended || !inside(rec.rect, e.pressedPosition) || !inside(rec.rect, e.currentPosition)))
++            continue;
++        const auto phase = ended ? SCE_SYSTEM_GESTURE_TOUCH_STATE_END
++            : it == rec.drags.end() ? SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN : SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE;
++        auto &out = push_event(state, rec, uint32_t(e.primitiveID) + 1, phase, time).property.drag;
++        out.primitiveID = e.primitiveID;
++        out.currentPosition = e.currentPosition;
++        out.pressedPosition = e.pressedPosition;
++        out.deltaVector = ended ? it->last_delta : e.deltaVector;
++        if (it == rec.drags.end())
++            rec.drags.push_back({ e.primitiveID, begin, e.deltaVector });
++        else if (ended)
++            rec.drags.erase(it);
++        else
++            it->last_delta = e.deltaVector;
++    }
++}
++
+ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+     rec.events.clear();
+     if (rec.primitive_serial == state.serial)
+@@ -293,8 +337,7 @@ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+     rec.updated_time = time;
+ 
+     const auto on_port = [&](const SceSystemGesturePrimitiveTouchEvent &e) {
+-        const size_t index = &e - state.primitive_events.data();
+-        return index < state.primitive_event_ports.size() && state.primitive_event_ports[index] == rec.port;
++        return (e.primitiveID >> 8) == rec.port;
+     };
+ 
+     for (int i = 0; i < rec.tracked_count; ++i) {
+@@ -330,38 +373,9 @@ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+         }
+         break;
+     }
+-    case SCE_SYSTEM_GESTURE_TYPE_DRAG: {
+-        if (rec.tracked_count == 0) {
+-            for (const auto &e : state.primitive_events) {
+-                if (e.eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END || !on_port(e) || !inside(rec.rect, e.pressedPosition))
+-                    continue;
+-                if (distance(e.pressedPosition, e.currentPosition) <= TAP_SLOP)
+-                    continue;
+-                rec.tracked[0] = e.primitiveID;
+-                rec.tracked_count = 1;
+-                rec.active_event = state.next_event_id++;
+-                auto &out = push_event(state, rec, rec.active_event, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, time);
+-                out.property.drag.primitiveID = e.primitiveID;
+-                out.property.drag.deltaVector = delta(e.currentPosition, e.pressedPosition);
+-                out.property.drag.currentPosition = e.currentPosition;
+-                out.property.drag.pressedPosition = e.pressedPosition;
+-                break;
+-            }
+-            break;
+-        }
+-        const auto *e = find_primitive(state, rec.tracked[0]);
+-        if (!e)
+-            break;
+-        const bool ended = e->eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END;
+-        auto &out = push_event(state, rec, rec.active_event, ended ? SCE_SYSTEM_GESTURE_TOUCH_STATE_END : SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, time);
+-        out.property.drag.primitiveID = e->primitiveID;
+-        out.property.drag.deltaVector = e->deltaVector;
+-        out.property.drag.currentPosition = e->currentPosition;
+-        out.property.drag.pressedPosition = e->pressedPosition;
+-        if (ended)
+-            rec.tracked_count = 0;
++    case SCE_SYSTEM_GESTURE_TYPE_DRAG:
++        update_drag(state, rec, time);
+         break;
+-    }
+     case SCE_SYSTEM_GESTURE_TYPE_TAP_AND_HOLD: {
+         const uint64_t hold = rec.param.tapAndHold.timeToInvokeEvent ? rec.param.tapAndHold.timeToInvokeEvent : HOLD_DEFAULT_TIME;
+         if (rec.tracked_count == 0) {
+@@ -449,13 +463,14 @@ static Recognizer *find_recognizer(SystemGestureState &state, Address address) {
+ static void reset_primitives(SystemGestureState &state) {
+     state.live.clear();
+     state.primitive_events.clear();
+-    state.primitive_event_ports.clear();
++    state.primitive_begins.clear();
+     state.sample_time[0] = state.sample_time[1] = 0;
+     ++state.serial;
+     for (auto &[address, rec] : state.recognizers) {
+         rec.events.clear();
+         rec.primitive_serial = state.serial;
+         rec.tracked_count = 0;
++        rec.drags.clear();
+         rec.active_event = 0;
+         rec.tap_count = 0;
+         rec.updated_time = 0;

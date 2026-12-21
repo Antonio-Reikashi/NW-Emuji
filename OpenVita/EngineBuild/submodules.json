@@ -1,0 +1,146 @@
+{
+ "format": 1,
+ "note": "Upstream submodules at the pinned Vita3K revision. Tools/build_engine.py checks every --deps checkout against these commits.",
+ "submodules": [
+  {
+   "path": "external/LibAtrac9",
+   "commit": "82767fe38823c32536726ea798f392b0b49e66b9",
+   "url": "https://github.com/Vita3K/LibAtrac9.git"
+  },
+  {
+   "path": "external/SPIRV-Cross",
+   "commit": "d8e3e2b141b8c8a167b2e3984736a6baacff316c",
+   "url": "https://github.com/KhronosGroup/SPIRV-Cross.git"
+  },
+  {
+   "path": "external/VulkanMemoryAllocator-Hpp",
+   "commit": "3843082eaa6a6f67e6780715fcd602fc81942c9c",
+   "url": "https://github.com/YaaZ/VulkanMemoryAllocator-Hpp"
+  },
+  {
+   "path": "external/boost",
+   "commit": "ff5f55bd97a93b23d6e5cb6d192290fb49b3f002",
+   "url": "https://github.com/Vita3K/ext-boost"
+  },
+  {
+   "path": "external/capstone",
+   "commit": "022575848782a4801fd150fdbc927effcbca0864",
+   "url": "https://github.com/aquynh/capstone.git"
+  },
+  {
+   "path": "external/concurrentqueue",
+   "commit": "9afb99746f0f5fc94ac8aef737053ae0481ba8d1",
+   "url": "https://github.com/cameron314/concurrentqueue.git"
+  },
+  {
+   "path": "external/cubeb",
+   "commit": "4274d032355abe24cf6da0b35fad9b8122ea1f61",
+   "url": "https://github.com/mozilla/cubeb.git"
+  },
+  {
+   "path": "external/dirent",
+   "commit": "31db6474b5231c180bd4618c8c90e43af50c86d0",
+   "url": "https://github.com/tronkko/dirent"
+  },
+  {
+   "path": "external/dlmalloc",
+   "commit": "e98f4ee160380d7c39dc1f04e7488bcf0770d391",
+   "url": "https://github.com/Vita3K/dlmalloc"
+  },
+  {
+   "path": "external/dynarmic",
+   "commit": "86458a0bd369d63ba4c2ef812cacbb6c9080c065",
+   "url": "https://github.com/Vita3K/dynarmic.git"
+  },
+  {
+   "path": "external/ffmpeg",
+   "commit": "eaf918c97e76d3fa7ec5bfea63a307fced559e76",
+   "url": "https://github.com/Vita3K/ffmpeg-core.git"
+  },
+  {
+   "path": "external/fmt",
+   "commit": "1be298e1bd68957e4cd352e1f676f00e07dcfb57",
+   "url": "https://github.com/fmtlib/fmt.git"
+  },
+  {
+   "path": "external/glslang",
+   "commit": "fc9889c889561c5882e83819dcaffef5ed45529b",
+   "url": "https://github.com/KhronosGroup/glslang"
+  },
+  {
+   "path": "external/googletest",
+   "commit": "52eb8108c5bdec04579160ae17225d66034bd723",
+   "url": "https://github.com/google/googletest"
+  },
+  {
+   "path": "external/libadrenotools",
+   "commit": "8fae8ce254dfc1344527e05301e43f37dea2df80",
+   "url": "https://github.com/bylaws/libadrenotools"
+  },
+  {
+   "path": "external/libfat16",
+   "commit": "d9a890b712dcdb46d3d33230997efc59f5ad8d62",
+   "url": "https://github.com/Vita3K/libfat16"
+  },
+  {
+   "path": "external/nativefiledialog-extended",
+   "commit": "fc168e8605bfa51aaec22ab0c4e46b9de665a437",
+   "url": "https://github.com/btzy/nativefiledialog-extended.git"
+  },
+  {
+   "path": "external/printf",
+   "commit": "f08e577d31a8270a14e64603ff6bfdca614ff4d3",
+   "url": "https://github.com/Vita3K/printf"
+  },
+  {
+   "path": "external/psvpfstools",
+   "commit": "e9c5c7c4489a20ce2cb1a8b517caf00556594a12",
+   "url": "https://github.com/Vita3K/psvpfstools.git"
+  },
+  {
+   "path": "external/pugixml",
+   "commit": "c8033ce9d039e7f9d134877c363397b3cfe20816",
+   "url": "https://github.com/zeux/pugixml"
+  },
+  {
+   "path": "external/sdl",
+   "commit": "fa2c02bb6e21974a89ea9824bc53c9932abe5f9c",
+   "url": "https://github.com/libsdl-org/SDL.git"
+  },
+  {
+   "path": "external/spdlog",
+   "commit": "d6c93f38a08b4ea0f8ffcfd7f7857307d5d5c3fa",
+   "url": "https://github.com/gabime/spdlog"
+  },
+  {
+   "path": "external/stb",
+   "commit": "31c1ad37456438565541f4919958214b6e762fb4",
+   "url": "https://github.com/nothings/stb"
+  },
+  {
+   "path": "external/substitute",
+   "commit": "319da6b563d8da689f3b9df2fbb839edd41a1943",
+   "url": "https://github.com/Vita3K/substitute.git"
+  },
+  {
+   "path": "external/tracy",
+   "commit": "05cceee0df3b8d7c6fa87e9638af311dbabc63cb",
+   "url": "https://github.com/wolfpld/tracy.git"
+  },
+  {
+   "path": "external/vita-toolchain",
+   "commit": "43fc1e3c686a1fc035eca583fdfeaa5e6419a61a",
+   "url": "https://github.com/vitasdk/vita-toolchain.git"
+  },
+  {
+   "path": "external/xxHash",
+   "commit": "e626a72bc2321cd320e953a0ccf1584cad60f363",
+   "url": "https://github.com/Cyan4973/xxHash"
+  },
+  {
+   "path": "external/yaml-cpp",
+   "commit": "56e3bb550c91fd7005566f19c079cb7a503223cf",
+   "url": "https://github.com/jbeder/yaml-cpp"
+  }
+ ]
+}

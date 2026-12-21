@@ -1,0 +1,13 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index b86342218a..d6f84d419b 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -390,7 +390,7 @@ EXPORT(int, sceAvPlayerClose, SceUID player_handle) {
+             if (id == thread_id)
+                 continue;
+             if (auto worker = emuenv.kernel.get_thread(id))
+-                worker->remove();
++                worker->remove_dormant();
+         }
+         player_info->ready_workers.clear();
+ #endif

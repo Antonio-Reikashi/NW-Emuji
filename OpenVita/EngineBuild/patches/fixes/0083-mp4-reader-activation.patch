@@ -1,0 +1,92 @@
+diff --git a/vita3k/modules/SceMp4/title_mp4.h b/vita3k/modules/SceMp4/title_mp4.h
+index 73b2d67e64..b1046965c2 100644
+--- a/vita3k/modules/SceMp4/title_mp4.h
++++ b/vita3k/modules/SceMp4/title_mp4.h
+@@ -5,7 +5,6 @@
+ struct EmuEnvState;
+ struct CPUState;
+ namespace title_mp4 {
+-bool supports(EmuEnvState &env);
+ void activate(EmuEnvState &env);
+ std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid);
+ }
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+index 82011cef23..d1754af08b 100644
+--- a/vita3k/modules/SceMp4/title_mp4.inc
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -12,6 +12,7 @@
+ #include <map>
+ #include <mem/functions.h>
+ #include <mutex>
++#include <set>
+ #include <utility>
+ #include <util/log.h>
+ 
+@@ -107,9 +108,10 @@ struct Movie {
+ struct Registry {
+     std::mutex guard;
+     std::map<Address, std::shared_ptr<Movie>> movies;
++    std::set<uint32_t> reported;
+ };
+ 
+-bool unit_call(uint32_t nid) {
++bool implemented(uint32_t nid) {
+     switch (nid) {
+     case open_file_nid:
+     case close_file_nid:
+@@ -120,6 +122,14 @@ bool unit_call(uint32_t nid) {
+     case next_nid:
+     case data_nid:
+     case release_nid:
++        return true;
++    default: return false;
++    }
++}
++bool unit_call(uint32_t nid) {
++    if (implemented(nid))
++        return true;
++    switch (nid) {
+     case 0x32a15788:
+     case 0x40c64dc0:
+     case 0x96676ba0:
+@@ -345,16 +355,23 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+ }
+ }
+ 
+-bool supports(EmuEnvState &env) {
+-    return !env.io.title_id.empty();
+-}
+ void activate(EmuEnvState &env) { env.kernel.obj_store.create<Registry>(); }
+ std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid) {
+-    if (!unit_call(nid) || !supports(env))
++    if (!unit_call(nid))
+         return {};
+     auto *registry = env.kernel.obj_store.find<Registry>();
+     if (!registry)
+         return {};
++    if (!implemented(nid)) {
++        bool first;
++        {
++            const std::lock_guard lock(registry->guard);
++            first = registry->reported.insert(nid).second;
++        }
++        if (first)
++            LOG_WARN("SceMp4 HLE has no verified behaviour for NID {}, returning an error", log_hex(nid));
++        return CallResult{ .regs = { unsupported }, .count = 1 };
++    }
+     const uint32_t rc = dispatch(*registry, env, nid, cpu.get_reg(0), cpu.get_reg(1), cpu.get_reg(2), cpu.get_reg(3));
+     return CallResult{ .regs = { rc }, .count = 1 };
+ }
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 85262e04fb..f9ddc49cf3 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -269,7 +269,7 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+ #endif
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+         if (module_path == "vs0:sys/external/libscemp4.suprx" &&
+-            emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC && title_mp4::supports(emuenv) &&
++            emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC &&
+             firmware_hle::module_missing(emuenv.vita_fs_path, "vs0/sys/external/libscemp4.suprx", emuenv.io.case_isens_find_enabled)) {
+             title_mp4::activate(emuenv);
+             use_hle = true;

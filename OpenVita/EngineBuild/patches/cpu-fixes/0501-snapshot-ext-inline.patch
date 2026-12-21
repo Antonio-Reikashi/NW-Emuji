@@ -1,0 +1,43 @@
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 14c9d13efc..b5ca1d43a5 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1217,6 +1217,18 @@ static_assert(sizeof(DirectLinkEntry) <= 4 * sizeof(DirectOp));
+ #endif
+ #endif
+ }
++[[gnu::always_inline]] inline void d_snap_ext(uint32_t* dst,const uint32_t* src,unsigned lo,unsigned hi) {
++    unsigned g=lo>>2;
++    const unsigned end=(hi+3u)>>2;
++    switch(end-g) {
++#define D_SNAP_GROUP(n) case n:__builtin_memcpy_inline(dst+4*g,src+4*g,16);++g;[[fallthrough]];
++    D_SNAP_GROUP(16) D_SNAP_GROUP(15) D_SNAP_GROUP(14) D_SNAP_GROUP(13) D_SNAP_GROUP(12) D_SNAP_GROUP(11)
++    D_SNAP_GROUP(10) D_SNAP_GROUP(9) D_SNAP_GROUP(8) D_SNAP_GROUP(7) D_SNAP_GROUP(6) D_SNAP_GROUP(5)
++    D_SNAP_GROUP(4) D_SNAP_GROUP(3) D_SNAP_GROUP(2) D_SNAP_GROUP(1)
++#undef D_SNAP_GROUP
++    default:break;
++    }
++}
+ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     static const void* const table[]={
+ #define X(n) &&L_##n,
+@@ -1285,8 +1297,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+             std::memcpy(direct_snap.r.data(),state.r.data(),sizeof(state.r));
+             direct_snap.cpsr=state.cpsr;direct_snap.fpscr=state.fpscr;direct_snap.check=state.check;
+             if(input->direct_ext_hi>input->direct_ext_lo)
+-                std::memcpy(direct_snap.ext.data()+input->direct_ext_lo,state.ext.data()+input->direct_ext_lo,
+-                    size_t(input->direct_ext_hi-input->direct_ext_lo)*sizeof(uint32_t));
++                d_snap_ext(direct_snap.ext.data(),state.ext.data(),input->direct_ext_lo,input->direct_ext_hi);
+         }
+ #endif
+ #if OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
+@@ -1322,8 +1333,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+             direct_snap_lo=fe_lo;direct_snap_hi=fe_hi;
+             std::memcpy(direct_snap.r.data(),state.r.data(),sizeof(state.r));
+             direct_snap.cpsr=state.cpsr;direct_snap.fpscr=state.fpscr;direct_snap.check=state.check;
+-            if(fe_hi>fe_lo)
+-                std::memcpy(direct_snap.ext.data()+fe_lo,state.ext.data()+fe_lo,size_t(fe_hi-fe_lo)*sizeof(uint32_t));
++            if(fe_hi>fe_lo)d_snap_ext(direct_snap.ext.data(),state.ext.data(),fe_lo,fe_hi);
+         }
+         LG=direct_log.data();
+         goto *dop->h;

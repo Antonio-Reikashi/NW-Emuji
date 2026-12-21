@@ -1,0 +1,51 @@
+diff --git a/src/citra_libretro/emu_window/libretro_window.cpp b/src/citra_libretro/emu_window/libretro_window.cpp
+index 307e14af61..cf239f4f4b 100644
+--- a/src/citra_libretro/emu_window/libretro_window.cpp
++++ b/src/citra_libretro/emu_window/libretro_window.cpp
+@@ -5,6 +5,8 @@
+ #ifdef ENABLE_OPENGL
+ #include <glad/glad.h>
+ #endif
++#include <algorithm>
++#include <cmath>
+ #include <libretro.h>
+ 
+ #include "audio_core/audio_types.h"
+@@ -255,25 +257,29 @@ LayoutGeometry ComputeLayoutGeometry() {
+         baseX *= scaling;
+         baseY *= scaling;
+         break;
+-    case Settings::LayoutOption::LargeScreen:
++    case Settings::LayoutOption::LargeScreen: {
++        const float proportion = std::max(1.0f, Settings::values.large_screen_proportion.GetValue());
+         if (swapped) { // Bottom screen biggest
+-            baseX = Core::kScreenBottomWidth + Core::kScreenTopWidth / 4;
++            baseX = Core::kScreenBottomWidth +
++                    static_cast<unsigned>(Core::kScreenTopWidth / proportion);
+             baseY = Core::kScreenBottomHeight;
+         } else { // Top screen biggest
+-            baseX = Core::kScreenTopWidth + Core::kScreenBottomWidth / 4;
++            baseX = Core::kScreenTopWidth +
++                    static_cast<unsigned>(Core::kScreenBottomWidth / proportion);
+             baseY = Core::kScreenTopHeight;
+         }
+ 
+-        if (scaling < 4) {
+-            // Unfortunately, to get this aspect ratio correct (and have non-blurry 1x scaling),
+-            //  we have to have a pretty large buffer for the minimum ratio.
+-            baseX *= 4;
+-            baseY *= 4;
++        if (proportion > 1.0f) {
++            const unsigned factor = std::max(static_cast<unsigned>(scaling),
++                                             static_cast<unsigned>(std::ceil(proportion)));
++            baseX *= factor;
++            baseY *= factor;
+         } else {
+             baseX *= scaling;
+             baseY *= scaling;
+         }
+         break;
++    }
+     case Settings::LayoutOption::SideScreen:
+         baseX = Core::kScreenBottomWidth + Core::kScreenTopWidth;
+         baseY = Core::kScreenTopHeight;

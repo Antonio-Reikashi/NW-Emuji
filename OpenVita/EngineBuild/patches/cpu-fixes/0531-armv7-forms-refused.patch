@@ -1,0 +1,116 @@
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 3efd899..3f838e1 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -282,6 +282,38 @@ template<unsigned bits,unsigned parity> Value vector_deinterleave_lower(Value a,
+     }
+     return out;
+ }
++template<unsigned bits,bool is_signed> Value vector_rounding_shift_left(Value a,Value b) {
++    Value out;out.active_bits=std::min(a.active_bits,b.active_bits);
++    for(unsigned i=0;i<128/bits;i++) {
++        const unsigned encoded=unsigned(lane<bits>(b,i)&255);
++        const int amount=encoded<128?int(encoded):int(encoded)-256;
++        const uint64_t value=lane<bits>(a,i);
++        uint64_t result=0;
++        if(amount>=0) result=amount>=int(bits)?0:value<<amount;
++        else if(is_signed?amount>-int(bits):amount>=-int(bits)) {
++            const unsigned right=unsigned(-amount);
++            const uint64_t round=(value>>(right-1))&1;
++            const uint64_t moved=right>=bits?0:is_signed?uint64_t(sign_extend_lane<bits>(value)>>right):value>>right;
++            result=moved+round;
++        }
++        set_lane<bits>(out,i,result);
++    }
++    return out;
++}
++uint32_t unsigned_recip_estimate(uint32_t value) {
++    if(!(value&0x80000000u))return 0xffffffffu;
++    const uint64_t a=uint64_t(value>>23)*2+1;
++    const uint64_t estimate=((uint64_t(1)<<19)/a+1)/2;
++    return uint32_t(0x100u|(estimate&0xffu))<<23;
++}
++uint32_t unsigned_recip_sqrt_estimate(uint32_t value) {
++    if(!(value&0xc0000000u))return 0xffffffffu;
++    uint64_t a=value>>23;
++    a=a<256?a*2+1:(a|1)*2;
++    uint64_t b=512;
++    while(a*(b+1)*(b+1)<(uint64_t(1)<<28))++b;
++    return uint32_t(0x100u|(((b+1)/2)&0xffu))<<23;
++}
+ template<unsigned bits> Value vector_logical_variable_shift(Value a,Value b) {
+     Value out;out.active_bits=std::min(a.active_bits,b.active_bits);
+     for(unsigned i=0;i<128/bits;i++) {
+diff --git a/src/execute_op.inc b/src/execute_op.inc
+index 3ef6d1f..40b6a4c 100644
+--- a/src/execute_op.inc
++++ b/src/execute_op.inc
+@@ -169,7 +169,7 @@
+         case O::LeastSignificantWord:out.lo=uint32_t(x);break;
+         case O::LeastSignificantHalf:out.lo=uint16_t(x);break;
+         case O::LeastSignificantByte:out.lo=uint8_t(x);break;
+-        case O::MostSignificantWord:out.lo=x>>32;break;
++        case O::MostSignificantWord:out.lo=x>>32;out.carry=(x>>31)&1;break;
+         case O::MostSignificantBit:out.lo=(x>>31)&1;break;
+         case O::IsZero32:out.lo=uint32_t(x)==0;break;
+         case O::IsZero64:out.lo=x==0;break;
+@@ -342,6 +342,20 @@
+ #define VECTOR_DEINTERLEAVE_LOWER(width) case O::VectorDeinterleaveEvenLower##width:out=vector_deinterleave_lower<width,0>(a,b);break;case O::VectorDeinterleaveOddLower##width:out=vector_deinterleave_lower<width,1>(a,b);break
+         VECTOR_DEINTERLEAVE_LOWER(8);VECTOR_DEINTERLEAVE_LOWER(16);VECTOR_DEINTERLEAVE_LOWER(32);
+ #undef VECTOR_DEINTERLEAVE_LOWER
++#define VECTOR_ROUNDING_SHIFT(width) case O::VectorRoundingShiftLeftS##width:out=vector_rounding_shift_left<width,true>(a,b);break;case O::VectorRoundingShiftLeftU##width:out=vector_rounding_shift_left<width,false>(a,b);break
++        VECTOR_ROUNDING_SHIFT(8);VECTOR_ROUNDING_SHIFT(16);VECTOR_ROUNDING_SHIFT(32);VECTOR_ROUNDING_SHIFT(64);
++#undef VECTOR_ROUNDING_SHIFT
++        case O::VectorUnsignedRecipEstimate:case O::VectorUnsignedRecipSqrtEstimate:{
++            const bool root=op.opcode==O::VectorUnsignedRecipSqrtEstimate;
++            out.active_bits=a.active_bits;
++            for(unsigned i=0;i<4;i++)set_lane<32>(out,i,root?unsigned_recip_sqrt_estimate(uint32_t(lane<32>(a,i))):unsigned_recip_estimate(uint32_t(lane<32>(a,i))));
++            break;
++        }
++        case O::SignedSaturatedAddWithFlag32:case O::SignedSaturatedSubWithFlag32:{
++            const int64_t wide=op.opcode==O::SignedSaturatedAddWithFlag32?int64_t(int32_t(x))+int32_t(y):int64_t(int32_t(x))-int32_t(y);
++            const int64_t clamped=std::clamp<int64_t>(wide,INT32_MIN,INT32_MAX);
++            out.lo=uint32_t(int32_t(clamped));out.overflow=clamped!=wide;break;
++        }
+ #define VECTOR_VARIABLE_SHIFT(width) case O::VectorLogicalVShift##width:out=vector_logical_variable_shift<width>(a,b);break
+         VECTOR_VARIABLE_SHIFT(8);VECTOR_VARIABLE_SHIFT(16);VECTOR_VARIABLE_SHIFT(32);VECTOR_VARIABLE_SHIFT(64);
+ #undef VECTOR_VARIABLE_SHIFT
+diff --git a/src/supported_ops.inc b/src/supported_ops.inc
+index b4df33e..12e51ad 100644
+--- a/src/supported_ops.inc
++++ b/src/supported_ops.inc
+@@ -425,3 +425,15 @@ SUPPORTED(VectorTable) SUPPORTED(VectorTableLookup64)
+ SUPPORTED(FPVectorToHalf32) SUPPORTED(FPVectorFromHalf32)
+ SUPPORTED(VectorPopulationCount) SUPPORTED(VectorSignExtend64) SUPPORTED(VectorZeroExtend64) SUPPORTED(VectorEqual128) SUPPORTED(VectorPolynomialMultiply8) SUPPORTED(VectorTranspose64) SUPPORTED(VectorAbs8) SUPPORTED(VectorInterleaveLower8) SUPPORTED(VectorInterleaveUpper8) SUPPORTED(VectorDeinterleaveEven8) SUPPORTED(VectorDeinterleaveOdd8) SUPPORTED(VectorSignedSaturatedAdd8) SUPPORTED(VectorSignedSaturatedSub8) SUPPORTED(VectorUnsignedSaturatedAdd8) SUPPORTED(VectorUnsignedSaturatedSub8) SUPPORTED(VectorSignedSaturatedAbs8) SUPPORTED(VectorSignedSaturatedNeg8) SUPPORTED(VectorSignedSaturatedShiftLeft8) SUPPORTED(VectorUnsignedSaturatedShiftLeft8) SUPPORTED(VectorSignedSaturatedShiftLeftUnsigned8) SUPPORTED(VectorAbs16) SUPPORTED(VectorInterleaveLower16) SUPPORTED(VectorInterleaveUpper16) SUPPORTED(VectorDeinterleaveEven16) SUPPORTED(VectorDeinterleaveOdd16) SUPPORTED(VectorSignedSaturatedAdd16) SUPPORTED(VectorSignedSaturatedSub16) SUPPORTED(VectorUnsignedSaturatedAdd16) SUPPORTED(VectorUnsignedSaturatedSub16) SUPPORTED(VectorSignedSaturatedAbs16) SUPPORTED(VectorSignedSaturatedNeg16) SUPPORTED(VectorSignedSaturatedShiftLeft16) SUPPORTED(VectorUnsignedSaturatedShiftLeft16) SUPPORTED(VectorSignedSaturatedShiftLeftUnsigned16) SUPPORTED(VectorAbs32) SUPPORTED(VectorInterleaveLower32) SUPPORTED(VectorInterleaveUpper32) SUPPORTED(VectorDeinterleaveEven32) SUPPORTED(VectorDeinterleaveOdd32) SUPPORTED(VectorSignedSaturatedAdd32) SUPPORTED(VectorSignedSaturatedSub32) SUPPORTED(VectorUnsignedSaturatedAdd32) SUPPORTED(VectorUnsignedSaturatedSub32) SUPPORTED(VectorSignedSaturatedAbs32) SUPPORTED(VectorSignedSaturatedNeg32) SUPPORTED(VectorSignedSaturatedShiftLeft32) SUPPORTED(VectorUnsignedSaturatedShiftLeft32) SUPPORTED(VectorSignedSaturatedShiftLeftUnsigned32) SUPPORTED(VectorAbs64) SUPPORTED(VectorInterleaveLower64) SUPPORTED(VectorInterleaveUpper64) SUPPORTED(VectorDeinterleaveEven64) SUPPORTED(VectorDeinterleaveOdd64) SUPPORTED(VectorSignedSaturatedAdd64) SUPPORTED(VectorSignedSaturatedSub64) SUPPORTED(VectorUnsignedSaturatedAdd64) SUPPORTED(VectorUnsignedSaturatedSub64) SUPPORTED(VectorSignedSaturatedAbs64) SUPPORTED(VectorSignedSaturatedNeg64) SUPPORTED(VectorSignedSaturatedShiftLeft64) SUPPORTED(VectorUnsignedSaturatedShiftLeft64) SUPPORTED(VectorSignedSaturatedShiftLeftUnsigned64) SUPPORTED(VectorCountLeadingZeros8) SUPPORTED(VectorSignedAbsoluteDifference8) SUPPORTED(VectorUnsignedAbsoluteDifference8) SUPPORTED(VectorMultiplySignedWiden8) SUPPORTED(VectorPairedAddSignedWiden8) SUPPORTED(VectorBroadcastLower8) SUPPORTED(VectorBroadcastElementLower8) SUPPORTED(VectorCountLeadingZeros16) SUPPORTED(VectorSignedAbsoluteDifference16) SUPPORTED(VectorUnsignedAbsoluteDifference16) SUPPORTED(VectorMultiplySignedWiden16) SUPPORTED(VectorPairedAddSignedWiden16) SUPPORTED(VectorBroadcastLower16) SUPPORTED(VectorBroadcastElementLower16) SUPPORTED(VectorCountLeadingZeros32) SUPPORTED(VectorSignedAbsoluteDifference32) SUPPORTED(VectorUnsignedAbsoluteDifference32) SUPPORTED(VectorMultiplySignedWiden32) SUPPORTED(VectorPairedAddSignedWiden32) SUPPORTED(VectorBroadcastLower32) SUPPORTED(VectorBroadcastElementLower32) SUPPORTED(VectorSignedSaturatedNarrowToSigned16) SUPPORTED(VectorSignedSaturatedNarrowToUnsigned16) SUPPORTED(VectorUnsignedSaturatedNarrow16) SUPPORTED(VectorSignedSaturatedNarrowToSigned32) SUPPORTED(VectorSignedSaturatedNarrowToUnsigned32) SUPPORTED(VectorUnsignedSaturatedNarrow32) SUPPORTED(VectorSignedSaturatedNarrowToSigned64) SUPPORTED(VectorSignedSaturatedNarrowToUnsigned64) SUPPORTED(VectorUnsignedSaturatedNarrow64) SUPPORTED(VectorSignedSaturatedDoublingMultiplyHigh16) SUPPORTED(VectorSignedSaturatedDoublingMultiplyHighRounding16) SUPPORTED(VectorSignedSaturatedDoublingMultiplyLong16) SUPPORTED(VectorSignedSaturatedDoublingMultiplyHigh32) SUPPORTED(VectorSignedSaturatedDoublingMultiplyHighRounding32) SUPPORTED(VectorSignedSaturatedDoublingMultiplyLong32)
+ #endif
++SUPPORTED(VectorRoundingShiftLeftS8)
++SUPPORTED(VectorRoundingShiftLeftS16)
++SUPPORTED(VectorRoundingShiftLeftS32)
++SUPPORTED(VectorRoundingShiftLeftS64)
++SUPPORTED(VectorRoundingShiftLeftU8)
++SUPPORTED(VectorRoundingShiftLeftU16)
++SUPPORTED(VectorRoundingShiftLeftU32)
++SUPPORTED(VectorRoundingShiftLeftU64)
++SUPPORTED(VectorUnsignedRecipEstimate)
++SUPPORTED(VectorUnsignedRecipSqrtEstimate)
++SUPPORTED(SignedSaturatedAddWithFlag32)
++SUPPORTED(SignedSaturatedSubWithFlag32)
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 3188be2..07a0944 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -412,7 +412,13 @@ void Engine::build_threaded(const PrivateExecutable& input) {
+         case O::SignExtendWordToLong:v1(TH_SXW2L_S,0);break;
+         case O::LeastSignificantByte:v1(TH_LSB_S,0);break;
+         case O::LeastSignificantHalf:v1(TH_LSH_S,0);break;
+-        case O::MostSignificantWord:v1(TH_MSW_S,0);break;
++        case O::MostSignificantWord:{
++            bool carry=false;
++            for(size_t k=index+1;k<p.ops.size()&&!carry;k++)
++                carry=p.ops[k].opcode==O::GetCarryFromOp&&!p.ops[k].arg(0).immediate&&p.ops[k].arg(0).value==index;
++            if(!carry)v1(TH_MSW_S,0);
++            break;
++        }
+         case O::MostSignificantBit:v1(TH_MSB_S,0);break;
+         case O::IsZero32:v1(TH_ISZERO32_S,0);break;
+         case O::IsZero64:v1(TH_ISZERO64_S,0);break;

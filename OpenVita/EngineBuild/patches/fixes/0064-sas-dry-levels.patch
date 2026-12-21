@@ -1,0 +1,68 @@
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index fec4165df2..66c1cbd51c 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -36,10 +36,13 @@ struct MixingVoice {
+     SimpleEnvelope envelope;
+     int pitch = 4096;
+     int left = 4096, right = 4096;
++    int previous_left = 4096, previous_right = 4096;
+     bool looping = false, started = false, paused = false;
+     Resampler resampler;
+ 
+     void trigger() {
++        previous_left = left;
++        previous_right = right;
+         envelope.key_on();
+         playing_pcm = configured_pcm;
+         started = playing_pcm.samples > 0 || decoder.start(data.data(), data.size(), looping);
+@@ -72,13 +75,26 @@ struct Mixer {
+ 
+     using PcmBuffers = std::array<const uint8_t *, 32>;
+     void render(uint8_t *dst, const PcmBuffers &pcm = {}) {
++        const int ramp = std::min(grain, 256);
++        std::array<std::array<int, 2>, 32> steps{};
++        for (size_t id = 0; id < voices.size(); ++id) {
++            const auto &v = voices[id];
++            if (v.left != v.previous_left || v.right != v.previous_right) {
++                steps[id][0] = (v.left - v.previous_left) * 65536 / ramp;
++                steps[id][1] = (v.right - v.previous_right) * 65536 / ramp;
++            }
++        }
+         for (int i = 0; i < grain; ++i) {
+             int32_t left = 0, right = 0;
+             for (size_t id = 0; id < voices.size(); ++id) {
+                 auto &voice = voices[id];
+                 const int sample = voice.tick(pcm[id]);
+-                left += (sample * voice.left) >> 12;
+-                right += (sample * voice.right) >> 12;
++                if (sample) {
++                    const int l = i < ramp ? voice.previous_left + ((steps[id][0] * i) >> 16) : voice.left;
++                    const int r = i < ramp ? voice.previous_right + ((steps[id][1] * i) >> 16) : voice.right;
++                    left += (sample * l) >> 12;
++                    right += (sample * r) >> 12;
++                }
+             }
+             if (master_frame < 256) {
+                 for (int stage = 0; stage < 3; ++stage) {
+@@ -92,6 +108,8 @@ struct Mixer {
+         }
+         for (size_t id = 0; id < voices.size(); ++id) {
+             auto &voice = voices[id];
++            voice.previous_left = voice.left;
++            voice.previous_right = voice.right;
+             if (voice.started && !voice.paused && voice.playing_pcm.samples) {
+                 PcmReader reader{voice.playing_pcm, pcm[id]};
+                 voice.started = voice.resampler.advance(reader) && voice.resampler.drained == 0;
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index 4b9e017d78..06aac8bc58 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -131,7 +131,6 @@ EXPORT(int, sceSasGetEndState, int id) {
+ EXPORT(int, sceSasSetVolume, int id, int left, int right, int wet_l, int wet_r) {
+     return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
+         for (int level : {left, right, wet_l, wet_r}) if (level < -4096 || level > 4096) return sas_bad_volume;
+-        if (wet_l || wet_r) return sas_unsupported;
+         v.left = left;
+         v.right = right;
+         return 0;

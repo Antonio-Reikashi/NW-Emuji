@@ -1,0 +1,262 @@
+diff --git a/vita3k/modules/SceMp4/audio_esds.h b/vita3k/modules/SceMp4/audio_esds.h
+new file mode 100644
+index 0000000000..071fcaca58
+--- /dev/null
++++ b/vita3k/modules/SceMp4/audio_esds.h
+@@ -0,0 +1,183 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "guest_avio.h"
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <span>
++
++namespace mp4_guest {
++struct AudioBitrates {
++    uint32_t maximum;
++    uint32_t average;
++};
++
++namespace esds_detail {
++struct Range {
++    int64_t begin, end;
++    int64_t size() const { return end - begin; }
++
++    bool skip(uint64_t count) {
++        if (count > static_cast<uint64_t>(size())) return false;
++        begin += static_cast<int64_t>(count);
++        return true;
++    }
++};
++constexpr uint32_t fourcc(const char (&s)[5]) {
++    return uint32_t(s[0]) << 24 | uint32_t(s[1]) << 16 | uint32_t(s[2]) << 8 | uint32_t(s[3]);
++}
++inline uint32_t be32(const uint8_t *p) {
++    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
++}
++
++class Reader {
++    Mp4SeekableInput &input;
++    unsigned headers = 65536;
++
++    bool take(Range &r, std::span<uint8_t> dst) {
++        if (dst.size() > static_cast<uint64_t>(r.size()) ||
++            input.seek(r.begin, SEEK_SET) != r.begin) return false;
++        while (!dst.empty()) {
++            const int n = input.read(dst.data(), static_cast<int>(dst.size()));
++            if (n <= 0 || static_cast<size_t>(n) > dst.size()) return false;
++            dst = dst.subspan(static_cast<size_t>(n));
++            r.begin += n;
++        }
++        return true;
++    }
++    bool subrange(Range &r, uint64_t count, Range &child) {
++        const auto start = r.begin;
++        if (!r.skip(count)) return false;
++        child = {start, r.begin};
++        return true;
++    }
++    bool box(Range &r, uint32_t &kind, Range &body) {
++        if (!headers) return false;
++        --headers;
++        uint8_t h[8];
++        const auto total = static_cast<uint64_t>(r.size());
++        if (!take(r, h)) return false;
++        uint64_t bytes = be32(h);
++        kind = be32(h + 4);
++        unsigned consumed = 8;
++        if (bytes == 1) {
++            if (!take(r, h)) return false;
++            consumed = 16;
++            bytes = (uint64_t(be32(h)) << 32) | be32(h + 4);
++        } else if (bytes == 0) bytes = total;
++        return bytes >= consumed && subrange(r, bytes - consumed, body);
++    }
++    bool find(Range parent, uint32_t type, Range &out) {
++        while (parent.size()) {
++            uint32_t kind;
++            if (!box(parent, kind, out)) return false;
++            if (kind == type) return true;
++        }
++        return false;
++    }
++
++    bool descriptor(Range &list, uint8_t &kind, Range &out) {
++        if (!headers || !take(list, {&kind, 1})) return false;
++        --headers;
++        uint32_t bytes = 0;
++        for (unsigned i = 0; i < 4; ++i) {
++            uint8_t v;
++            if (!take(list, {&v, 1})) return false;
++            bytes = (bytes << 7) | (v & 127u);
++            if (!(v & 128u)) return subrange(list, bytes, out);
++        }
++        return false;
++    }
++
++    std::optional<AudioBitrates> decoder_config(Range data) {
++        uint8_t h[13];
++        if (!take(data, h) || h[0] != 0x40 || (h[1] >> 2) != 5 || !(h[1] & 1)) return {};
++        const AudioBitrates rates{be32(h + 5), be32(h + 9)};
++        bool config_found = false;
++        while (data.size()) {
++            uint8_t kind;
++            Range payload{};
++            if (!descriptor(data, kind, payload)) return {};
++            if (kind == 5) {
++                if (config_found || payload.size() < 2) return {};
++                config_found = true;
++            }
++        }
++        return config_found ? std::optional<AudioBitrates>(rates) : std::nullopt;
++    }
++    std::optional<AudioBitrates> elementary_stream(Range data) {
++        uint8_t es_header[3];
++        if (!take(data, es_header)) return {};
++        const auto flags = es_header[2];
++        if ((flags & 0x80) && !data.skip(2)) return {};
++        if (flags & 0x40) {
++            uint8_t length;
++            if (!take(data, {&length, 1}) || !data.skip(length)) return {};
++        }
++        if ((flags & 0x20) && !data.skip(2)) return {};
++        std::optional<AudioBitrates> rates;
++        while (data.size()) {
++            uint8_t kind;
++            Range payload{};
++            if (!descriptor(data, kind, payload)) return {};
++            if (kind == 4) {
++                if (rates) return {};
++                rates = decoder_config(payload);
++                if (!rates) return {};
++            }
++        }
++        return rates;
++    }
++
++    std::optional<AudioBitrates> audio_description(Range track, std::optional<uint32_t> selection) {
++        Range mdia{}, handler{}, minf{}, stbl{}, stsd{};
++        uint8_t h[8];
++        if (!find(track, fourcc("mdia"), mdia) || !find(mdia, fourcc("hdlr"), handler) ||
++            !handler.skip(8) || !take(handler, {h, 4}) || be32(h) != fourcc("soun") ||
++            !find(mdia, fourcc("minf"), minf) || !find(minf, fourcc("stbl"), stbl) ||
++            !find(stbl, fourcc("stsd"), stsd) || !take(stsd, h) || h[0]) return {};
++        const uint32_t count = be32(h + 4);
++        const uint32_t index = selection.value_or(1);
++        if ((!selection && count != 1) || !index || index > count) return {};
++        Range sample{};
++        uint32_t kind;
++        for (uint32_t n = 0; n < index; ++n)
++            if (!box(stsd, kind, sample)) return {};
++        if (kind != fourcc("mp4a") || !sample.skip(8) || !take(sample, {h, 2}) ||
++            h[0] || h[1] || !sample.skip(18)) return {};
++        Range esds{}, es{};
++        uint8_t tag;
++        if (!find(sample, fourcc("esds"), esds) || !take(esds, {h, 4}) || be32(h) != 0 ||
++            !descriptor(esds, tag, es) || tag != 3 || esds.size()) return {};
++        return elementary_stream(es);
++    }
++
++public:
++    explicit Reader(Mp4SeekableInput &source) : input(source) {}
++    std::optional<AudioBitrates> read(int64_t length, uint32_t id, std::optional<uint32_t> index) {
++        Range moov{};
++        if (length < 8 || !id || !find({0, length}, fourcc("moov"), moov)) return {};
++        while (moov.size()) {
++            Range track{}, tkhd{};
++            uint32_t kind;
++            if (!box(moov, kind, track)) return {};
++            if (kind != fourcc("trak")) continue;
++            uint8_t h[4];
++            if (!find(track, fourcc("tkhd"), tkhd) || !take(tkhd, h) || h[0] > 1 ||
++                !tkhd.skip(h[0] == 1 ? 16 : 8) || !take(tkhd, h)) return {};
++            if (be32(h) == id) return audio_description(track, index);
++        }
++        return {};
++    }
++};
++}
++
++inline std::optional<AudioBitrates> aac_esds_bitrates(Mp4SeekableInput &source, uint32_t track_id,
++        std::optional<uint32_t> sample_description = std::nullopt) {
++    const auto position = source.seek(0, SEEK_CUR);
++    if (position < 0) return {};
++    auto result = esds_detail::Reader(source).read(source.size(), track_id, sample_description);
++    return source.seek(position, SEEK_SET) == position ? result : std::nullopt;
++}
++}
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+index 616549930e..8567635bd8 100644
+--- a/vita3k/modules/SceMp4/title_mp4.inc
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -65,6 +65,7 @@ struct Movie {
+     Mp4AccessUnit unit{};
+     uint64_t duration = 0, delivered = 0;
+     std::vector<bool> enabled;
++    std::vector<std::optional<mp4_guest::AudioBitrates>> audio_rates;
+     std::optional<uint32_t> read_span;
+     uint32_t movie_capacity = 0;
+     MemState &mem;
+@@ -87,6 +88,15 @@ struct Movie {
+         auto next = std::make_unique<Mp4AccessUnitReader>();
+         if (!mp4_movie_duration(*file, duration) || next->open(std::move(file)) < 0)
+             return false;
++        std::vector<std::optional<mp4_guest::AudioBitrates>> rates;
++        for (int i = 0; const AVStream *stream = next->stream(i); ++i) {
++            auto &entry = rates.emplace_back();
++            if (stream->codecpar->codec_id == AV_CODEC_ID_AAC && stream->id > 0) {
++                if (auto metadata = GuestFile::open(env, path))
++                    entry = mp4_guest::aac_esds_bitrates(*metadata, static_cast<uint32_t>(stream->id));
++            }
++        }
++        audio_rates = std::move(rates);
+         reader = std::move(next);
+         current = false;
+         return true;
+@@ -223,7 +233,8 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+         if (!size || size > 62u + (video ? 48u : 5u) || !is_valid_addr_len(env.mem, c, size))
+             return SCE_ERROR_ERRNO_EINVAL;
+         auto *out = Ptr<uint8_t>(c).get(env.mem);
+-        if (!mp4_guest::describe_track(*stream, { out, size }))
++        const auto *rates = b < movie->audio_rates.size() && movie->audio_rates[b] ? &*movie->audio_rates[b] : nullptr;
++        if (!mp4_guest::describe_track(*stream, { out, size }, rates))
+             return unsupported;
+         if (video && movie->read_span) {
+             const uint32_t capacity = *movie->read_span;
+diff --git a/vita3k/modules/SceMp4/track_descriptor.h b/vita3k/modules/SceMp4/track_descriptor.h
+index e1b9b22ea6..2af994c653 100644
+--- a/vita3k/modules/SceMp4/track_descriptor.h
++++ b/vita3k/modules/SceMp4/track_descriptor.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
+ #include "track_avc_parameters.h"
++#include "audio_esds.h"
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstring>
+@@ -27,7 +28,7 @@ inline size_t track_descriptor_size(const AVStream &stream) {
+     return 62u + static_cast<size_t>(p->extradata_size);
+ }
+ 
+-inline bool describe_track(const AVStream &stream, std::span<uint8_t> output) {
++inline bool describe_track(const AVStream &stream, std::span<uint8_t> output, const AudioBitrates *audio_rates = nullptr) {
+     const auto size = track_descriptor_size(stream);
+     if (!size || output.size() < size) return false;
+     const auto &p = *stream.codecpar;
+@@ -56,7 +57,12 @@ inline bool describe_track(const AVStream &stream, std::span<uint8_t> output) {
+         word(4, 2);
+         word(8, p.sample_rate);
+         word(12, 16);
+-        word(20, static_cast<uint32_t>(std::clamp<int64_t>(p.bit_rate, 0, UINT32_MAX)));
++        if (audio_rates) {
++            word(16, audio_rates->maximum);
++            word(20, audio_rates->average);
++        } else if (p.bit_rate > 0) {
++            word(20, static_cast<uint32_t>(std::min<int64_t>(p.bit_rate, UINT32_MAX)));
++        }
+         word(24, 0);
+         word(28, p.ch_layout.nb_channels);
+     }

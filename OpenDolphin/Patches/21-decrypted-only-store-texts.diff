@@ -1,0 +1,98 @@
+diff --git a/Source/Core/Core/DSP/DSPCore.cpp b/Source/Core/Core/DSP/DSPCore.cpp
+index 55293ff03e..acbe3a6b68 100644
+--- a/Source/Core/Core/DSP/DSPCore.cpp
++++ b/Source/Core/Core/DSP/DSPCore.cpp
+@@ -74,8 +74,12 @@ static bool VerifyRoms(const SDSP& dsp)
+   {
+     if (AskYesNoFmtT("Your DSP ROMs have incorrect hashes.\n\n"
+                      "Delete the dsp_rom.bin and dsp_coef.bin files in the GC folder in the User "
++#ifdef NW_DECRYPTED_ONLY
++                     "folder to use the free DSP ROM.\n\n"
++#else
+                      "folder to use the free DSP ROM, or replace them with good dumps from a real "
+                      "GameCube/Wii.\n\n"
++#endif
+                      "Would you like to stop now to fix the problem?\n"
+                      "If you select \"No\", audio might be garbled."))
+     {
+@@ -89,8 +93,12 @@ static bool VerifyRoms(const SDSP& dsp)
+             "You are using an old free DSP ROM made by the Dolphin Team.\n"
+             "Due to emulation accuracy improvements, this ROM no longer works correctly.\n\n"
+             "Delete the dsp_rom.bin and dsp_coef.bin files in the GC folder in the User folder "
++#ifdef NW_DECRYPTED_ONLY
++            "to use the most recent free DSP ROM.\n\n"
++#else
+             "to use the most recent free DSP ROM, or replace them with good dumps from a real "
+             "GameCube/Wii.\n\n"
++#endif
+             "Would you like to stop now to fix the problem?\n"
+             "If you select \"No\", audio might be garbled."))
+     {
+diff --git a/Source/Core/Core/HW/WiiSave.cpp b/Source/Core/Core/HW/WiiSave.cpp
+index 6c909f1eea..27a97103e9 100644
+--- a/Source/Core/Core/HW/WiiSave.cpp
++++ b/Source/Core/Core/HW/WiiSave.cpp
+@@ -46,2 +46,3 @@ namespace WiiSave
+ using Md5 = std::array<u8, 0x10>;
++#ifndef NW_DECRYPTED_ONLY
+ 
+@@ -52,2 +53,6 @@ constexpr Md5 s_md5_blanker{{0x0E, 0x65, 0x37, 0x81, 0x99, 0xBE, 0x45, 0x17, 0xA
+ constexpr u32 s_ng_id = 0x0403AC68;
++#else
++constexpr Md5 s_md5_blanker{};
++constexpr u32 s_ng_id = 0x0403AC68;
++#endif
+ 
+diff --git a/Source/Core/Core/IOS/ES/ES.cpp b/Source/Core/Core/IOS/ES/ES.cpp
+index fb99349116..ff1e05d704 100644
+--- a/Source/Core/Core/IOS/ES/ES.cpp
++++ b/Source/Core/Core/IOS/ES/ES.cpp
+@@ -342,10 +342,14 @@ bool ESDevice::LaunchTitle(u64 title_id, HangPPC hang_ppc)
+       GetEmulationKernel().GetIOSC().IsUsingDefaultId())
+   {
+     ERROR_LOG_FMT(IOS_ES, "Refusing to launch the shop channel with default device credentials");
++#ifdef NW_DECRYPTED_ONLY
++    CriticalAlertFmtT("The Wii Shop Channel is not available.");
++#else
+     CriticalAlertFmtT(
+         "You cannot use the Wii Shop Channel without using your own device credentials."
+         "\nPlease refer to the NAND usage guide for setup instructions: "
+         "https://dolphin-emu.org/docs/guides/nand-usage-guide/");
++#endif
+ 
+     // Send the user back to the system menu instead of returning an error, which would
+     // likely make the system menu crash. Doing this is okay as anyone who has the shop
+diff --git a/Source/Core/Core/IOS/Network/SSL.cpp b/Source/Core/Core/IOS/Network/SSL.cpp
+index d3146084d7..740601c490 100644
+--- a/Source/Core/Core/IOS/Network/SSL.cpp
++++ b/Source/Core/Core/IOS/Network/SSL.cpp
+@@ -162,10 +162,14 @@ static std::vector<u8> ReadCertFile(const std::string& path, const std::array<u8
+     ERROR_LOG_FMT(IOS_SSL, "Failed to read {}", path);
+     if (!silent)
+     {
++#ifdef NW_DECRYPTED_ONLY
++      PanicAlertFmtT("IOS: Could not read a file required for SSL services ({0}). Wii online services are not available.", path);
++#else
+       PanicAlertFmtT("IOS: Could not read a file required for SSL services ({0}). Please refer to "
+                      "https://dolphin-emu.org/docs/guides/wii-network-guide/ for "
+                      "instructions on setting up Wii networking.",
+                      path);
++#endif
+     }
+     return {};
+   }
+@@ -177,10 +181,14 @@ static std::vector<u8> ReadCertFile(const std::string& path, const std::array<u8
+     ERROR_LOG_FMT(IOS_SSL, "Wrong hash for {}", path);
+     if (!silent)
+     {
++#ifdef NW_DECRYPTED_ONLY
++      PanicAlertFmtT("IOS: A file required for SSL services ({0}) is invalid. Wii online services are not available.", path);
++#else
+       PanicAlertFmtT("IOS: A file required for SSL services ({0}) is invalid. Please refer to "
+                      "https://dolphin-emu.org/docs/guides/wii-network-guide/ for "
+                      "instructions on setting up Wii networking.",
+                      path);
++#endif
+     }
+     return {};
+   }

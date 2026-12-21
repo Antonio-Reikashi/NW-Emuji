@@ -1,0 +1,18 @@
+{
+  "upstream": {
+    "name": "Eden",
+    "url": "https://git.eden-emu.dev/eden-emu/eden.git",
+    "commit": "0f96b70762cdf46c5297038c02d978ccaa7e41b1",
+    "commitDate": "2026-12-04",
+    "license": "GPL-3.0-or-later"
+  },
+  "removed": "Frontends, key handling, protected content, system software installers, network endpoints, the JIT on iOS.",
+  "packageFormat": {
+    "name": "NUP 1.0",
+    "specification": "https://github.com/a55uka/nup",
+    "commit": "a4840f06c94ddeb414eea5b33c9704ffe995f11c",
+    "license": "MIT",
+    "note": "The reader is an independent implementation of the published specification."
+  },
+  "dependencies": "src: cpmfile.json (URL and SHA-512 of every package); OpenNX/Tools/build_deps.py (FFmpeg 8.1)."
+}

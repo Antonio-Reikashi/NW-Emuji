@@ -1,0 +1,38 @@
+diff --git a/vita3k/renderer/src/vulkan/screen_renderer.cpp b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+index 46f11eb39e..a637199e34 100644
+--- a/vita3k/renderer/src/vulkan/screen_renderer.cpp
++++ b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+@@ -626,30 +626,10 @@ void ScreenRenderer::present_in_between() {
+         .device = static_cast<VkDevice>(state.device),
+         .queue = static_cast<VkQueue>(state.general_queue),
+         .image = static_cast<VkImage>(swapchain_images[swapchain_image_idx]),
++        .host = static_cast<renderer::State &>(state).frame,
+     };
+-    if (!nwvita::interpolate_frame(frame))
+-        return;
+-    if (!in_between_acquired)
+-        in_between_acquired = state.device.createSemaphore({});
+-    uint32_t index = 0;
+-    const vk::Result acquired = state.device.acquireNextImageKHR(swapchain, 0, in_between_acquired, vk::Fence(), &index);
+-    if ((acquired != vk::Result::eSuccess && acquired != vk::Result::eSuboptimalKHR) || index == swapchain_image_idx)
+-        return;
+-    nwvita::copy_in_between(frame.device, static_cast<VkImage>(swapchain_images[index]));
+-    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+-    vk::SubmitInfo submit{};
+-    submit.setWaitSemaphores(in_between_acquired);
+-    submit.setWaitDstStageMask(stage);
+-    submit.setSignalSemaphores(image_ready_semaphores[index]);
+-    state.general_queue.submit(submit);
+-    const vk::PresentInfoKHR present{
+-        .waitSemaphoreCount = 1,
+-        .pWaitSemaphores = &image_ready_semaphores[index],
+-        .swapchainCount = 1,
+-        .pSwapchains = &swapchain,
+-        .pImageIndices = &index,
+-    };
+-    static_cast<void>(state.general_queue.presentKHR(&present));
++    if (nwvita::interpolate_frame(frame))
++        nwvita::copy_in_between(frame.device, frame.image);
+ }
+ #endif
+ 

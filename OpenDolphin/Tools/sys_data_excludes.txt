@@ -1,0 +1,6 @@
+all             /Themes/
+all             /Sounds/
+all             /totaldb.dsy
+all             /wiitdb-*.txt
+all             /triforcetdb-*.txt
+decrypted-only  /Wii/

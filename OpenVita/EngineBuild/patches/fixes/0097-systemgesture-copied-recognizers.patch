@@ -1,0 +1,139 @@
+diff --git a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+index 38c9b8b4e1..78d6f9e785 100644
+--- a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
++++ b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+@@ -81,6 +81,7 @@ struct Recognizer {
+         SceSystemGestureVector2 current;
+     };
+     std::vector<Drag> drags;
++    uint32_t tag = 0;
+     uint32_t active_event = 0;
+     uint16_t tracked[2] = {};
+     int tracked_count = 0;
+@@ -105,6 +106,8 @@ struct SystemGestureState {
+     std::vector<SceSystemGesturePrimitiveTouchEvent> primitive_events;
+     std::vector<uint64_t> primitive_begins;
+     std::map<Address, Recognizer> recognizers;
++    std::map<uint32_t, Recognizer> created;
++    uint32_t next_tag = 1;
+ };
+ 
+ LIBRARY_INIT(SceSystemGesture) {
+@@ -493,9 +496,28 @@ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+     }
+ }
+ 
+-static Recognizer *find_recognizer(SystemGestureState &state, Address address) {
++constexpr uint32_t recognizer_marker = 0x47534E57;
++
++static void mark_recognizer(auto &mem, Address address, uint32_t tag) {
++    auto *words = Ptr<uint32_t>(address).get(mem);
++    words[0] = recognizer_marker;
++    words[1] = tag;
++}
++
++static Recognizer *find_recognizer(SystemGestureState &state, auto &mem, Address address) {
+     const auto it = state.recognizers.find(address);
+-    return it == state.recognizers.end() ? nullptr : &it->second;
++    if (!is_valid_addr_len(mem, address, sizeof(SceSystemGestureTouchRecognizer)))
++        return it == state.recognizers.end() ? nullptr : &it->second;
++    const auto *words = Ptr<const uint32_t>(address).get(mem);
++    const bool marked = words[0] == recognizer_marker && words[1];
++    if (it != state.recognizers.end() && (!marked || it->second.tag == words[1]))
++        return &it->second;
++    if (!marked)
++        return nullptr;
++    const auto original = state.created.find(words[1]);
++    if (original == state.created.end())
++        return it == state.recognizers.end() ? nullptr : &it->second;
++    return &(state.recognizers[address] = original->second);
+ }
+ 
+ static void reset_primitives(SystemGestureState &state) {
+@@ -634,7 +656,10 @@ EXPORT(int, sceSystemGestureCreateTouchRecognizer, Ptr<SceSystemGestureTouchReco
+         rec.param = *touchRecognizerParameter;
+     rec.primitive_serial = state->serial;
+     rec.updated_time = now_us();
++    rec.tag = state->next_tag++;
+     memset(touchRecognizer.get(emuenv.mem), 0, sizeof(SceSystemGestureTouchRecognizer));
++    mark_recognizer(emuenv.mem, touchRecognizer.address(), rec.tag);
++    state->created[rec.tag] = rec;
+     state->recognizers[touchRecognizer.address()] = rec;
+     return 0;
+ }
+@@ -645,7 +670,7 @@ EXPORT(int, sceSystemGestureGetTouchRecognizerInformation, Ptr<const SceSystemGe
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    const auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     *information = {};
+@@ -662,10 +687,11 @@ EXPORT(int, sceSystemGestureResetTouchRecognizer, Ptr<SceSystemGestureTouchRecog
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    auto *rec = find_recognizer(*state, touchRecognizer.address());
++    auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     Recognizer fresh;
++    fresh.tag = rec->tag;
+     fresh.type = rec->type;
+     fresh.port = rec->port;
+     fresh.rect = rec->rect;
+@@ -684,7 +710,7 @@ EXPORT(int, sceSystemGestureUpdateTouchRecognizer, Ptr<SceSystemGestureTouchReco
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     if (!state->initialized)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
+-    auto *rec = find_recognizer(*state, touchRecognizer.address());
++    auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     update_recognizer(*state, *rec);
+@@ -697,7 +723,7 @@ EXPORT(int, sceSystemGestureUpdateTouchRecognizerRectangle, Ptr<SceSystemGesture
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    auto *rec = find_recognizer(*state, touchRecognizer.address());
++    auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     rec->rect = *rectangle;
+@@ -710,7 +736,7 @@ EXPORT(int, sceSystemGestureGetTouchEventsCount, Ptr<const SceSystemGestureTouch
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    const auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     return static_cast<int>(rec->events.size());
+@@ -722,7 +748,7 @@ EXPORT(int, sceSystemGestureGetTouchEvents, Ptr<const SceSystemGestureTouchRecog
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    const auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     const uint32_t count = std::min<uint32_t>(capacityOfBuffer, static_cast<uint32_t>(rec->events.size()));
+@@ -737,7 +763,7 @@ EXPORT(int, sceSystemGestureGetTouchEventByIndex, Ptr<const SceSystemGestureTouc
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    const auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     if (index >= rec->events.size())
+@@ -752,7 +778,7 @@ EXPORT(int, sceSystemGestureGetTouchEventByEventID, Ptr<const SceSystemGestureTo
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    const auto *rec = find_recognizer(*state, emuenv.mem, touchRecognizer.address());
+     if (!rec)
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
+     for (const auto &e : rec->events) {

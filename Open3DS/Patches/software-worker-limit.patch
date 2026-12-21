@@ -1,0 +1,47 @@
+diff --git a/src/video_core/renderer_software/sw_rasterizer.cpp b/src/video_core/renderer_software/sw_rasterizer.cpp
+index 1e82f87667..a439aa126c 100644
+--- a/src/video_core/renderer_software/sw_rasterizer.cpp
++++ b/src/video_core/renderer_software/sw_rasterizer.cpp
+@@ -3,6 +3,7 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <boost/container/static_vector.hpp>
++#include <cstdlib>
+ #include "common/logging/log.h"
+ #include "common/microprofile.h"
+ #include "common/quaternion.h"
+@@ -68,6 +69,25 @@ struct Vertex : Pica::OutputVertex {
+ 
+ namespace {
+ 
++unsigned SoftwareWorkerCount() {
++    const unsigned fallback = std::max(std::thread::hardware_concurrency(), 2U);
++    const char* value = std::getenv("NW_3DS_SW_WORKERS");
++    if (!value || !*value) {
++        return fallback;
++    }
++    for (const char* digit = value; *digit; ++digit) {
++        if (*digit < '0' || *digit > '9') {
++            return fallback;
++        }
++    }
++    char* end = nullptr;
++    const unsigned long requested = std::strtoul(value, &end, 10);
++    if (*end != '\0' || requested < 1 || requested > 32) {
++        return fallback;
++    }
++    return static_cast<unsigned>(requested);
++}
++
+ MICROPROFILE_DEFINE(GPU_Rasterization, "GPU", "Rasterization", MP_RGB(50, 50, 240));
+ 
+ struct ClippingEdge {
+@@ -102,7 +122,7 @@ private:
+ 
+ RasterizerSoftware::RasterizerSoftware(Memory::MemorySystem& memory_, Pica::PicaCore& pica_)
+     : memory{memory_}, pica{pica_}, regs{pica.regs.internal},
+-      num_sw_threads{std::max(std::thread::hardware_concurrency(), 2U)},
++      num_sw_threads{SoftwareWorkerCount()},
+       sw_workers{num_sw_threads, "SwRenderer workers"}, fb{memory, regs.framebuffer} {}
+ 
+ void RasterizerSoftware::AddTriangle(const Pica::OutputVertex& v0, const Pica::OutputVertex& v1,

@@ -1,0 +1,220 @@
+diff --git a/vita3k/modules/SceNetAdhocMatching/SceNetAdhocMatching.cpp b/vita3k/modules/SceNetAdhocMatching/SceNetAdhocMatching.cpp
+index b5ec45a572..5edf6cc1bf 100644
+--- a/vita3k/modules/SceNetAdhocMatching/SceNetAdhocMatching.cpp
++++ b/vita3k/modules/SceNetAdhocMatching/SceNetAdhocMatching.cpp
+@@ -17,6 +17,9 @@
+ 
+ #include <module/module.h>
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "adhoc_offline.inc"
++#else
+ EXPORT(int, sceNetAdhocMatchingAbortSendData) {
+     return UNIMPLEMENTED();
+ }
+@@ -72,3 +75,4 @@ EXPORT(int, sceNetAdhocMatchingStop) {
+ EXPORT(int, sceNetAdhocMatchingTerm) {
+     return UNIMPLEMENTED();
+ }
++#endif
+diff --git a/vita3k/modules/SceNetAdhocMatching/adhoc_offline.inc b/vita3k/modules/SceNetAdhocMatching/adhoc_offline.inc
+new file mode 100644
+index 0000000000..7a64c878e3
+--- /dev/null
++++ b/vita3k/modules/SceNetAdhocMatching/adhoc_offline.inc
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <emuenv/state.h>
++#include <kernel/state.h>
++#include <mem/functions.h>
++#include <mem/ptr.h>
++#include <net/state.h>
++#include <array>
++#include <mutex>
++
++namespace {
++enum MatchingError : int32_t {
++    invalid_mode = int32_t(0x80413101u),
++    invalid_max = int32_t(0x80413103u),
++    short_buffer = int32_t(0x80413104u),
++    invalid_optlen = int32_t(0x80413105u),
++    invalid_arg = int32_t(0x80413106u),
++    invalid_id = int32_t(0x80413107u),
++    no_id = int32_t(0x80413108u),
++    no_space = int32_t(0x80413109u),
++    not_running = int32_t(0x8041310bu),
++    already_initialized = int32_t(0x80413112u),
++    not_initialized = int32_t(0x80413113u),
++    port_in_use = int32_t(0x80413114u),
++    netctl_not_initialized = int32_t(0x80412101u),
++};
++
++struct OfflineSlot {
++    uint16_t port = 0;
++    uint32_t rx = 0;
++};
++struct MatchingState {
++    std::mutex mutex;
++    std::array<OfflineSlot, 15> slots{};
++    size_t cursor = 0;
++    uint64_t pool = 0;
++    bool initialized = false;
++};
++
++uint64_t align16(uint64_t n) { return (n + 15) & ~uint64_t(15); }
++
++template<class Fn> int with_matching(EmuEnvState &env, Fn fn) {
++    auto &state = *env.kernel.obj_store.get<MatchingState>();
++    const std::lock_guard lock(state.mutex);
++    return state.initialized ? fn(state) : int(not_initialized);
++}
++
++template<class Fn> int with_slot(EmuEnvState &env, int id, bool valid_arguments, Fn fn) {
++    return with_matching(env, [&](MatchingState &s) -> int {
++        if (!valid_arguments)
++            return invalid_arg;
++        if (id < 1 || size_t(id) > s.slots.size() || s.slots[id - 1].rx == 0)
++            return invalid_id;
++        return fn(s.slots[id - 1]);
++    });
++}
++
++bool guest_range(const EmuEnvState &env, Ptr<uint8_t> ptr, uint32_t length) {
++    return ptr && is_valid_addr_len(env.mem, ptr.address(), length);
++}
++
++int stopped(EmuEnvState &env, int id, bool valid_arguments) {
++    return with_slot(env, id, valid_arguments, [](OfflineSlot &) { return not_running; });
++}
++}
++
++LIBRARY_INIT(SceNetAdhocMatching) { emuenv.kernel.obj_store.create<MatchingState>(); }
++
++EXPORT(int, sceNetAdhocMatchingInit, uint32_t size, Ptr<uint8_t> pool) {
++    auto &s = *emuenv.kernel.obj_store.get<MatchingState>();
++    const std::lock_guard lock(s.mutex);
++    if (s.initialized)
++        return already_initialized;
++    if (!guest_range(emuenv, pool, size ? size : 1))
++        return invalid_arg;
++    s.pool = align16(size);
++    s.initialized = true;
++    return 0;
++}
++
++EXPORT(int, sceNetAdhocMatchingTerm) {
++    return with_matching(emuenv, [](MatchingState &s) {
++        s.slots = {};
++        s.pool = 0;
++        s.initialized = false;
++        return 0;
++    });
++}
++
++EXPORT(int, sceNetAdhocMatchingCreate, int mode, int max_members, uint16_t port, int rx_size,
++    uint32_t hello_interval, uint32_t keepalive, int retries, uint32_t retransmit, Address callback) {
++    return with_matching(emuenv, [&](MatchingState &s) -> int {
++        if (mode < 1 || mode > 3)
++            return invalid_mode;
++        if (max_members < 2 || max_members > 16)
++            return invalid_max;
++        if (uint32_t(rx_size) < 4u * (uint32_t(max_members) + 1))
++            return short_buffer;
++        if (retries < 0)
++            return invalid_arg;
++        uint64_t reserved = 0x4c8;
++        for (const auto &slot : s.slots) {
++            if (!slot.rx)
++                continue;
++            if (slot.port == port)
++                return port_in_use;
++            reserved += 0xb0 + align16(uint64_t(slot.rx) + 8);
++        }
++        for (size_t attempts = 0; attempts < s.slots.size(); ++attempts) {
++            size_t index = s.cursor;
++            s.cursor = (s.cursor + 1) % s.slots.size();
++            if (s.slots[index].rx)
++                continue;
++            if (rx_size < 0 || reserved + uint32_t(rx_size) > s.pool)
++                return no_space;
++            s.slots[index] = {port, uint32_t(rx_size)};
++            return int(index + 1);
++        }
++        return no_id;
++    });
++}
++
++EXPORT(int, sceNetAdhocMatchingStart, int id, int priority, int stack_size, int affinity,
++    int opt_size, Ptr<uint8_t> opt) {
++    return with_slot(emuenv, id, true, [&](OfflineSlot &) -> int {
++        if (opt_size < 0 || opt_size > 1426 || (opt_size && !guest_range(emuenv, opt, opt_size)))
++            return invalid_optlen;
++        if (!emuenv.netctl.adhocThreadRun.load())
++            return netctl_not_initialized;
++        return int(SCE_NET_ERROR_ENETDOWN);
++    });
++}
++
++EXPORT(int, sceNetAdhocMatchingStop, int id) {
++    return with_slot(emuenv, id, true, [](OfflineSlot &) { return 0; });
++}
++
++EXPORT(int, sceNetAdhocMatchingDelete, int id) {
++    return with_slot(emuenv, id, true, [](OfflineSlot &slot) { slot = {}; return 0; });
++}
++
++EXPORT(int, sceNetAdhocMatchingGetMembers, int id, Ptr<uint8_t> count, Ptr<uint8_t> members) {
++    return stopped(emuenv, id, guest_range(emuenv, count, 4));
++}
++
++EXPORT(int, sceNetAdhocMatchingGetHelloOpt, int id, Ptr<uint8_t> length, Ptr<uint8_t> opt) {
++    return stopped(emuenv, id, guest_range(emuenv, length, 4));
++}
++
++EXPORT(int, sceNetAdhocMatchingSetHelloOpt, int id, int length, Ptr<uint8_t> opt) {
++    return stopped(emuenv, id, true);
++}
++
++EXPORT(int, sceNetAdhocMatchingSendData, int id, Ptr<uint8_t> peer, int length, Ptr<uint8_t> data) {
++    return stopped(emuenv, id, guest_range(emuenv, peer, 4));
++}
++
++EXPORT(int, sceNetAdhocMatchingAbortSendData, int id, Ptr<uint8_t> peer) {
++    return stopped(emuenv, id, guest_range(emuenv, peer, 4));
++}
++
++EXPORT(int, sceNetAdhocMatchingCancelTarget, int id, Ptr<uint8_t> peer) {
++    return stopped(emuenv, id, guest_range(emuenv, peer, 4));
++}
++
++EXPORT(int, sceNetAdhocMatchingCancelTargetWithOpt, int id, Ptr<uint8_t> peer, int length, Ptr<uint8_t> opt) {
++    return stopped(emuenv, id, guest_range(emuenv, peer, 4));
++}
++
++EXPORT(int, sceNetAdhocMatchingSelectTarget, int id, Ptr<uint8_t> peer, int length, Ptr<uint8_t> opt) {
++    return stopped(emuenv, id, guest_range(emuenv, peer, 4));
++}
+diff --git a/vita3k/modules/firmware_hle.h b/vita3k/modules/firmware_hle.h
+index 32ba8772fb..a2623ce70f 100644
+--- a/vita3k/modules/firmware_hle.h
++++ b/vita3k/modules/firmware_hle.h
+@@ -11,6 +11,7 @@ inline bool has_service(std::string_view path) {
+         || path == "vs0:sys/external/libfiber.suprx"
+         || path == "vs0:sys/external/libsas.suprx"
+         || path == "vs0:sys/external/libpgf.suprx"
++        || path == "vs0:sys/external/adhoc_matching.suprx"
+         || path == "vs0:sys/external/libpvf.suprx"
+         || path == "vs0:sys/external/libsceavplayer.suprx";
+ }
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index c7c8ad3f0b..a91d20a406 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -24,6 +24,7 @@ LIBRARY(SceFiber)
+ LIBRARY(taihen)
+ LIBRARY(SceSharedFb)
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++LIBRARY(SceNetAdhocMatching)
+ LIBRARY(ScePgf)
+ LIBRARY(SceSas)
+ LIBRARY(SceSystemGesture)

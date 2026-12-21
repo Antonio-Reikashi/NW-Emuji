@@ -1,0 +1,21 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 8059155768..a77d06a2c9 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -360,9 +360,15 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+     auto file_path = expand_path(emuenv.io, path.get(emuenv.mem), emuenv.vita_fs_path);
+     std::shared_ptr<AvPlayerTemporaryFile> temporary;
+     std::error_code ec;
+-    const bool exists = fs::exists(file_path, ec);
++    bool exists = fs::exists(file_path, ec);
+     if (ec)
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++    if (!exists && emuenv.io.case_isens_find_enabled) {
++        if (auto found = resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, file_path); !found.empty()) {
++            file_path = std::move(found);
++            exists = true;
++        }
++    }
+     if (!exists && player_info->file_manager.open_file && player_info->file_manager.close_file &&
+         player_info->file_manager.read_file && player_info->file_manager.file_size) {
+         CallbackReadGuard reading{player_info->callback_source_busy};

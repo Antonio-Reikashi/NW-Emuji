@@ -1,0 +1,46 @@
+diff --git a/vita3k/mem/include/mem/functions.h b/vita3k/mem/include/mem/functions.h
+index d892d26405..cfe19a2c66 100644
+--- a/vita3k/mem/include/mem/functions.h
++++ b/vita3k/mem/include/mem/functions.h
+@@ -63,6 +63,8 @@ bool is_valid_addr(const MemState &state, Address addr);
+ bool is_valid_addr_range(const MemState &state, Address start, Address end);
+ bool is_valid_addr_len(const MemState &state, Address addr, uint32_t len);
+ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcept;
++void prepare_native_write_locked(MemState &state, Address address, uint32_t size);
++void run_after_access_violation();
+ void set_after_access_violation(std::function<void()> hook);
+ Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr = user_main_memory_start);
+ Address alloc_at(MemState &state, Address address, uint32_t size, const char *name);
+diff --git a/vita3k/mem/src/mem.cpp b/vita3k/mem/src/mem.cpp
+index 754bb1b6a2..f400760317 100644
+--- a/vita3k/mem/src/mem.cpp
++++ b/vita3k/mem/src/mem.cpp
+@@ -301,8 +301,28 @@ static bool release_host_pages(MemState &state, Address vaddr, bool write) {
+     return true;
+ }
+ 
++void prepare_native_write_locked(MemState &state, Address address, uint32_t size) {
++    const uint64_t end = uint64_t(address) + size;
++    const uint64_t page = state.host_page_size;
++    for (uint64_t at = address; at < end && !state.protect_tree.empty();) {
++        const uint64_t lo = at / page * page;
++        const uint64_t hi = lo + page;
++        const auto it = state.protect_tree.lower_bound(Address(hi - 1));
++        if (it != state.protect_tree.end() && uint64_t(it->first) + it->second.size > lo)
++            release_host_pages(state, Address(at), true);
++        at = hi;
++    }
++}
++
+ static thread_local std::function<void()> after_access_violation;
+ void set_after_access_violation(std::function<void()> hook) { after_access_violation = std::move(hook); }
++void run_after_access_violation() {
++    if (after_access_violation) {
++        auto hook = std::move(after_access_violation);
++        after_access_violation = nullptr;
++        hook();
++    }
++}
+ static bool handle_access_violation_locked(MemState &state, uint8_t *addr, bool write) noexcept;
+ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcept {
+     const bool handled = handle_access_violation_locked(state, addr, write);

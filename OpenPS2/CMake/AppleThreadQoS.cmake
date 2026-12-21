@@ -1,0 +1,36 @@
+option(NW_APPLE_THREAD_QOS "Explicit EE/VU1/GS Apple worker QoS roles" OFF)
+option(NW_APPLE_GS_QOS_USER_INITIATED "GS worker requests USER_INITIATED instead of UTILITY (device A/B)" OFF)
+option(NW_APPLE_CORE_QOS_USER_INITIATED "EE and VU1 workers request USER_INITIATED instead of USER_INTERACTIVE (heat A/B; scheduling only)" OFF)
+if(NW_APPLE_THREAD_QOS AND ARMSX2_REAL_DEVICE AND NOT NW_DEVICE_CACHED_EXPERIMENT)
+  message(FATAL_ERROR "Explicit worker QoS currently requires Simulator validation")
+endif()
+function(nw_apply_apple_thread_qos target)
+  if(NOT NW_APPLE_THREAD_QOS)
+    return()
+  endif()
+  if(target STREQUAL "PCSX2")
+    set_property(SOURCE "${ARMSX2_ROOT}/pcsx2/MTVU.cpp" "${ARMSX2_ROOT}/pcsx2/MTGS.cpp"
+      TARGET_DIRECTORY PCSX2 APPEND PROPERTY COMPILE_DEFINITIONS NW_APPLE_THREAD_QOS=1)
+    if(NW_APPLE_GS_QOS_USER_INITIATED)
+      set_property(SOURCE "${ARMSX2_ROOT}/pcsx2/MTVU.cpp" "${ARMSX2_ROOT}/pcsx2/MTGS.cpp"
+        TARGET_DIRECTORY PCSX2 APPEND PROPERTY COMPILE_DEFINITIONS NW_APPLE_GS_QOS_USER_INITIATED=1)
+    endif()
+    if(NW_APPLE_CORE_QOS_USER_INITIATED)
+      set_property(SOURCE "${ARMSX2_ROOT}/pcsx2/MTVU.cpp" "${ARMSX2_ROOT}/pcsx2/MTGS.cpp"
+        TARGET_DIRECTORY PCSX2 APPEND PROPERTY COMPILE_DEFINITIONS NW_APPLE_CORE_QOS_USER_INITIATED=1)
+    endif()
+  elseif(target STREQUAL "ARMSX2iOS")
+    set_property(SOURCE "${ARMSX2_ROOT}/platforms/ios/Runtime/SceneDelegate.mm"
+      TARGET_DIRECTORY ARMSX2iOS APPEND PROPERTY COMPILE_DEFINITIONS NW_APPLE_THREAD_QOS=1)
+    if(NW_APPLE_GS_QOS_USER_INITIATED)
+      set_property(SOURCE "${ARMSX2_ROOT}/platforms/ios/Runtime/SceneDelegate.mm"
+        TARGET_DIRECTORY ARMSX2iOS APPEND PROPERTY COMPILE_DEFINITIONS NW_APPLE_GS_QOS_USER_INITIATED=1)
+    endif()
+    if(NW_APPLE_CORE_QOS_USER_INITIATED)
+      set_property(SOURCE "${ARMSX2_ROOT}/platforms/ios/Runtime/SceneDelegate.mm"
+        TARGET_DIRECTORY ARMSX2iOS APPEND PROPERTY COMPILE_DEFINITIONS NW_APPLE_CORE_QOS_USER_INITIATED=1)
+    endif()
+  else()
+    message(FATAL_ERROR "Unsupported Apple worker QoS target")
+  endif()
+endfunction()

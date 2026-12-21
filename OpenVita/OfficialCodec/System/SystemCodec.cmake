@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+set(NW_SYSTEM_CODEC_DIR "${CMAKE_CURRENT_LIST_DIR}")
+function(nw_system_codec_sources target)
+  set(_sources
+    "${NW_SYSTEM_CODEC_DIR}/NWH264Syntax.cpp"
+    "${NW_SYSTEM_CODEC_DIR}/NWSysVideo.cpp"
+    "${NW_SYSTEM_CODEC_DIR}/NWAacSyntax.cpp")
+  if(APPLE)
+    list(APPEND _sources "${NW_SYSTEM_CODEC_DIR}/NWSysCodecApple.cpp")
+  elseif(ANDROID)
+    list(APPEND _sources "${NW_SYSTEM_CODEC_DIR}/NWSysCodecAndroid.cpp")
+  endif()
+  set(_extra ${ARGN})
+  if("CXX20" IN_LIST _extra)
+    list(REMOVE_ITEM _extra CXX20)
+    list(APPEND _sources ${_extra})
+    set_source_files_properties(${_sources} TARGET_DIRECTORY ${target} PROPERTIES COMPILE_OPTIONS "-std=gnu++20")
+  endif()
+  target_sources(${target} PRIVATE ${_sources})
+  target_include_directories(${target} PUBLIC "${NW_SYSTEM_CODEC_DIR}")
+  if(APPLE)
+    set(_libs "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework AudioToolbox"
+      "-framework CoreFoundation")
+  elseif(ANDROID)
+    set(_libs mediandk log)
+  else()
+    message(FATAL_ERROR "No system H.264/AAC decoder for this platform")
+  endif()
+  set_property(TARGET ${target} APPEND PROPERTY LINK_LIBRARIES ${_libs})
+  set_property(TARGET ${target} APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${_libs})
+endfunction()

@@ -1,0 +1,29 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 6906c7e99a..675a9a4a35 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -92,6 +92,7 @@ struct PlayerInfoState {
+ 
+     bool do_loop = false;
+     bool paused = false;
++    uint64_t pause_started_at = 0;
+ 
+     uint64_t last_frame_time = 0;
+     SceAvPlayerMemoryAllocator memory_allocator;
+@@ -558,6 +559,8 @@ EXPORT(int, sceAvPlayerPause, SceUID player_handle) {
+     auto lock = lock_player(player_info);
+     if (!lock)
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++    if (!player_info->paused)
++        player_info->pause_started_at = current_time();
+     player_info->paused = true;
+     lock.unlock();
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+@@ -577,6 +580,7 @@ EXPORT(int, sceAvPlayerResume, SceUID player_handle) {
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     if (!player_info->paused)
+         return 0;
++    player_info->last_frame_time += current_time() - player_info->pause_started_at;
+     player_info->paused = false;
+     lock.unlock();
+     const auto thread = emuenv.kernel.get_thread(thread_id);

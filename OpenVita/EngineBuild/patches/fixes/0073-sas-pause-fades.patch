@@ -1,0 +1,129 @@
+diff --git a/vita3k/modules/SceSas/SceSas.cpp b/vita3k/modules/SceSas/SceSas.cpp
+index caba289e40..0f953d0d06 100644
+--- a/vita3k/modules/SceSas/SceSas.cpp
++++ b/vita3k/modules/SceSas/SceSas.cpp
+@@ -91,13 +91,11 @@ EXPORT(int, sceSasGetOutputmode) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetPauseState) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
+ EXPORT(int, sceSasGetPreMasterPeak) {
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+@@ -217,13 +215,11 @@ EXPORT(int, sceSasSetOutputmode) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetPause) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
+ #if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasSetPitch) {
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index 5f92ea436c..edbfa37c0c 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -38,7 +38,9 @@ struct MixingVoice {
+     int left = 4096, right = 4096;
+     int send_left{}, send_right{};
+     std::array<int, 4> previous{4096, 4096, 0, 0};
+-    bool looping = false, started = false, paused = false;
++    bool looping = false, started = false;
++    bool paused = false;
++    bool paused_at_last_render = false;
+     Resampler resampler;
+ 
+     std::array<int, 4> levels() const {
+@@ -46,13 +48,14 @@ struct MixingVoice {
+     }
+     void trigger() {
+         previous = levels();
++        paused_at_last_render = false;
+         envelope.key_on();
+         playing_pcm = configured_pcm;
+         started = playing_pcm.samples > 0 || decoder.start(data.data(), data.size(), looping);
+         resampler = {};
+     }
+     int tick(const uint8_t *pcm = nullptr) {
+-        if (!started || paused)
++        if (!started)
+             return 0;
+         const int gain = envelope.advance();
+         if (envelope.phase == SimpleEnvelope::Phase::off) {
+@@ -108,9 +111,16 @@ struct Mixer {
+             std::array<int32_t, Channels> mixed{};
+             for (size_t id = 0; id < voices.size(); ++id) {
+                 auto &voice = voices[id];
+-                const int sample = voice.tick(pcm[id]);
++                if (voice.paused && (voice.paused_at_last_render || i >= ramp))
++                    continue;
++                int sample = voice.tick(pcm[id]);
+                 if (!sample)
+                     continue;
++                constexpr int fade_samples = 32;
++                if (voice.paused)
++                    sample = (sample * std::min(fade_samples, ramp - i)) >> 5;
++                else if (voice.paused_at_last_render && i < fade_samples)
++                    sample = (sample * i) >> 5;
+                 const auto targets = voice.levels();
+                 for (size_t c = 0; c < Channels; ++c) {
+                     const int gain = i < ramp ? voice.previous[c] + ((steps[id][c] * i) >> 16) : targets[c];
+@@ -149,10 +159,11 @@ struct Mixer {
+         for (size_t id = 0; id < voices.size(); ++id) {
+             auto &voice = voices[id];
+             voice.previous = voice.levels();
+-            if (voice.started && !voice.paused && voice.playing_pcm.samples) {
++            if (voice.started && (!voice.paused || !voice.paused_at_last_render) && voice.playing_pcm.samples) {
+                 PcmReader reader{voice.playing_pcm, pcm[id]};
+                 voice.started = voice.resampler.advance(reader) && voice.resampler.drained == 0;
+             }
++            voice.paused_at_last_render = voice.paused;
+         }
+     }
+ 
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index b07cf0b55a..83ebdcb60d 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -148,6 +148,17 @@ EXPORT(int, sceSasSetKeyOn, int id) {
+         return 0;
+     });
+ }
++EXPORT(int, sceSasSetPause, int id, int paused) {
++    return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
++        if (!v.key_on || (paused != 0 && paused != 1) || v.paused == (paused != 0))
++            return sas_bad_key_state;
++        v.paused = paused != 0;
++        return 0;
++    });
++}
++EXPORT(int, sceSasGetPauseState, int id) {
++    return with_voice(emuenv, id, [](sas::MixingVoice &v) { return int(v.paused); });
++}
+ EXPORT(int, sceSasGetEndState, int id) {
+     return with_voice(emuenv, id, [](sas::MixingVoice &v) { return v.started ? 0 : 1; });
+ }
+@@ -178,7 +189,7 @@ EXPORT(int, sceSasSetSimpleADSR, int id, unsigned attack_decay, unsigned sustain
+ }
+ EXPORT(int, sceSasSetKeyOff, int id) {
+     return with_voice(emuenv, id, [](sas::MixingVoice &v) {
+-        if (!v.key_on) return sas_bad_key_state;
++        if (!v.key_on || v.paused) return sas_bad_key_state;
+         v.key_on = false;
+         v.envelope.key_off();
+         return 0;

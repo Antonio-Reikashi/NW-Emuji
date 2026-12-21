@@ -1,0 +1,28 @@
+{
+  "themes": [
+    {"id": "animals", "kanji": "動物", "kana": "どうぶつ", "seal": "動"},
+    {"id": "town", "kanji": "町", "kana": "まち", "seal": "町"}
+  ],
+  "words": [
+    {"theme": "animals", "kanji": "犬", "kana": "いぬ", "color": "#F2C894", "shape": 3, "m": {"it": "cane", "en": "dog", "ja": "人によくなつく動物", "fr": "chien", "de": "Hund", "es": "perro", "pt": "cão", "ko": "개", "zh": "狗", "ar": "كلب"}},
+    {"theme": "animals", "kanji": "猫", "kana": "ねこ", "color": "#F7F2EB", "shape": 0, "m": {"it": "gatto", "en": "cat", "ja": "ニャーと鳴く動物", "fr": "chat", "de": "Katze", "es": "gato", "pt": "gato", "ko": "고양이", "zh": "猫", "ar": "قطة"}},
+    {"theme": "animals", "kanji": "鳥", "kana": "とり", "color": "#A6D0FF", "shape": 1, "m": {"it": "uccello", "en": "bird", "ja": "羽で空を飛ぶ動物", "fr": "oiseau", "de": "Vogel", "es": "pájaro", "pt": "pássaro", "ko": "새", "zh": "鸟", "ar": "طائر"}},
+    {"theme": "animals", "kanji": "馬", "kana": "うま", "color": "#C99A72", "shape": 2, "m": {"it": "cavallo", "en": "horse", "ja": "人を乗せて走る動物", "fr": "cheval", "de": "Pferd", "es": "caballo", "pt": "cavalo", "ko": "말", "zh": "马", "ar": "حصان"}},
+    {"theme": "animals", "kanji": "牛", "kana": "うし", "color": "#EDE6DA", "shape": 3, "m": {"it": "mucca", "en": "cow", "ja": "牛乳をくれる動物", "fr": "vache", "de": "Kuh", "es": "vaca", "pt": "vaca", "ko": "소", "zh": "牛", "ar": "بقرة"}},
+    {"theme": "animals", "kanji": "羊", "kana": "ひつじ", "color": "#FFF4E2", "shape": 0, "m": {"it": "pecora", "en": "sheep", "ja": "ふわふわの毛の動物", "fr": "mouton", "de": "Schaf", "es": "oveja", "pt": "ovelha", "ko": "양", "zh": "羊", "ar": "خروف"}},
+    {"theme": "animals", "kanji": "猿", "kana": "さる", "color": "#E3A07A", "shape": 1, "m": {"it": "scimmia", "en": "monkey", "ja": "木登りが上手な動物", "fr": "singe", "de": "Affe", "es": "mono", "pt": "macaco", "ko": "원숭이", "zh": "猴子", "ar": "قرد"}},
+    {"theme": "animals", "kanji": "熊", "kana": "くま", "color": "#B58463", "shape": 2, "m": {"it": "orso", "en": "bear", "ja": "森にすむ大きな動物", "fr": "ours", "de": "Bär", "es": "oso", "pt": "urso", "ko": "곰", "zh": "熊", "ar": "دب"}},
+    {"theme": "animals", "kanji": "虫", "kana": "むし", "color": "#B7E08F", "shape": 3, "m": {"it": "insetto", "en": "insect", "ja": "小さな生き物", "fr": "insecte", "de": "Insekt", "es": "insecto", "pt": "inseto", "ko": "벌레", "zh": "虫子", "ar": "حشرة"}},
+    {"theme": "animals", "kanji": "金魚", "kana": "きんぎょ", "color": "#FF9F7A", "shape": 1, "m": {"it": "pesce rosso", "en": "goldfish", "ja": "池や鉢で飼う赤い魚", "fr": "poisson rouge", "de": "Goldfisch", "es": "pez de colores", "pt": "peixe-dourado", "ko": "금붕어", "zh": "金鱼", "ar": "سمكة ذهبية"}},
+    {"theme": "town", "kanji": "駅", "kana": "えき", "color": "#9DB8FF", "shape": 2, "m": {"it": "stazione", "en": "station", "ja": "電車が止まるところ", "fr": "gare", "de": "Bahnhof", "es": "estación", "pt": "estação", "ko": "역", "zh": "车站", "ar": "محطة"}},
+    {"theme": "town", "kanji": "店", "kana": "みせ", "color": "#FFC59E", "shape": 0, "m": {"it": "negozio", "en": "shop", "ja": "物を売るところ", "fr": "magasin", "de": "Laden", "es": "tienda", "pt": "loja", "ko": "가게", "zh": "商店", "ar": "متجر"}},
+    {"theme": "town", "kanji": "道", "kana": "みち", "color": "#D9D2C5", "shape": 3, "m": {"it": "strada", "en": "road", "ja": "人や車が通るところ", "fr": "route", "de": "Straße", "es": "camino", "pt": "caminho", "ko": "길", "zh": "路", "ar": "طريق"}},
+    {"theme": "town", "kanji": "橋", "kana": "はし", "color": "#E8A0A0", "shape": 1, "m": {"it": "ponte", "en": "bridge", "ja": "川の上をわたるところ", "fr": "pont", "de": "Brücke", "es": "puente", "pt": "ponte", "ko": "다리", "zh": "桥", "ar": "جسر"}},
+    {"theme": "town", "kanji": "車", "kana": "くるま", "color": "#F28F8F", "shape": 2, "m": {"it": "auto", "en": "car", "ja": "道を走る乗り物", "fr": "voiture", "de": "Auto", "es": "coche", "pt": "carro", "ko": "자동차", "zh": "汽车", "ar": "سيارة"}},
+    {"theme": "town", "kanji": "本", "kana": "ほん", "color": "#CBB3F0", "shape": 0, "m": {"it": "libro", "en": "book", "ja": "字や絵を読むもの", "fr": "livre", "de": "Buch", "es": "libro", "pt": "livro", "ko": "책", "zh": "书", "ar": "كتاب"}},
+    {"theme": "town", "kanji": "学校", "kana": "がっこう", "color": "#FFE08A", "shape": 3, "m": {"it": "scuola", "en": "school", "ja": "勉強をするところ", "fr": "école", "de": "Schule", "es": "escuela", "pt": "escola", "ko": "학교", "zh": "学校", "ar": "مدرسة"}},
+    {"theme": "town", "kanji": "公園", "kana": "こうえん", "color": "#9FD8A8", "shape": 1, "m": {"it": "parco", "en": "park", "ja": "遊んだり休んだりするところ", "fr": "parc", "de": "Park", "es": "parque", "pt": "parque", "ko": "공원", "zh": "公园", "ar": "حديقة عامة"}},
+    {"theme": "town", "kanji": "電車", "kana": "でんしゃ", "color": "#8FD3E8", "shape": 2, "m": {"it": "treno", "en": "train", "ja": "線路を走る乗り物", "fr": "train", "de": "Zug", "es": "tren", "pt": "trem", "ko": "전철", "zh": "电车", "ar": "قطار"}},
+    {"theme": "town", "kanji": "手紙", "kana": "てがみ", "color": "#F6E7C8", "shape": 0, "m": {"it": "lettera", "en": "letter", "ja": "人に送る文", "fr": "lettre", "de": "Brief", "es": "carta", "pt": "carta", "ko": "편지", "zh": "信", "ar": "رسالة"}}
+  ]
+}

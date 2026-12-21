@@ -1,0 +1,71 @@
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index bc9aeb7663..2cccdfb8ff 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -399,6 +399,33 @@ static bool is_rgba8_format(const vk::Format format) {
+     return format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb;
+ }
+ 
++template<typename PhysicalDevice>
++static vk::Format select_sampled_srgb_format(const PhysicalDevice &physical_device, const vk::Format format) {
++    if (format != vk::Format::eR8Srgb && format != vk::Format::eR8G8Srgb)
++        return format;
++    const auto features = physical_device.getFormatProperties(format).optimalTilingFeatures;
++    if (features & vk::FormatFeatureFlagBits::eSampledImage)
++        return format;
++    return vk::Format::eR8G8B8A8Srgb;
++}
++
++static const void *widen_unorm8_for_vulkan(const void *pixels, uint32_t stride,
++    uint32_t height, uint32_t channels, std::vector<uint8_t> &data) {
++    if (height != 0 && size_t(stride) > std::numeric_limits<size_t>::max() / height / 4)
++        throw std::length_error("8-bit texture widening size overflow");
++    const size_t count = size_t(stride) * height;
++    if (count != 0 && pixels == nullptr)
++        throw std::invalid_argument("8-bit texture upload has no pixel data");
++    data.assign(count * 4, 0);
++    const auto *source = static_cast<const uint8_t *>(pixels);
++    for (size_t i = 0; i < count; ++i) {
++        for (uint32_t c = 0; c < channels; ++c)
++            data[4 * i + c] = source[channels * i + c];
++        data[4 * i + 3] = 255;
++    }
++    return data.data();
++}
++
+ static const void *expand_rgb565_for_vulkan(const void *pixels, uint32_t stride,
+     uint32_t height, std::vector<uint8_t> &data) {
+     if (height != 0 && size_t(stride) > std::numeric_limits<size_t>::max() / height / 4)
+@@ -576,7 +603,7 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
+         // texture will be decompressed
+         vk_format = bcn_to_rgba8(vk_format);
+     if (gxm_texture.gamma_mode)
+-        vk_format = linear_to_srgb(vk_format);
++        vk_format = select_sampled_srgb_format(state.physical_device, linear_to_srgb(vk_format));
+ 
+     current_texture->mip_count = mip_count;
+     current_texture->is_cube = is_cube;
+@@ -721,6 +748,14 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
+         text_data = expand_a1r5g5b5_for_vulkan(pixels, pixels_per_stride, height, temp_data);
+         base_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
+     }
++    if ((base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U8 || base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U8U8)
++        && is_rgba8_format(image.format)) {
++        if (pixels_per_stride < width)
++            throw std::invalid_argument("8-bit texture stride is smaller than width");
++        const uint32_t channels = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U8 ? 1 : 2;
++        text_data = widen_unorm8_for_vulkan(pixels, pixels_per_stride, height, channels, temp_data);
++        base_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
++    }
+     const bool expand_rgb = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8 || base_format == SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8;
+     if (expand_rgb) {
+ #if !NWVITA_OPT_DIRECT_RGB_STAGING
+@@ -852,7 +887,7 @@ void VKTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format,
+     if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5)
+         vk_format = select_a1r5g5b5_texture_format(state.physical_device, width, height, mipcount, is_cube);
+     if (is_srgb)
+-        vk_format = linear_to_srgb(vk_format);
++        vk_format = select_sampled_srgb_format(state.physical_device, linear_to_srgb(vk_format));
+     current_texture->memory_needed = get_imported_texture_staging_size(base_format, vk_format, width, height, mipcount, is_cube);
+     current_texture->mip_count = mipcount;
+     current_texture->is_cube = is_cube;

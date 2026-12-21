@@ -1,0 +1,118 @@
+diff --git a/vita3k/cpu/include/cpu/bulk_write.h b/vita3k/cpu/include/cpu/bulk_write.h
+new file mode 100644
+index 0000000000..f8607804ec
+--- /dev/null
++++ b/vita3k/cpu/include/cpu/bulk_write.h
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <cstdint>
++
++struct MemState;
++
++void cpu_copy_guest_bytes(MemState& memory, uint32_t destination, const void* source, uint32_t count);
++void cpu_fill_guest_bytes(MemState& memory, uint32_t destination, int value, uint32_t count);
+diff --git a/vita3k/cpu/src/cpu.cpp b/vita3k/cpu/src/cpu.cpp
+index be2f580b44..91730e8e76 100644
+--- a/vita3k/cpu/src/cpu.cpp
++++ b/vita3k/cpu/src/cpu.cpp
+@@ -15,6 +15,7 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <cpu/bulk_write.h>
+ #include <cpu/disasm/functions.h>
+ #ifdef OPENVITA_OFFICIAL_INTERPRETER
+ #include <official_cpu/vita3k_cpu.h>
+@@ -27,9 +28,51 @@
+ 
+ #include <algorithm>
+ #include <bit>
++#include <cstring>
+ #include <memory>
+ #include <string>
+ 
++namespace {
++using WritePart = void (*)(void*, uint32_t, uint32_t);
++
++void bulk_write(MemState& memory, uint32_t destination, uint32_t count, bool backwards,
++    void* context, WritePart write_part) {
++#ifdef OPENVITA_OFFICIAL_INTERPRETER
++    official_guest_bulk_write(memory, destination, count, backwards, context, write_part);
++#else
++    (void)memory;
++    (void)destination;
++    (void)backwards;
++    write_part(context, 0, count);
++#endif
++}
++}
++
++void cpu_copy_guest_bytes(MemState& memory, uint32_t destination, const void* source, uint32_t count) {
++    if (!count) return;
++    struct Copy { uint8_t* dst; const uint8_t* src; };
++    Copy copy{Ptr<uint8_t>(destination).get(memory), static_cast<const uint8_t*>(source)};
++    if (copy.dst == copy.src) return;
++    const auto dst = reinterpret_cast<uintptr_t>(copy.dst);
++    const auto src = reinterpret_cast<uintptr_t>(copy.src);
++    bulk_write(memory, destination, count, dst > src && dst - src < count, &copy,
++        [](void* context, uint32_t offset, uint32_t size) {
++            const auto& c = *static_cast<const Copy*>(context);
++            std::memmove(c.dst + offset, c.src + offset, size);
++        });
++}
++
++void cpu_fill_guest_bytes(MemState& memory, uint32_t destination, int value, uint32_t count) {
++    if (!count) return;
++    struct Fill { uint8_t* dst; int value; };
++    Fill fill{Ptr<uint8_t>(destination).get(memory), value};
++    bulk_write(memory, destination, count, false, &fill,
++        [](void* context, uint32_t offset, uint32_t size) {
++            const auto& f = *static_cast<const Fill*>(context);
++            std::memset(f.dst + offset, f.value, size);
++        });
++}
++
+ CPUState::CPUState(MemState &mem, SceUID thread_id, std::size_t processor_id)
+     : thread_id(thread_id)
+     , mem(mem)
+diff --git a/vita3k/modules/SceLibKernel/SceLibKernel.cpp b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+index 81fffe3c79..7a49d940f2 100644
+--- a/vita3k/modules/SceLibKernel/SceLibKernel.cpp
++++ b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+@@ -15,6 +15,7 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <cpu/bulk_write.h>
+ #include "SceLibKernel.h"
+ #include <modules/module_parent.h>
+ #include <v3kprintf.h>
+@@ -158,7 +159,7 @@ EXPORT(int, sceClibMemcmpConstTime) {
+ 
+ EXPORT(Ptr<void>, sceClibMemcpy, Ptr<void> dst, const void *src, SceSize len) {
+     TRACY_FUNC(sceClibMemcpy, dst, src, len);
+-    memcpy(dst.get(emuenv.mem), src, len);
++    cpu_copy_guest_bytes(emuenv.mem, dst.address(), src, len);
+     return dst;
+ }
+ 
+@@ -196,7 +197,7 @@ EXPORT(Ptr<void>, sceClibMemcpy_safe, Ptr<void> dst, const Ptr<void> src, SceSiz
+ 
+ EXPORT(Ptr<void>, sceClibMemmove, Ptr<void> dst, const void *src, SceSize len) {
+     TRACY_FUNC(sceClibMemmove, dst, src, len);
+-    memmove(dst.get(emuenv.mem), src, len);
++    cpu_copy_guest_bytes(emuenv.mem, dst.address(), src, len);
+     return dst;
+ }
+ 
+@@ -207,7 +208,7 @@ EXPORT(int, sceClibMemmoveChk) {
+ 
+ EXPORT(Ptr<void>, sceClibMemset, Ptr<void> dst, int ch, SceSize len) {
+     TRACY_FUNC(sceClibMemset, dst, ch, len);
+-    memset(dst.get(emuenv.mem), ch, len);
++    cpu_fill_guest_bytes(emuenv.mem, dst.address(), ch, len);
+     return dst;
+ }
+ 

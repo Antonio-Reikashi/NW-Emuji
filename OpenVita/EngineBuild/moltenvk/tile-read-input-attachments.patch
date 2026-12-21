@@ -1,0 +1,138 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm b/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
+index bcb2fd51a0..059f766c9e 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdPipeline.mm
+@@ -204,6 +204,13 @@ static uint64_t mvkPipelineStageFlagsToBarrierStages(VkPipelineStageFlags2 flags
+ 	// During subpass changes, or with dynamic rendering, if an input attachment is being used,
+ 	// both VK_DEPENDENCY_BY_REGION_BIT and VK_ACCESS_INPUT_ATTACHMENT_READ_BIT will be set.
+ 	if (cmdEncoder->_mtlRenderEncoder && mtlFeats.tileBasedDeferredRendering) {
++		static constexpr VkAccessFlags2 colorWriteAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
++		static constexpr VkAccessFlags2 tileReadAccess = (VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++														  VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++														  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
++		MVKRenderSubpass* subpass = cmdEncoder->getSubpass();
++		bool readsFromTile = subpass && subpass->readsInputAttachmentsFromTile();
++
+ 		bool needsRenderpassRestart = false;
+ 		for (auto& b : _barriers) {
+ 			if (b.type == MVKPipelineBarrier::Image && b.newLayout == VK_IMAGE_LAYOUT_GENERAL) {
+@@ -213,6 +220,11 @@ static uint64_t mvkPipelineStageFlagsToBarrierStages(VkPipelineStageFlags2 flags
+ 			if (mvkIsAnyFlagEnabled(_dependencyFlags, VK_DEPENDENCY_BY_REGION_BIT) &&
+ 				mvkIsAnyFlagEnabled(b.dstAccessMask, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT)) {
+ 
++				if (readsFromTile && b.type == MVKPipelineBarrier::Memory &&
++					mvkIsOnlyAnyFlagEnabled(b.srcAccessMask, colorWriteAccess) &&
++					mvkIsOnlyAnyFlagEnabled(b.dstAccessMask, tileReadAccess)) {
++					continue;
++				}
+ 				needsRenderpassRestart = true;
+ 				break;
+ 			}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index c9ce14a70e..77a75b082d 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -449,6 +449,8 @@ public:
+         return (MVKPhysicalDevice*)getDispatchableObject(vkPhysicalDevice);
+     }
+ 
++	bool readsColorInputsFromTile() const { return _readsColorInputsFromTile; }
++
+ protected:
+ 	friend class MVKDevice;
+ 	friend class MVKDeviceTrackingMixin;
+@@ -514,6 +516,7 @@ protected:
+ 	MVKPhysicalDeviceArgumentBufferSizes _argumentBufferSizes;
+ 	bool _hasUnifiedMemory = true;
+ 	bool _isUsingMetalArgumentBuffers = true;
++	bool _readsColorInputsFromTile = false;
+ };
+ 
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index e1f3c04ebe..0ec4864481 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2605,6 +2605,12 @@
+ 		setMSLVersion(2, 3);
+ 	}
+ 
++#if !MVK_OS_SIMULATOR
++	_readsColorInputsFromTile = (supportsMTLGPUFamily(Apple1) &&
++								 (!MVK_MACOS || _metalFeatures.mslVersion >= SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(2, 3)) &&
++								 mvkGetEnvVarNumber("MVK_FRAMEBUFFER_FETCH_INPUTS", 1.0) != 0.0);
++#endif
++
+ 	_metalFeatures.programmableSamplePositions = _mtlDevice.areProgrammableSamplePositionsSupported;
+ 	_metalFeatures.rasterOrderGroups = _mtlDevice.areRasterOrderGroupsSupported;
+ 	_metalFeatures.pullModelInterpolation = _mtlDevice.supportsPullModelInterpolation;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+index 4c413569fb..6a1ca0ebe3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
+@@ -409,6 +409,7 @@ protected:
+ 	bool _isRasterizingColor = false;
+ 	bool _isTessellationPipeline = false;
+ 	bool _inputAttachmentIsDSAttachment = false;
++	bool _readsInputAttachmentsFromTile = false;
+ 	bool _hasRemappedAttachmentLocations = false;
+ };
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 7357ff1c84..f46595edc1 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -965,6 +965,7 @@ static bool usesConstantColor(MVKRenderStateFlags dynamic, const VkPipelineColor
+ 	if (pCreateInfo->renderPass) {
+ 		MVKRenderSubpass* subpass = ((MVKRenderPass*)pCreateInfo->renderPass)->getSubpass(pCreateInfo->subpass);
+ 		_inputAttachmentIsDSAttachment = subpass->isInputAttachmentDepthStencilAttachment();
++		_readsInputAttachmentsFromTile = subpass->readsInputAttachmentsFromTile();
+ 	} else {
+ 		for (const auto* next = (VkBaseInStructure*)pCreateInfo->pNext; next; next = next->pNext) {
+ 			switch (next->sType) {
+@@ -1649,6 +1650,7 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ 		/* Enabling makes dEQP-VK.fragment_shader_interlock.basic.discard.image.pixel_ordered.1xaa.no_sample_shading.1024x1024 and similar tests fail. Requires investigation */
+ 		shaderConfig.options.mslOptions.force_fragment_with_side_effects_execution = false;
+ 		shaderConfig.options.mslOptions.input_attachment_is_ds_attachment = _inputAttachmentIsDSAttachment;
++		shaderConfig.options.mslOptions.use_framebuffer_fetch_subpasses = _readsInputAttachmentsFromTile;
+ 		if (mtlFeats.needsSampleDrefLodArrayWorkaround) {
+ 			shaderConfig.options.mslOptions.sample_dref_lod_array_as_grad = true;
+ 		}
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.h b/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.h
+index bc0657d3ec..e9c3ee8e7c 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.h
+@@ -96,6 +96,8 @@ public:
+ 	/** Returns whether or not the depth stencil is being used as input attachment */
+ 	bool isInputAttachmentDepthStencilAttachment() const { return _isInputAttachmentDepthStencilAttachment; }
+ 
++	bool readsInputAttachmentsFromTile();
++
+ 	/** Returns whether this subpass is rendering dynamically.  */
+ 	bool isDynamicRendering() { return _isDynamicRendering; }
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm b/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm
+index 8c4497f6da..aa4280829e 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKRenderPass.mm
+@@ -97,6 +97,20 @@ - (void)setOpenGLModeEnabled:(BOOL)enabled;
+ 	return isStencilAttachmentUsed() ? _renderPass->_attachments[_stencilAttachment.attachment].getFormat() : VK_FORMAT_UNDEFINED;
+ }
+ 
++bool MVKRenderSubpass::readsInputAttachmentsFromTile() {
++	if (_inputAttachments.empty() || _isDynamicRendering || isMultiview() || _isInputAttachmentDepthStencilAttachment) { return false; }
++	if ( !_renderPass->getPhysicalDevice()->readsColorInputsFromTile() ) { return false; }
++	if (getSampleCount() != VK_SAMPLE_COUNT_1_BIT) { return false; }
++
++	uint32_t inAttCnt = uint32_t(_inputAttachments.size());
++	for (uint32_t inAttIdx = 0; inAttIdx < inAttCnt; inAttIdx++) {
++		uint32_t rpAttIdx = _inputAttachments[inAttIdx].attachment;
++		if (rpAttIdx == VK_ATTACHMENT_UNUSED) { continue; }
++		if (inAttIdx >= _colorAttachments.size() || _colorAttachments[inAttIdx].attachment != rpAttIdx) { return false; }
++	}
++	return true;
++}
++
+ VkSampleCountFlagBits MVKRenderSubpass::getSampleCount() {
+ 	for (auto& ca : _colorAttachments) {
+ 		uint32_t rpAttIdx = ca.attachment;

@@ -1,0 +1,161 @@
+diff --git a/vita3k/config/include/config/config.h b/vita3k/config/include/config/config.h
+index 73477e6b40..9e9c012c87 100644
+--- a/vita3k/config/include/config/config.h
++++ b/vita3k/config/include/config/config.h
+@@ -171,6 +171,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
+     code(int, "sys-button", static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS), sys_button)          \
+     code(int, "sys-lang", static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US), sys_lang)                 \
+     code(int, "dialog-lang", static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US), dialog_lang)           \
++    code(int, "frame-interpolation", 0, frame_interpolation)                                            \
+     code(int, "sys-date-format", (int)SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY, sys_date_format)           \
+     code(int, "sys-time-format", (int)SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR, sys_time_format)             \
+     code(int, "cpu-pool-size", 10, cpu_pool_size)                                                       \
+diff --git a/vita3k/config/include/config/state.h b/vita3k/config/include/config/state.h
+index c149c39317..f4fce17876 100644
+--- a/vita3k/config/include/config/state.h
++++ b/vita3k/config/include/config/state.h
+@@ -101,6 +101,7 @@ struct Config {
+         bool texture_cache = true;
+         bool stretch_the_display_area = false;
+         bool fullscreen_hd_res_pixel_perfect = false;
++        int frame_interpolation = 0;
+         int file_loading_delay = 0;
+         bool psn_signed_in = false;
+         int sys_button = static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS);
+diff --git a/vita3k/config/src/settings.cpp b/vita3k/config/src/settings.cpp
+index 5ed33984a4..6ac638df0b 100644
+--- a/vita3k/config/src/settings.cpp
++++ b/vita3k/config/src/settings.cpp
+@@ -60,6 +60,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
+     current.pstv_mode = cfg.pstv_mode;
+     current.stretch_the_display_area = cfg.stretch_the_display_area;
+     current.fullscreen_hd_res_pixel_perfect = cfg.fullscreen_hd_res_pixel_perfect;
++    current.frame_interpolation = cfg.frame_interpolation;
+     current.file_loading_delay = cfg.file_loading_delay;
+     current.psn_signed_in = cfg.psn_signed_in;
+     current.sys_button = cfg.sys_button;
+@@ -107,6 +108,7 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
+     cfg.pstv_mode = current.pstv_mode;
+     cfg.stretch_the_display_area = current.stretch_the_display_area;
+     cfg.fullscreen_hd_res_pixel_perfect = current.fullscreen_hd_res_pixel_perfect;
++    cfg.frame_interpolation = current.frame_interpolation;
+     cfg.file_loading_delay = current.file_loading_delay;
+     cfg.psn_signed_in = current.psn_signed_in;
+     cfg.sys_button = current.sys_button;
+@@ -198,6 +200,7 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
+         out.memory_mapping = gpu.attribute("memory-mapping").as_string();
+         out.v_sync = gpu.attribute("v-sync").as_bool();
+         out.anisotropic_filtering = gpu.attribute("anisotropic-filtering").as_int();
++        out.frame_interpolation = gpu.attribute("frame-interpolation").as_int(out.frame_interpolation);
+         out.async_pipeline_compilation = gpu.attribute("async-pipeline-compilation").as_bool();
+         out.import_textures = gpu.attribute("import-textures").as_bool();
+         out.export_textures = gpu.attribute("export-textures").as_bool();
+@@ -288,6 +291,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
+     gpu_child.append_attribute("memory-mapping") = cc.memory_mapping.c_str();
+     gpu_child.append_attribute("v-sync") = cc.v_sync;
+     gpu_child.append_attribute("anisotropic-filtering") = cc.anisotropic_filtering;
++    gpu_child.append_attribute("frame-interpolation") = cc.frame_interpolation;
+     gpu_child.append_attribute("async-pipeline-compilation") = cc.async_pipeline_compilation;
+     gpu_child.append_attribute("import-textures") = cc.import_textures;
+     gpu_child.append_attribute("export-textures") = cc.export_textures;
+diff --git a/vita3k/renderer/include/renderer/vulkan/screen_renderer.h b/vita3k/renderer/include/renderer/vulkan/screen_renderer.h
+index 3efb94f75e..2dbb9ba5fa 100644
+--- a/vita3k/renderer/include/renderer/vulkan/screen_renderer.h
++++ b/vita3k/renderer/include/renderer/vulkan/screen_renderer.h
+@@ -108,5 +108,9 @@ private:
+     bool ensure_swapchain();
+     bool rebuild_swapchain_if_visible();
+     bool surface_matches_window_size();
++#ifdef NWVITA_IOS_NATIVE
++    void present_in_between();
++    vk::Semaphore in_between_acquired;
++#endif
+ };
+ } // namespace renderer::vulkan
+diff --git a/vita3k/renderer/src/vulkan/renderer.cpp b/vita3k/renderer/src/vulkan/renderer.cpp
+index 2fa7b96731..3666d68ce0 100644
+--- a/vita3k/renderer/src/vulkan/renderer.cpp
++++ b/vita3k/renderer/src/vulkan/renderer.cpp
+@@ -798,6 +798,9 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
+ #endif
+             // used for coherent framebuffer fetch
+             { VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, &support_rasterized_order_access },
++#ifdef NWVITA_IOS_NATIVE
++            { "VK_EXT_metal_objects", &temp_bool },
++#endif
+ #ifdef __ANDROID__
+             // dependencies of VK_ANDROID_external_memory_android_hardware_buffer
+             { VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, &temp_bool },
+diff --git a/vita3k/renderer/src/vulkan/screen_renderer.cpp b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+index 263ca12640..46f11eb39e 100644
+--- a/vita3k/renderer/src/vulkan/screen_renderer.cpp
++++ b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+@@ -25,6 +25,7 @@
+ #include "vkutil/vkutil.h"
+ #ifdef NWVITA_IOS_NATIVE
+ #include <NativeCapture.h>
++#include <NativeInterpolation.h>
+ #endif
+ 
+ #include <cstdint>
+@@ -398,6 +399,12 @@ void ScreenRenderer::cleanup() {
+     fences.clear();
+     image_acquired_semaphores.clear();
+     image_ready_semaphores.clear();
++#ifdef NWVITA_IOS_NATIVE
++    if (in_between_acquired) {
++        state.device.destroy(in_between_acquired);
++        in_between_acquired = nullptr;
++    }
++#endif
+ 
+     command_buffers.clear();
+ 
+@@ -584,6 +591,7 @@ void ScreenRenderer::swap_window() {
+         state.general_queue.submit(submit_info, fences[swapchain_image_idx]);
+ #ifdef NWVITA_IOS_NATIVE
+         nwvita::finish_capture(native_capture.get(), static_cast<VkFence>(fences[swapchain_image_idx]));
++        present_in_between();
+ #endif
+         result = state.general_queue.presentKHR(&present_info);
+     }
+@@ -612,6 +620,39 @@ void ScreenRenderer::swap_window() {
+     current_cmd_buffer = nullptr;
+ }
+ 
++#ifdef NWVITA_IOS_NATIVE
++void ScreenRenderer::present_in_between() {
++    const nwvita::InterpolationFrame frame{
++        .device = static_cast<VkDevice>(state.device),
++        .queue = static_cast<VkQueue>(state.general_queue),
++        .image = static_cast<VkImage>(swapchain_images[swapchain_image_idx]),
++    };
++    if (!nwvita::interpolate_frame(frame))
++        return;
++    if (!in_between_acquired)
++        in_between_acquired = state.device.createSemaphore({});
++    uint32_t index = 0;
++    const vk::Result acquired = state.device.acquireNextImageKHR(swapchain, 0, in_between_acquired, vk::Fence(), &index);
++    if ((acquired != vk::Result::eSuccess && acquired != vk::Result::eSuboptimalKHR) || index == swapchain_image_idx)
++        return;
++    nwvita::copy_in_between(frame.device, static_cast<VkImage>(swapchain_images[index]));
++    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
++    vk::SubmitInfo submit{};
++    submit.setWaitSemaphores(in_between_acquired);
++    submit.setWaitDstStageMask(stage);
++    submit.setSignalSemaphores(image_ready_semaphores[index]);
++    state.general_queue.submit(submit);
++    const vk::PresentInfoKHR present{
++        .waitSemaphoreCount = 1,
++        .pWaitSemaphores = &image_ready_semaphores[index],
++        .swapchainCount = 1,
++        .pSwapchains = &swapchain,
++        .pImageIndices = &index,
++    };
++    static_cast<void>(state.general_queue.presentKHR(&present));
++}
++#endif
++
+ void ScreenRenderer::set_filter(const std::string_view &filter) {
+     if (this->filter && filter == this->filter->get_name())
+         return;

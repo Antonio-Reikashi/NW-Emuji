@@ -1,0 +1,89 @@
+diff --git a/vita3k/modules/SceAppUtil/SceAppUtil.cpp b/vita3k/modules/SceAppUtil/SceAppUtil.cpp
+index 80890a58ba..58090ffcff 100644
+--- a/vita3k/modules/SceAppUtil/SceAppUtil.cpp
++++ b/vita3k/modules/SceAppUtil/SceAppUtil.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <limits>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -429,40 +430,51 @@ EXPORT(int, sceAppUtilSaveDataDataRemove, SceAppUtilSaveDataFileSlot *slot, SceA
+ 
+ EXPORT(int, sceAppUtilSaveDataDataSave, SceAppUtilSaveDataFileSlot *slot, SceAppUtilSaveDataDataSaveItem *files, unsigned int fileNum, SceAppUtilMountPoint *mountPoint, SceSize *requiredSizeKiB) {
+     TRACY_FUNC(sceAppUtilSaveDataDataSave, slot, files, fileNum, mountPoint, requiredSizeKiB);
+-    SceUID fd;
+ 
+-    if (slot && (slot->id >= SCE_APPUTIL_SAVEDATA_SLOT_MAX))
++    if ((slot && slot->id >= SCE_APPUTIL_SAVEDATA_SLOT_MAX) || (fileNum && !files))
+         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
+ 
+     if (requiredSizeKiB)
+-        // requiredSizeKiB must be set to 0 if there is enough space available
+         *requiredSizeKiB = 0;
+ 
+     for (unsigned int i = 0; i < fileNum; i++) {
+-        const auto file_path = construct_savedata0_path(files[i].dataPath.get(emuenv.mem));
+-        switch (files[i].mode) {
+-        case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_DIRECTORY:
+-            create_dir(emuenv.io, file_path.c_str(), 0777, emuenv.vita_fs_path, export_name);
+-            break;
+-        case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE_TRUNCATE:
+-            if (files[i].buf) {
+-                fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+-                seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
+-                write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
+-                close_file(emuenv.io, fd, export_name);
++        const auto &item = files[i];
++        if (!item.dataPath)
++            return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
++
++        const auto file_path = construct_savedata0_path(item.dataPath.get(emuenv.mem));
++        if (item.mode == SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_DIRECTORY) {
++            const int result = create_dir(emuenv.io, file_path.c_str(), 0777, emuenv.vita_fs_path, export_name);
++            if (result == SCE_ERROR_ERRNO_EEXIST) {
++                SceIoStat stat{};
++                if (stat_file(emuenv.io, file_path.c_str(), &stat, emuenv.vita_fs_path, export_name) == 0
++                    && (stat.st_mode & SCE_S_IFMT) == SCE_S_IFDIR)
++                    continue;
+             }
+-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_APPEND | SCE_O_TRUNC, emuenv.vita_fs_path, export_name);
+-            truncate_file(fd, files[i].bufSize + files[i].offset, emuenv.io, export_name);
+-            close_file(emuenv.io, fd, export_name);
+-            break;
+-        case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE:
+-        default:
+-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+-            seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
+-            write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
+-            close_file(emuenv.io, fd, export_name);
+-            break;
++            if (result < 0)
++                return RET_ERROR(SCE_APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS);
++            continue;
+         }
++
++        const bool truncate = item.mode == SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE_TRUNCATE;
++        if ((!truncate && item.mode != SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE)
++            || item.offset < 0 || item.bufSize > std::numeric_limits<int>::max()
++            || item.offset > std::numeric_limits<SceOff>::max() - item.bufSize
++            || (!truncate && item.bufSize && !item.buf))
++            return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
++
++        const SceUID fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
++        if (fd < 0)
++            return RET_ERROR(SCE_APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS);
++
++        bool ok = seek_file(fd, item.offset, SCE_SEEK_SET, emuenv.io, export_name) == item.offset;
++        if (ok && item.bufSize && item.buf)
++            ok = write_file(fd, item.buf.get(emuenv.mem), item.bufSize, emuenv.io, export_name) == static_cast<int>(item.bufSize);
++        if (ok && truncate)
++            ok = truncate_file(fd, item.offset + item.bufSize, emuenv.io, export_name) == 0;
++        const int close_result = close_file(emuenv.io, fd, export_name);
++        if (!ok || close_result < 0)
++            return RET_ERROR(SCE_APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS);
+     }
+ 
+     if (slot) {

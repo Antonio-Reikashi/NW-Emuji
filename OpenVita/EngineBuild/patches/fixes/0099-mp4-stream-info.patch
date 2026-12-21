@@ -1,0 +1,292 @@
+diff --git a/vita3k/modules/SceMp4/audio_esds.h b/vita3k/modules/SceMp4/audio_esds.h
+index 071fcaca58..82cfc0c30a 100644
+--- a/vita3k/modules/SceMp4/audio_esds.h
++++ b/vita3k/modules/SceMp4/audio_esds.h
+@@ -11,6 +11,7 @@ namespace mp4_guest {
+ struct AudioBitrates {
+     uint32_t maximum;
+     uint32_t average;
++    uint32_t buffer = 0;
+ };
+ 
+ namespace esds_detail {
+@@ -93,7 +94,7 @@ class Reader {
+     std::optional<AudioBitrates> decoder_config(Range data) {
+         uint8_t h[13];
+         if (!take(data, h) || h[0] != 0x40 || (h[1] >> 2) != 5 || !(h[1] & 1)) return {};
+-        const AudioBitrates rates{be32(h + 5), be32(h + 9)};
++        const AudioBitrates rates{be32(h + 5), be32(h + 9), uint32_t(h[2]) << 16 | uint32_t(h[3]) << 8 | h[4]};
+         bool config_found = false;
+         while (data.size()) {
+             uint8_t kind;
+diff --git a/vita3k/modules/SceMp4/stream_info.h b/vita3k/modules/SceMp4/stream_info.h
+new file mode 100644
+index 0000000000..05d8db1a19
+--- /dev/null
++++ b/vita3k/modules/SceMp4/stream_info.h
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "audio_esds.h"
++#include "track_avc_parameters.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <span>
++extern "C" {
++#include <libavformat/avformat.h>
++}
++
++namespace mp4_guest {
++constexpr uint32_t stream_info_config_offset = 0x54;
++constexpr uint32_t stream_info_default_buffer = 0x100000;
++
++struct AvcLevelLimits {
++    uint32_t dpb_mbs, frame_mbs;
++};
++inline std::optional<AvcLevelLimits> avc_level_limits(uint32_t level) {
++    switch (level) {
++    case 9: case 10: return AvcLevelLimits{396, 99};
++    case 11: return AvcLevelLimits{900, 396};
++    case 12: case 13: case 20: return AvcLevelLimits{2376, 396};
++    case 21: return AvcLevelLimits{4752, 792};
++    case 22: case 30: return AvcLevelLimits{8100, 1620};
++    case 31: return AvcLevelLimits{18000, 3600};
++    case 32: return AvcLevelLimits{20480, 5120};
++    case 40: case 41: return AvcLevelLimits{32768, 8192};
++    case 42: return AvcLevelLimits{34816, 8704};
++    case 50: return AvcLevelLimits{110400, 22080};
++    case 51: case 52: return AvcLevelLimits{184320, 36864};
++    default: return std::nullopt;
++    }
++}
++
++inline size_t stream_info_size(const AVStream &stream) {
++    const auto *p = stream.codecpar;
++    if (!p || !p->extradata || p->extradata_size <= 0 || p->extradata_size > 255)
++        return 0;
++    return stream_info_config_offset + 1 + size_t(p->extradata_size);
++}
++
++inline uint32_t video_unit_buffer(bool reordering, uint32_t span, std::optional<bool> first_query_video) {
++    if (!reordering)
++        return stream_info_default_buffer;
++    if (!first_query_video)
++        return span;
++    return stream_info_default_buffer + (*first_query_video ? 0 : (span + 0x7ffffu) & ~0x7ffffu);
++}
++
++inline bool stream_info(const AVStream &stream, std::span<uint8_t> out, uint32_t span,
++    std::optional<bool> first_query_video, const AudioBitrates *rates) {
++    const auto size = stream_info_size(stream);
++    if (!size || out.size() < size)
++        return false;
++    const auto &p = *stream.codecpar;
++    std::fill(out.begin(), out.begin() + size, 0);
++    const auto word = [&](size_t offset, uint32_t value) { std::memcpy(out.data() + offset, &value, 4); };
++    const auto wide = [&](size_t offset, uint64_t value) { std::memcpy(out.data() + offset, &value, 8); };
++    if (p.codec_type == AVMEDIA_TYPE_VIDEO && p.codec_id == AV_CODEC_ID_H264) {
++        const auto avc = track_avc::read_parameters({p.extradata, size_t(p.extradata_size)});
++        if (!avc || p.width <= 0 || p.height <= 0)
++            return false;
++        const auto limits = avc_level_limits(avc->level);
++        uint32_t dpb = limits && avc->frame_macroblocks
++            ? std::min<uint32_t>(limits->dpb_mbs / avc->frame_macroblocks, 16) : 16;
++        if (avc->reorder_frames.value_or(0) > 0)
++            dpb = std::max(dpb ? dpb - 1 : 0, avc->decode_buffering.value_or(0));
++        word(0x00, 0);
++        word(0x04, 1);
++        word(0x08, p.width);
++        word(0x0c, p.height);
++        word(0x10, avc->profile);
++        word(0x14, avc->level);
++        word(0x18, avc->reference_frames);
++        word(0x1c, dpb);
++        word(0x20, video_unit_buffer(avc->reorder_frames.value_or(0) > 0, span, first_query_video));
++        auto fps = stream.avg_frame_rate;
++        if (fps.num <= 0 || fps.den <= 0)
++            fps = stream.r_frame_rate;
++        wide(0x28, fps.num > 0 && fps.den > 0 ? av_rescale_rnd(10000, fps.den, fps.num, AV_ROUND_DOWN) : 0);
++        wide(0x30, avc->aspect_millionths);
++    } else if (p.codec_type == AVMEDIA_TYPE_AUDIO && p.codec_id == AV_CODEC_ID_AAC) {
++        if (p.sample_rate <= 0 || p.ch_layout.nb_channels <= 0)
++            return false;
++        word(0x00, 1);
++        word(0x04, 2);
++        word(0x38, p.sample_rate);
++        word(0x3c, 16);
++        if (rates) {
++            word(0x40, rates->maximum);
++            word(0x44, rates->average);
++            word(0x48, rates->buffer);
++        }
++        word(0x4c, p.ch_layout.nb_channels);
++    } else {
++        return false;
++    }
++    const auto *language = av_dict_get(stream.metadata, "language", nullptr, 0);
++    const char *tag = language && std::strlen(language->value) == 3 ? language->value : "und";
++    std::memcpy(out.data() + 0x50, tag, 3);
++    out[stream_info_config_offset] = uint8_t(p.extradata_size);
++    std::memcpy(out.data() + stream_info_config_offset + 1, p.extradata, size_t(p.extradata_size));
++    return true;
++}
++}
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+index d1754af08b..ba73c57ff4 100644
+--- a/vita3k/modules/SceMp4/title_mp4.inc
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -2,6 +2,7 @@
+ #include "title_mp4.h"
+ #include "guest_descriptor.h"
+ #include "movie_time.h"
++#include "stream_info.h"
+ #include "track_descriptor.h"
+ #include "track_read_span.h"
+ #include <cpu/state.h>
+@@ -20,7 +21,8 @@ namespace title_mp4 {
+ namespace {
+ constexpr uint32_t open_file_nid = 0x05474af0, close_file_nid = 0x920623c8, start_nid = 0x30e49e4d,
+                    describe_nid = 0xd5b26179, enable_nid = 0x609e57ad, reset_nid = 0x40351e1a,
+-                   next_nid = 0x20a01112, data_nid = 0xd092a066, release_nid = 0x7b4832fe;
++                   next_nid = 0x20a01112, data_nid = 0xd092a066, release_nid = 0x7b4832fe,
++                   stream_info_nid = 0x8be0e3d3;
+ constexpr uint32_t unsupported = SCE_ERROR_ERRNO_ENOSYS;
+ constexpr auto label = "SceMp4 HLE";
+ 
+@@ -74,6 +76,7 @@ struct Movie {
+     Address buffer = 0;
+     uint32_t capacity = 0;
+     bool started = false, closed = false, current = false, oversized_logged = false;
++    std::optional<bool> first_query_video;
+ 
+     explicit Movie(MemState &mem)
+         : mem(mem) {}
+@@ -122,6 +125,7 @@ bool implemented(uint32_t nid) {
+     case next_nid:
+     case data_nid:
+     case release_nid:
++    case stream_info_nid:
+         return true;
+     default: return false;
+     }
+@@ -135,7 +139,6 @@ bool unit_call(uint32_t nid) {
+     case 0x96676ba0:
+     case 0xa7c09746:
+     case 0x6b69f900:
+-    case 0x8be0e3d3:
+     case 0x94e1305d:
+     case 0xa870587f:
+     case 0xcb91cebc:
+@@ -280,6 +283,22 @@ uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a,
+         }
+         return 0;
+     }
++    case stream_info_nid: {
++        if (b >= movie->enabled.size())
++            return SCE_ERROR_ERRNO_EINVAL;
++        const auto *stream = movie->reader->stream(static_cast<int>(b));
++        const auto size = mp4_guest::stream_info_size(*stream);
++        if (!size || !is_valid_addr_len(env.mem, c, uint32_t(size)))
++            return SCE_ERROR_ERRNO_EINVAL;
++        const bool video = stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
++        const uint32_t span = movie->read_span.value_or(movie->movie_capacity);
++        const auto *rates = b < movie->audio_rates.size() && movie->audio_rates[b] ? &*movie->audio_rates[b] : nullptr;
++        if (!mp4_guest::stream_info(*stream, { Ptr<uint8_t>(c).get(env.mem), size }, span, movie->first_query_video, rates))
++            return unsupported;
++        if (!movie->first_query_video)
++            movie->first_query_video = video;
++        return 0;
++    }
+     case enable_nid:
+         if (b >= movie->enabled.size() || c > 1)
+             return SCE_ERROR_ERRNO_EINVAL;
+diff --git a/vita3k/modules/SceMp4/track_avc_parameters.h b/vita3k/modules/SceMp4/track_avc_parameters.h
+index 7e1ccc40ab..69aa3dd4a5 100644
+--- a/vita3k/modules/SceMp4/track_avc_parameters.h
++++ b/vita3k/modules/SceMp4/track_avc_parameters.h
+@@ -66,15 +66,28 @@ public:
+ struct Parameters {
+     uint32_t reference_frames;
+     uint64_t aspect_millionths;
++    uint32_t profile = 0, level = 0;
++    uint32_t frame_macroblocks = 0;
++    std::optional<uint32_t> reorder_frames, decode_buffering;
+ };
+ 
++inline void skip_hrd(Bits &bits) {
++    const auto count = bits.ue() + 1;
++    bits.read(8);
++    for (uint32_t i = 0; i < count && i < 32 && bits.good(); ++i) {
++        bits.ue(); bits.ue(); bits.read(1);
++    }
++    bits.read(20);
++}
++
+ inline std::optional<Parameters> read_parameters(std::span<const uint8_t> config) {
+     if (config.size() < 9 || config[0] != 1 || !(config[5] & 31)) return {};
+     const size_t length = (size_t(config[6]) << 8) | config[7];
+     if (length < 5 || length > config.size() - 8 || (config[8] & 31) != 7) return {};
+     Bits bits(config.subspan(9, length - 1));
+     const auto profile = bits.read(8);
+-    bits.read(16);
++    bits.read(8);
++    const auto level = bits.read(8);
+     bits.ue();
+     if (profile == 100) {
+         const auto chroma = bits.ue();
+@@ -101,19 +114,49 @@ inline std::optional<Parameters> read_parameters(std::span<const uint8_t> config
+     } else if (poc != 2) return {};
+     const auto refs = bits.ue();
+     if (refs > 16) return {};
+-    bits.read(1); bits.ue(); bits.ue();
+-    if (!bits.read(1)) bits.read(1);
++    bits.read(1);
++    const auto width_mbs = bits.ue() + 1;
++    const auto height_units = bits.ue() + 1;
++    const auto frame_only = bits.read(1);
++    if (!frame_only) bits.read(1);
+     bits.read(1);
+     if (bits.read(1))
+         for (unsigned i = 0; i < 4; ++i) bits.ue();
+     uint64_t aspect = 1000000;
+-    if (bits.read(1) && bits.read(1) && bits.read(8) == 255) {
++    const bool vui = bits.read(1);
++    if (vui && bits.read(1) && bits.read(8) == 255) {
+         auto width = bits.read(16);
+         auto height = bits.read(16);
+         if (!width || !height) return {};
+         aspect = uint64_t(width) * 1000000 / height;
+     }
+-    return bits.good() ? std::optional<Parameters>({refs, aspect}) : std::nullopt;
++    if (!bits.good()) return {};
++    Parameters result{refs, aspect, profile, level, width_mbs * height_units * (frame_only ? 1 : 2)};
++    if (!vui) return result;
++    if (bits.read(1)) bits.read(1);
++    if (bits.read(1)) {
++        bits.read(4);
++        if (bits.read(1)) bits.read(24);
++    }
++    if (bits.read(1)) { bits.ue(); bits.ue(); }
++    if (bits.read(1)) { bits.read(32); bits.read(32); bits.read(1); }
++    const bool nal_hrd = bits.read(1);
++    if (nal_hrd) skip_hrd(bits);
++    const bool vcl_hrd = bits.read(1);
++    if (vcl_hrd) skip_hrd(bits);
++    if (nal_hrd || vcl_hrd) bits.read(1);
++    bits.read(1);
++    if (bits.read(1)) {
++        bits.read(1);
++        bits.ue(); bits.ue(); bits.ue(); bits.ue();
++        const auto reorder = bits.ue();
++        const auto buffering = bits.ue();
++        if (bits.good() && reorder <= 16 && buffering <= 16) {
++            result.reorder_frames = reorder;
++            result.decode_buffering = buffering;
++        }
++    }
++    return result;
+ }
+ }
+ }

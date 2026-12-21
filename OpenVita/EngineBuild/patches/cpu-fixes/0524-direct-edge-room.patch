@@ -1,0 +1,18 @@
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index b1a8274507..28b60ea881 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -1209,11 +1209,12 @@ void Engine::build_direct(const PrivateExecutable& input) {
+             DirectOp& end=b.ops[at-1];const uint16_t row=th_condition_table[h.cond&15u];
+             end.h=table[TH_D_END_IF];end.x=h.cond;end.d=uint8_t(row);end.n=uint8_t(row>>8);
+             put_edge(at+4*groups,&tt[1]);put_edge(at+4*groups+4,&tt[2]);
+-        } else if(terminal_current&&tt.size()==3&&tt[0].kind==ThreadedTerminal::CHECK_BIT&&tt[0].then_==1&&tt[0].else_==2&&
++        } else if(h.shape==0&&terminal_current&&tt.size()==3&&tt[0].kind==ThreadedTerminal::CHECK_BIT&&tt[0].then_==1&&tt[0].else_==2&&
+                   tt[1].kind==ThreadedTerminal::LINK&&tt[2].kind==ThreadedTerminal::LINK) {
+             h.shape=3;b.ops[at-1].h=table[TH_D_END_BIT];
+             put_edge(at+4*groups,&tt[1]);put_edge(at+4*groups+4,&tt[2]);
+         }
++        b.ops.resize(at+4*(groups+(h.shape==0?0u:h.shape==1?1u:2u)));
+ #elif OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
+         if(h.shape==2&&!input.native_kernel&&unsigned(p.condition)<16) {
+             const uint32_t own=loc.CPSR().Value();

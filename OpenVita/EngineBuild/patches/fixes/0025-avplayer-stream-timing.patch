@@ -1,0 +1,130 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 83ca6888f4..28f24feb5f 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -272,8 +272,8 @@ struct PlayerState {
+     std::queue<AVPacket *> audio_packets;
+     std::queue<AVPacket *> video_packets;
+ 
+-    uint64_t time_of_last_frame = 0;
+-    uint64_t framerate_microseconds = 0;
++    uint64_t last_video_timestamp = 0;
++    uint64_t last_audio_timestamp = 0;
+ 
+     uint64_t last_timestamp = 0;
+     uint32_t last_channels = 0;
+@@ -288,6 +288,11 @@ struct PlayerState {
+         uint32_t bytes_per_frame{};
+     };
+     AudioInfo audio_info() const;
++    struct StreamTiming {
++        uint64_t duration_ms{};
++        uint64_t start_ms{};
++    };
++    StreamTiming stream_timing(int32_t stream_id) const;
+     DecoderSize get_size();
+     uint64_t get_framerate_microseconds();
+ 
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index f0474f13a3..970b9162de 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -53,6 +53,23 @@ PlayerState::AudioInfo PlayerState::audio_info() const {
+         bytes <= UINT32_MAX ? static_cast<uint32_t>(bytes) : 0U };
+ }
+ 
++static uint64_t milliseconds(int64_t value, AVRational base) {
++    if (value <= 0 || base.num <= 0 || base.den <= 0)
++        return 0;
++    return static_cast<uint64_t>(std::max<int64_t>(0, av_rescale_q(value, base, AVRational{ 1, 1000 })));
++}
++
++PlayerState::StreamTiming PlayerState::stream_timing(int32_t stream_id) const {
++    if (!format || stream_id < 0 || static_cast<unsigned>(stream_id) >= format->nb_streams)
++        return {};
++    const AVStream *stream = format->streams[stream_id];
++    const bool single = format->nb_streams == 1;
++    return {
++        single && stream->duration == AV_NOPTS_VALUE ? milliseconds(format->duration, AV_TIME_BASE_Q) : milliseconds(stream->duration, stream->time_base),
++        single && stream->start_time == AV_NOPTS_VALUE ? milliseconds(format->start_time, AV_TIME_BASE_Q) : milliseconds(stream->start_time, stream->time_base)
++    };
++}
++
+ uint64_t PlayerState::get_framerate_microseconds() {
+     if (!format || !has_video_track() || video_stream_id < 0)
+         return 0;
+@@ -83,7 +100,7 @@ void PlayerState::free_video() {
+     video_converter = nullptr;
+     av_frame_free(&nv12_frame);
+     last_video_size = {};
+-    last_timestamp = 0;
++    last_timestamp = last_video_timestamp = last_audio_timestamp = 0;
+     audio_stream_id = video_stream_id = -1;
+     audio_finished = video_finished = true;
+     input_eof = false;
+@@ -215,6 +232,9 @@ std::vector<int16_t> PlayerState::receive_audio() {
+     if (frame && receive_frame(true, *frame)) {
+         data = nwvita::avplayer_pcm(audio_converter, *frame);
+         if (!data.empty()) {
++            if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
++                last_audio_timestamp = milliseconds(frame->best_effort_timestamp, format->streams[audio_stream_id]->time_base);
++            last_timestamp = std::max(last_timestamp, last_audio_timestamp);
+             last_channels = frame->ch_layout.nb_channels;
+             last_sample_count = frame->nb_samples;
+             last_sample_rate = frame->sample_rate;
+@@ -260,7 +280,9 @@ std::vector<uint8_t> PlayerState::receive_video() {
+             data.clear();
+         else {
+             last_video_size = { { static_cast<uint32_t>(w), static_cast<uint32_t>(h) } };
+-            last_timestamp = frame->best_effort_timestamp;
++            if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
++                last_video_timestamp = milliseconds(frame->best_effort_timestamp, format->streams[video_stream_id]->time_base);
++            last_timestamp = std::max(last_timestamp, last_video_timestamp);
+         }
+     }
+     av_frame_free(&frame);
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index f785048f62..9f26514923 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -178,7 +178,12 @@ struct SceAvPlayerStreamInfo {
+     MediaType stream_type;
+     uint32_t unknown;
+     SceAvPlayerStreamDetails stream_details;
++    uint64_t duration;
++    uint64_t start_time;
+ };
++static_assert(sizeof(SceAvPlayerStreamInfo) == 0x28);
++static_assert(offsetof(SceAvPlayerStreamInfo, duration) == 0x18);
++static_assert(offsetof(SceAvPlayerStreamInfo, start_time) == 0x20);
+ 
+ enum SceAvPlayerErrorCode : uint32_t {
+     SCE_AVPLAYER_ERROR_ILLEGAL_ADDR = 0x806a0001,
+@@ -420,7 +425,7 @@ EXPORT(bool, sceAvPlayerGetAudioData, SceUID player_handle, SceAvPlayerFrameInfo
+         std::memcpy(buffer.get(emuenv.mem), data.data(), data.size() * sizeof(int16_t));
+     }
+ 
+-    frame_info->timestamp = player_info->player.last_timestamp;
++    frame_info->timestamp = player_info->player.last_audio_timestamp;
+     frame_info->stream_details.audio.channels = player_info->player.last_channels;
+     frame_info->stream_details.audio.sample_rate = player_info->player.last_sample_rate;
+     frame_info->stream_details.audio.size = player_info->player.last_channels * player_info->player.last_sample_count * sizeof(int16_t);
+@@ -463,6 +468,9 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+     } else {
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     }
++    const auto timing = player.stream_timing(stream_info->stream_type == MediaType::VIDEO ? player.video_stream_id : player.audio_stream_id);
++    stream_info->duration = timing.duration_ms;
++    stream_info->start_time = timing.start_ms;
+     return 0;
+ }
+ 
+@@ -496,7 +504,7 @@ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo
+             return false;
+     }
+     const auto size = player.last_video_size;
+-    frame_info->timestamp = player_info->player.last_timestamp;
++    frame_info->timestamp = player_info->player.last_video_timestamp;
+     frame_info->stream_details.video.width = size.width;
+     frame_info->stream_details.video.height = size.height;
+     frame_info->stream_details.video.aspect_ratio = static_cast<float>(size.width) / static_cast<float>(size.height);

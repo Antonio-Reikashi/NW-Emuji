@@ -1,0 +1,50 @@
+diff --git a/vita3k/renderer/src/vulkan/context.cpp b/vita3k/renderer/src/vulkan/context.cpp
+index e0b888645f..96fe34ca18 100644
+--- a/vita3k/renderer/src/vulkan/context.cpp
++++ b/vita3k/renderer/src/vulkan/context.cpp
+@@ -133,8 +133,10 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
+         thermal_state.surface_cache.rescale(thermal_state.effective_res_multiplier,scale);
+         thermal_state.effective_res_multiplier=scale;
+     }
+-    const float ratio=scale/(context.viewport_scale>0?context.viewport_scale:thermal_state.res_multiplier);
+-    context.viewport_scale=scale;
++    const bool half_rate=!rt->multisample_mode&&context.record.color_surface.downscale&&context.record.color_surface.data.address()!=0;
++    const float view_scale=half_rate?scale*0.5f:scale;
++    const float ratio=view_scale/(context.viewport_scale>0?context.viewport_scale:thermal_state.res_multiplier);
++    context.viewport_scale=view_scale;
+     context.viewport.x*=ratio;context.viewport.y*=ratio;
+     context.viewport.width*=ratio;context.viewport.height*=ratio;
+     context.scissor.offset.x=int(context.scissor.offset.x*ratio);
+@@ -148,8 +150,8 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
+         rt->macroblock_scale=scale;
+     }
+     nwvita::graphics::effective_resolution=scale;
+-    rt->width=static_cast<uint16_t>(rt->guest_width*scale);
+-    rt->height=static_cast<uint16_t>(rt->guest_height*scale);
++    rt->width=static_cast<uint16_t>(rt->guest_width*view_scale);
++    rt->height=static_cast<uint16_t>(rt->guest_height*view_scale);
+     context.render_target = rt;
+     context.scene_timestamp++;
+     context.gxm_scene_id++;
+diff --git a/vita3k/renderer/src/vulkan/sync_state.cpp b/vita3k/renderer/src/vulkan/sync_state.cpp
+index 53852ebdb6..98a6368882 100644
+--- a/vita3k/renderer/src/vulkan/sync_state.cpp
++++ b/vita3k/renderer/src/vulkan/sync_state.cpp
+@@ -30,7 +30,7 @@ void sync_clipping(VKContext &context) {
+     if (!context.render_target)
+         return;
+ 
+-    const float res_multiplier = context.state.effective_res_multiplier;
++    const float res_multiplier = context.viewport_scale > 0 ? context.viewport_scale : context.state.effective_res_multiplier;
+ 
+     const int scissor_x = context.record.region_clip_min.x;
+     const int scissor_y = context.record.region_clip_min.y;
+@@ -181,7 +181,7 @@ void sync_viewport_real(VKContext &context, const float xOffset, const float yOf
+     const float x = xOffset - std::abs(xScale);
+     const float y = yOffset - yScale;
+ 
+-    const float res_multiplier = context.state.effective_res_multiplier;
++    const float res_multiplier = context.viewport_scale > 0 ? context.viewport_scale : context.state.effective_res_multiplier;
+ 
+     // https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkViewport.html
+     // https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#vertexpostproc-viewport

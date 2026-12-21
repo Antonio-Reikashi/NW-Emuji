@@ -1,0 +1,60 @@
+diff --git a/vita3k/config/include/config/config.h b/vita3k/config/include/config/config.h
+index 6c0a3eb733..2f668f95ef 100644
+--- a/vita3k/config/include/config/config.h
++++ b/vita3k/config/include/config/config.h
+@@ -172,6 +172,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
+     code(int, "sys-lang", static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US), sys_lang)                 \
+     code(int, "dialog-lang", -1, dialog_lang)                                                           \
+     code(int, "frame-interpolation", 0, frame_interpolation)                                            \
++    code(bool, "language-from-region", false, language_from_region)                                     \
+     code(int, "sys-date-format", (int)SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY, sys_date_format)           \
+     code(int, "sys-time-format", (int)SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR, sys_time_format)             \
+     code(int, "cpu-pool-size", 10, cpu_pool_size)                                                       \
+diff --git a/vita3k/config/include/config/state.h b/vita3k/config/include/config/state.h
+index e9b194f669..05fe34658b 100644
+--- a/vita3k/config/include/config/state.h
++++ b/vita3k/config/include/config/state.h
+@@ -108,6 +108,7 @@ struct Config {
+         int sys_lang = static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US);
+         int dialog_lang = -1;
+         int locale_lang() const { return dialog_lang < 0 ? sys_lang : dialog_lang; }
++        bool language_from_region = false;
+         int sys_date_format = static_cast<int>(SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY);
+         int sys_time_format = static_cast<int>(SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR);
+         std::vector<uint64_t> ime_langs = { 4 };
+diff --git a/vita3k/config/src/settings.cpp b/vita3k/config/src/settings.cpp
+index 6ac638df0b..5c3fc60b09 100644
+--- a/vita3k/config/src/settings.cpp
++++ b/vita3k/config/src/settings.cpp
+@@ -66,6 +66,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
+     current.sys_button = cfg.sys_button;
+     current.sys_lang = cfg.sys_lang;
+     current.dialog_lang = cfg.dialog_lang;
++    current.language_from_region = cfg.language_from_region;
+     current.sys_date_format = cfg.sys_date_format;
+     current.sys_time_format = cfg.sys_time_format;
+     current.ime_langs = cfg.ime_langs;
+@@ -114,6 +115,7 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
+     cfg.sys_button = current.sys_button;
+     cfg.sys_lang = current.sys_lang;
+     cfg.dialog_lang = current.dialog_lang;
++    cfg.language_from_region = current.language_from_region;
+     cfg.sys_date_format = current.sys_date_format;
+     cfg.sys_time_format = current.sys_time_format;
+     cfg.ime_langs = current.ime_langs;
+@@ -224,6 +226,7 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
+         out.sys_button = sys.attribute("sys-button").as_int(static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS));
+         out.sys_lang = sys.attribute("sys-lang").as_int(static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US));
+         out.dialog_lang = sys.attribute("dialog-lang").as_int(out.dialog_lang);
++        out.language_from_region = sys.attribute("language-from-region").as_bool(out.language_from_region);
+         out.sys_date_format = sys.attribute("sys-date-format").as_int(static_cast<int>(SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY));
+         out.sys_time_format = sys.attribute("sys-time-format").as_int(static_cast<int>(SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR));
+         out.ime_langs.clear();
+@@ -311,6 +314,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
+     system_child.append_attribute("sys-button") = cc.sys_button;
+     system_child.append_attribute("sys-lang") = cc.sys_lang;
+     system_child.append_attribute("dialog-lang") = cc.dialog_lang;
++    system_child.append_attribute("language-from-region") = cc.language_from_region;
+     system_child.append_attribute("sys-date-format") = cc.sys_date_format;
+     system_child.append_attribute("sys-time-format") = cc.sys_time_format;
+     auto ime_child = system_child.append_child("ime-langs");

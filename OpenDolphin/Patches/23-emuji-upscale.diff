@@ -1,0 +1,270 @@
+diff --git a/Source/Core/VideoBackends/Metal/CMakeLists.txt b/Source/Core/VideoBackends/Metal/CMakeLists.txt
+index 2fc8efb271..c34ea263f1 100644
+--- a/Source/Core/VideoBackends/Metal/CMakeLists.txt
++++ b/Source/Core/VideoBackends/Metal/CMakeLists.txt
+@@ -47,8 +47,9 @@ if(NW_FRAMEGEN_DIR)
+   if(NOT EXISTS "${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm")
+     message(FATAL_ERROR "NW_FRAMEGEN_DIR has no NWFrameInterpolator.mm: ${NW_FRAMEGEN_DIR}")
+   endif()
+-  target_sources(videometal PRIVATE "${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm")
+-  set_source_files_properties("${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm"
++  target_sources(videometal PRIVATE "${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm"
++    "${NW_FRAMEGEN_DIR}/NWFrameUpscaler.mm")
++  set_source_files_properties("${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm" "${NW_FRAMEGEN_DIR}/NWFrameUpscaler.mm"
+     PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+   target_include_directories(videometal PRIVATE "${NW_FRAMEGEN_DIR}")
+   target_compile_definitions(videometal PRIVATE NW_FRAMEGEN=1)
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.h b/Source/Core/VideoBackends/Metal/MTLGfx.h
+index e903cc3d86..1920ef56c4 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.h
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.h
+@@ -82,6 +82,11 @@ public:
+   void ResetFrameInterpolation() override;
+   FrameInterpolationTimes TakeFrameInterpolationTimes() override;
+ 
++  bool PrepareUpscale() override;
++  const AbstractTexture* UpscaleFrame(const AbstractTexture* frame,
++                                      const MathUtil::Rectangle<int>& rect, u32 width, u32 height,
++                                      int slot) override;
++
+   SurfaceInfo GetSurfaceInfo() const override;
+ 
+ private:
+@@ -97,6 +102,9 @@ private:
+   std::unique_ptr<FrameInterpolation> m_interpolation;
+   bool m_interpolation_unavailable = false;
+ 
++  struct Upscale;
++  std::unique_ptr<Upscale> m_upscale;
++
+   void CheckForSurfaceChange();
+   void CheckForSurfaceResize();
+   void SetupSurface();
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.mm b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+index 5758364d2d..b6a00fc1a9 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -23,6 +23,7 @@
+ 
+ #ifdef NW_FRAMEGEN
+ #include "NWFrameInterpolator.h"
++#include "NWFrameUpscaler.h"
+ #endif
+ 
+ struct Metal::Gfx::FrameInterpolation
+@@ -40,6 +41,14 @@
+   std::shared_ptr<Times> times = std::make_shared<Times>();
+ };
+ 
++struct Metal::Gfx::Upscale
++{
++#ifdef NW_FRAMEGEN
++  NWFrameUpscaler upscaler;
++#endif
++  std::unique_ptr<AbstractTexture> output[2];
++};
++
+ Metal::Gfx::Gfx(MRCOwned<CAMetalLayer*> layer) : m_layer(std::move(layer))
+ {
+   UpdateActiveConfig();
+@@ -623,6 +632,74 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+   return std::exchange(m_interpolation->times->value, {});
+ }
+ 
++bool Metal::Gfx::PrepareUpscale()
++{
++#ifdef NW_FRAMEGEN
++  if (!NWFrameUpscaler::Requested())
++    return false;
++  if (!m_upscale)
++    m_upscale = std::make_unique<Upscale>();
++  @autoreleasepool
++  {
++    return m_upscale->upscaler.Ready(g_device);
++  }
++#else
++  return false;
++#endif
++}
++
++const AbstractTexture* Metal::Gfx::UpscaleFrame(const AbstractTexture* frame,
++                                                const MathUtil::Rectangle<int>& rect, u32 width,
++                                                u32 height, int slot)
++{
++#ifdef NW_FRAMEGEN
++  if (!m_upscale || slot < 0 || slot > 1 || rect.GetWidth() <= 0 || rect.GetHeight() <= 0)
++    return nullptr;
++  @autoreleasepool
++  {
++    g_state_tracker->FlushEncoders();
++    id<MTLCommandBuffer> cmdbuf = [g_queue commandBuffer];
++    [cmdbuf setLabel:@"Emuji-Upscale"];
++    id<MTLTexture> image = m_upscale->upscaler.Upscale(
++        cmdbuf, static_cast<const Texture*>(frame)->GetMTLTexture(),
++        MTLOriginMake(rect.left, rect.top, 0), MTLSizeMake(rect.GetWidth(), rect.GetHeight(), 1),
++        width, height);
++    AbstractTexture* output = nullptr;
++    if (image)
++    {
++      output = m_upscale->output[slot].get();
++      if (!output || output->GetWidth() != width || output->GetHeight() != height ||
++          output->GetFormat() != frame->GetFormat())
++      {
++        m_upscale->output[slot] =
++            CreateTexture(TextureConfig(width, height, 1, 1, 1, frame->GetFormat(), 0,
++                                        AbstractTextureType::Texture_2DArray),
++                          "Emuji-Upscale Output");
++        output = m_upscale->output[slot].get();
++      }
++      if (output)
++      {
++        id<MTLBlitCommandEncoder> blit = [cmdbuf blitCommandEncoder];
++        [blit copyFromTexture:image
++                   sourceSlice:0
++                   sourceLevel:0
++                  sourceOrigin:MTLOriginMake(0, 0, 0)
++                    sourceSize:MTLSizeMake(width, height, 1)
++                     toTexture:static_cast<Texture*>(output)->GetMTLTexture()
++              destinationSlice:0
++              destinationLevel:0
++             destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [blit endEncoding];
++      }
++    }
++    [cmdbuf commit];
++    return output;
++  }
++#else
++  return nullptr;
++#endif
++}
++
+ void Metal::Gfx::CheckForSurfaceChange()
+ {
+   if (!g_presenter->SurfaceChangedTestAndClear())
+diff --git a/Source/Core/VideoCommon/AbstractGfx.h b/Source/Core/VideoCommon/AbstractGfx.h
+index b763b33f20..0bba98d74e 100644
+--- a/Source/Core/VideoCommon/AbstractGfx.h
++++ b/Source/Core/VideoCommon/AbstractGfx.h
+@@ -127,6 +127,14 @@ public:
+   };
+   virtual FrameInterpolationTimes TakeFrameInterpolationTimes() { return {}; }
+ 
++  virtual bool PrepareUpscale() { return false; }
++  virtual const AbstractTexture* UpscaleFrame(const AbstractTexture* frame,
++                                              const MathUtil::Rectangle<int>& rect, u32 width,
++                                              u32 height, int slot)
++  {
++    return nullptr;
++  }
++
+   // Shader modules/objects.
+   virtual std::unique_ptr<AbstractShader>
+   CreateShaderFromSource(ShaderStage stage, std::string_view source,
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index a1bcd3b5f0..92dab4fdc8 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -970,12 +970,21 @@ void Presenter::Present(PresentInfo* present_info)
+     }
+   }
+ 
++  const AbstractTexture* upscaled = nullptr;
++  const AbstractTexture* upscaled_between = nullptr;
++  if (m_xfb_entry && g_ActiveConfig.stereo_mode == StereoMode::Off && g_gfx->PrepareUpscale())
++  {
++    upscaled = UpscaleXFB(nullptr, 0);
++    if (in_between)
++      upscaled_between = UpscaleXFB(in_between, 1);
++  }
++
+   g_gfx->BeginUtilityDrawing();
+   const bool backbuffer_bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+ 
+   // Render the XFB to the screen.
+   if (backbuffer_bound && m_xfb_entry)
+-    DrawXFB(in_between);
++    DrawXFB(in_between, in_between ? upscaled_between : upscaled);
+ 
+   if (m_onscreen_ui)
+   {
+@@ -1008,7 +1017,7 @@ void Presenter::Present(PresentInfo* present_info)
+     const bool real_bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+     if (real_bound)
+     {
+-      DrawXFB(nullptr);
++      DrawXFB(nullptr, upscaled);
+       if (m_onscreen_ui)
+         m_onscreen_ui->DrawImGui();
+     }
+@@ -1031,20 +1040,45 @@ void Presenter::Present(PresentInfo* present_info)
+   g_gfx->EndUtilityDrawing();
+ }
+ 
+-void Presenter::DrawXFB(const AbstractTexture* in_between)
++void Presenter::GetXFBRectangles(bool in_between, MathUtil::Rectangle<int>* target_rc,
++                                 MathUtil::Rectangle<int>* source_rc)
+ {
+   // Adjust the source rectangle instead of using an oversized viewport to render the XFB.
+-  MathUtil::Rectangle<int> render_target_rc = GetTargetRectangle();
+-  MathUtil::Rectangle<int> render_source_rc = AdjustForCustomCrop(m_xfb_rect);
++  *target_rc = GetTargetRectangle();
++  *source_rc = AdjustForCustomCrop(m_xfb_rect);
+   if (in_between)
+   {
+-    render_source_rc.left -= m_xfb_rect.left;
+-    render_source_rc.right -= m_xfb_rect.left;
+-    render_source_rc.top -= m_xfb_rect.top;
+-    render_source_rc.bottom -= m_xfb_rect.top;
++    source_rc->left -= m_xfb_rect.left;
++    source_rc->right -= m_xfb_rect.left;
++    source_rc->top -= m_xfb_rect.top;
++    source_rc->bottom -= m_xfb_rect.top;
++  }
++  AdjustRectanglesToFitBounds(target_rc, source_rc, m_backbuffer_width, m_backbuffer_height);
++}
++
++const AbstractTexture* Presenter::UpscaleXFB(const AbstractTexture* in_between, int slot)
++{
++  MathUtil::Rectangle<int> target_rc, source_rc;
++  GetXFBRectangles(in_between != nullptr, &target_rc, &source_rc);
++  if (target_rc.GetWidth() <= source_rc.GetWidth() || target_rc.GetHeight() <= source_rc.GetHeight())
++    return nullptr;
++  return g_gfx->UpscaleFrame(in_between ? in_between : m_xfb_entry->texture.get(), source_rc,
++                             static_cast<u32>(target_rc.GetWidth()),
++                             static_cast<u32>(target_rc.GetHeight()), slot);
++}
++
++void Presenter::DrawXFB(const AbstractTexture* in_between, const AbstractTexture* upscaled)
++{
++  MathUtil::Rectangle<int> render_target_rc, render_source_rc;
++  GetXFBRectangles(in_between != nullptr, &render_target_rc, &render_source_rc);
++  if (upscaled && static_cast<int>(upscaled->GetWidth()) == render_target_rc.GetWidth() &&
++      static_cast<int>(upscaled->GetHeight()) == render_target_rc.GetHeight())
++  {
++    RenderXFBToScreen(render_target_rc, upscaled,
++                      MathUtil::Rectangle<int>(0, 0, render_target_rc.GetWidth(),
++                                               render_target_rc.GetHeight()));
++    return;
+   }
+-  AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc, m_backbuffer_width,
+-                              m_backbuffer_height);
+   RenderXFBToScreen(render_target_rc, in_between ? in_between : m_xfb_entry->texture.get(),
+                     render_source_rc);
+ }
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 825350bdf7..06f613df9a 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -133,7 +133,10 @@ private:
+   std::tuple<MathUtil::Rectangle<int>, MathUtil::Rectangle<int>>
+   ConvertStereoRectangle(const MathUtil::Rectangle<int>& rc) const;
+ 
+-  void DrawXFB(const AbstractTexture* in_between);
++  void DrawXFB(const AbstractTexture* in_between, const AbstractTexture* upscaled = nullptr);
++  void GetXFBRectangles(bool in_between, MathUtil::Rectangle<int>* target_rc,
++                        MathUtil::Rectangle<int>* source_rc);
++  const AbstractTexture* UpscaleXFB(const AbstractTexture* in_between, int slot);
+ 
+   bool UpdateFrameInterpolation(const PresentInfo& present_info, TimePoint present_time,
+                                 const AbstractTexture** in_between);

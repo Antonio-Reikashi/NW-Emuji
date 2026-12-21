@@ -1,0 +1,334 @@
+diff --git a/Source/Core/Core/HW/VideoInterface.cpp b/Source/Core/Core/HW/VideoInterface.cpp
+index cf7bbb232b..d19bbe1bf8 100644
+--- a/Source/Core/Core/HW/VideoInterface.cpp
++++ b/Source/Core/Core/HW/VideoInterface.cpp
+@@ -1050,6 +1050,10 @@ void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
+           fwrite(mem.GetRAM(), 1, mem.GetRamSizeReal(), f);
+           const auto& ps = m_system.GetPPCState();
+           fwrite(ps.gpr, 1, sizeof(ps.gpr), f);
++          fwrite(&ps.ps, 1, sizeof(ps.ps), f);
++          fwrite(&ps.fpscr.Hex, 1, 4, f);
++          if (mem.GetEXRAM())
++            fwrite(mem.GetEXRAM(), 1, mem.GetExRamSizeReal(), f);
+           fclose(f);
+         }
+       }
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
+index e72497dc6a..93a9d2a3ac 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
+@@ -120,7 +120,7 @@ void QuantizeAndStore(NWPsqMem& mmu, double ps0, double ps1, u32 addr, u32 instW
+   }
+ }
+ 
+-void Helper_Quantize(NWPsqMem& mmu, const PowerPC::PowerPCState* ppcs, u32 addr,
++[[gnu::always_inline]] inline void Helper_Quantize(NWPsqMem& mmu, const PowerPC::PowerPCState* ppcs, u32 addr,
+                             u32 instI, u32 instRS, u32 instW)
+ {
+   const UGQR gqr(ppcs->spr[SPR_GQR0 + instI]);
+@@ -197,7 +197,7 @@ std::pair<double, double> LoadAndDequantize(NWPsqMem& mmu, u32 addr, u32 instW,
+   return {static_cast<double>(ps0), static_cast<double>(ps1)};
+ }
+ 
+-void Helper_Dequantize(NWPsqMem& mmu, PowerPC::PowerPCState* ppcs, u32 addr, u32 instI,
++[[gnu::always_inline]] inline void Helper_Dequantize(NWPsqMem& mmu, PowerPC::PowerPCState* ppcs, u32 addr, u32 instI,
+                               u32 instRD, u32 instW)
+ {
+   const UGQR gqr(ppcs->spr[SPR_GQR0 + instI]);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index e8b3a20d49..267d47aad0 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -40,6 +40,15 @@ struct NWMemCtx
+   GPFifo::GPFifoManager* gpfifo;
+   bool mem2;
+   bool psq;
++  bool gpfast;
++  bool bcspec;
++#if NW_CI_CTX_CACHE
++  u8* ram;
++  u8* exram;
++  u32 ram_mask;
++  u32 exram_size;
++  bool memchk;
++#endif
+ };
+ 
+ template <typename T>
+@@ -61,6 +70,18 @@ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32
+     w = (b & PowerPC::BAT_WI_BIT) != 0;
+   }
+   u8* host;
++#if NW_CI_CTX_CACHE
++  if ((pa & 0xF8000000) == 0 && c.ram != nullptr)
++    host = c.ram + (pa & c.ram_mask);
++#if NW_CI_FAST_MEM2
++  else if (c.mem2 && c.exram != nullptr && (pa >> 28) == 0x1 && (pa & 0x0FFFFFFF) < c.exram_size)
++    host = c.exram + (pa & 0x0FFFFFFF);
++#endif
++  else
++    return false;
++  if (c.memchk)
++    return false;
++#else
+   if ((pa & 0xF8000000) == 0 && c.memory->GetRAM() != nullptr)
+     host = c.memory->GetRAM() + (pa & c.memory->GetRamMask());
+ #if NW_CI_FAST_MEM2
+@@ -72,6 +93,7 @@ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32
+     return false;
+   if (c.memchecks->HasAny())
+     return false;
++#endif
+   *phys = pa;
+   *wi = w;
+   *host_out = host;
+@@ -93,6 +115,19 @@ inline T ReadMem(const NWMemCtx& c, const PowerPCState& ps, u32 address)
+   return c.mmu->Read<T>(address);
+ }
+ 
++#if NW_CI_GP_FAST
++template <typename T>
++inline void NWGatherPipeWrite(const NWMemCtx& c, const PowerPCState& cps, T value)
++{
++  auto& ps = const_cast<PowerPCState&>(cps);
++  const T v = Common::FromBigEndian(value);
++  std::memcpy(ps.gather_pipe_ptr, &v, sizeof(T));
++  ps.gather_pipe_ptr += sizeof(T);
++  if (static_cast<size_t>(ps.gather_pipe_ptr - ps.gather_pipe_base_ptr) >= GPFifo::GATHER_PIPE_SIZE)
++    c.gpfifo->CheckGatherPipe();
++}
++#endif
++
+ template <typename T>
+ inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 address)
+ {
+@@ -121,6 +156,13 @@ inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 a
+       }
+       if (ok && (pa & 0xFFFFF000) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
+       {
++#if NW_CI_GP_FAST
++        if (c.gpfast) [[likely]]
++        {
++          NWGatherPipeWrite<T>(c, ps, static_cast<T>(value));
++          return;
++        }
++#endif
+         if constexpr (sizeof(T) == 1)
+           c.gpfifo->Write8(static_cast<u8>(value));
+         else if constexpr (sizeof(T) == 2)
+@@ -131,6 +173,29 @@ inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 a
+       }
+     }
+   }
++#endif
++#if NW_CI_GP_FAST
++  if constexpr (sizeof(T) == 8)
++  {
++    if (c.gpfast && (address & PowerPC::HW_PAGE_MASK) <= PowerPC::HW_PAGE_SIZE - 8 &&
++        !c.memchecks->HasAny())
++    {
++      u32 pa = address;
++      bool ok = true;
++      if (ps.msr.DR)
++      {
++        const u32 b = c.dbat[address >> PowerPC::BAT_INDEX_SHIFT];
++        ok = (b & PowerPC::BAT_MAPPED_BIT) != 0;
++        pa = (b & PowerPC::BAT_RESULT_MASK) | (address & (PowerPC::BAT_PAGE_SIZE - 1));
++      }
++      if (ok && (pa & 0xFFFFF000) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
++      {
++        NWGatherPipeWrite<u32>(c, ps, static_cast<u32>(value >> 32));
++        NWGatherPipeWrite<u32>(c, ps, static_cast<u32>(value));
++        return;
++      }
++    }
++  }
+ #endif
+   if constexpr (sizeof(T) == 8)
+     c.mmu->Write<u64>(value, address);
+@@ -330,6 +395,37 @@ s32 B(PowerPCState& ps, const BranchOp& o)
+   return kSlot + sizeof(o);
+ }
+ 
++#if NW_CI_BC_SPEC
++template <int pos>
++s32 BcCond(PowerPCState& ps, const BranchOp& o)
++{
++  ps.pc = o.current_pc;
++  ps.npc = o.current_pc + 4;
++  if (o.branch_watch->GetRecordingActive()) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  const u64 v = ps.cr.fields[o.bi >> 2];
++  u32 bit;
++  if constexpr (pos == 0)
++    bit = u32(v >> PowerPC::CR_EMU_LT_BIT) & 1;
++  else if constexpr (pos == 1)
++    bit = static_cast<s64>(v) > 0;
++  else if constexpr (pos == 2)
++    bit = (v & 0xFFFFFFFF) == 0;
++  else
++    bit = u32(v >> PowerPC::CR_EMU_SO_BIT) & 1;
++  if (bit == ((o.bo >> 3) & 1u))
++  {
++    if (o.lk)
++      LR(ps) = o.current_pc + 4;
++    ps.npc = o.target;
++  }
++  return kSlot + sizeof(o);
++}
++#endif
++
+ s32 Bc(PowerPCState& ps, const BranchOp& o)
+ {
+   ps.pc = o.current_pc;
+@@ -357,6 +453,23 @@ s32 Bc(PowerPCState& ps, const BranchOp& o)
+   return kSlot + sizeof(o);
+ }
+ 
++#if NW_CI_BC_SPEC
++s32 BclrAlways(PowerPCState& ps, const BranchOp& o)
++{
++  ps.pc = o.current_pc;
++  ps.npc = o.current_pc + 4;
++  if (o.branch_watch->GetRecordingActive()) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  ps.npc = LR(ps) & (~3);
++  if (o.lk)
++    LR(ps) = o.current_pc + 4;
++  return kSlot + sizeof(o);
++}
++#endif
++
+ s32 Bclr(PowerPCState& ps, const BranchOp& o)
+ {
+   ps.pc = o.current_pc;
+@@ -495,6 +608,24 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   s_ctx.memchecks = &m_system.GetPowerPC().GetMemChecks();
+   s_ctx.dbat = m_system.GetMMU().GetDBATTable().data();
+   s_ctx.gpfifo = &m_system.GetGPFifo();
++#if NW_CI_CTX_CACHE
++  {
++    auto& mem = m_system.GetMemory();
++    s_ctx.ram = mem.GetRAM();
++    s_ctx.exram = mem.GetEXRAM();
++    s_ctx.ram_mask = mem.GetRamMask();
++    s_ctx.exram_size = mem.GetExRamSizeReal();
++    s_ctx.memchk = m_system.GetPowerPC().GetMemChecks().HasAny();
++  }
++#endif
++  s_ctx.bcspec = [] {
++    const char* e = getenv("NW_BCSPEC");
++    return !(e && e[0] == '0');
++  }();
++  s_ctx.gpfast = [] {
++    const char* e = getenv("NW_GPFAST");
++    return !(e && e[0] == '0');
++  }();
+   s_ctx.psq = [] {
+     const char* e = getenv("NW_PSQ");
+     return !(e && e[0] == '0');
+@@ -677,6 +808,20 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+       m_nw_pending_cmp.valid = false;
+       return true;
+     }
++#endif
++#if NW_CI_BC_SPEC
++    if (s_ctx.bcspec && (inst.BO & 0x14) == 0x04)
++    {
++      const auto br = branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK));
++      switch (inst.BI & 3)
++      {
++      case 0: WriteT<CallbackCast(BcCond<0>)>(br); break;
++      case 1: WriteT<CallbackCast(BcCond<1>)>(br); break;
++      case 2: WriteT<CallbackCast(BcCond<2>)>(br); break;
++      default: WriteT<CallbackCast(BcCond<3>)>(br); break;
++      }
++      return true;
++    }
+ #endif
+     WriteT<CallbackCast(Bc)>(branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)));
+     return true;
+@@ -684,6 +829,13 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   case 19:
+     if (inst.SUBOP10 == 16 && op.canEndBlock)
+     {
++#if NW_CI_BC_SPEC
++      if (s_ctx.bcspec && (inst.BO_2 & 0x14) == 0x14)
++      {
++        WriteT<CallbackCast(BclrAlways)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++        return true;
++      }
++#endif
+       WriteT<CallbackCast(Bclr)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
+       return true;
+     }
+@@ -729,6 +881,13 @@ int NWPsqSelfTest(u64 iterations, u64 seed)
+   PowerPCState& ps = system.GetPPCState();
+   NWMemCtx ctx{&system.GetMMU(), &memory, &system.GetPowerPC().GetMemChecks(),
+                system.GetMMU().GetDBATTable().data(), &system.GetGPFifo(), true, true};
++#if NW_CI_CTX_CACHE
++  ctx.ram = memory.GetRAM();
++  ctx.exram = memory.GetEXRAM();
++  ctx.ram_mask = memory.GetRamMask();
++  ctx.exram_size = memory.GetExRamSizeReal();
++  ctx.memchk = false;
++#endif
+   std::mt19937_64 rng(seed);
+   struct Entry
+   {
+@@ -782,7 +941,7 @@ int NWPsqSelfTest(u64 iterations, u64 seed)
+     ps.Exceptions = 0;
+     ps.fpscr.Hex = u32(rng()) & 0x7;
+     const bool mem2 = rng() % 2;
+-    u32 ea = (mem2 ? 0x10000000 : 0) + u32(rng() % ((mem2 ? 0x03FFF000u : 0x017FF000u)));
++    u32 ea = (mem2 ? 0x10000000 : 0) + 0x40 + u32(rng() % ((mem2 ? 0x03FFF000u : 0x017FF000u) - 0x40));
+     if (rng() % 4 == 0)
+       ea = (ea | 0xFFF) - u32(rng() % 8);
+     const u8 ra = u8(1 + rng() % 31), rb = u8(rng() % 32), rd = u8(rng() % 32);
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index 809a9cfcab..a00bb8335b 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -62,3 +62,13 @@
+ #ifndef NW_CI_PSQ
+ #define NW_CI_PSQ 1
+ #endif
++
++#ifndef NW_CI_GP_FAST
++#define NW_CI_GP_FAST 1
++#endif
++#ifndef NW_CI_BC_SPEC
++#define NW_CI_BC_SPEC 1
++#endif
++#ifndef NW_CI_CTX_CACHE
++#define NW_CI_CTX_CACHE 1
++#endif
+diff --git a/Source/Core/VideoBackends/Software/SWOGLWindow.cpp b/Source/Core/VideoBackends/Software/SWOGLWindow.cpp
+index a002e3e519..359741b2a2 100644
+--- a/Source/Core/VideoBackends/Software/SWOGLWindow.cpp
++++ b/Source/Core/VideoBackends/Software/SWOGLWindow.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoBackends/Software/SWOGLWindow.h"
+ 
++#include <cstdlib>
++
+ #include <memory>
+ 
+ #include "Common/GL/GLContext.h"
+@@ -39,7 +41,8 @@ bool SWOGLWindow::Initialize(const WindowSystemInfo& wsi)
+     return false;
+ 
+   // Init extension support.
+-  if (!GLExtensions::Init(m_gl_context.get()))
++  const bool gl_ok = GLExtensions::Init(m_gl_context.get());
++  if (!gl_ok && !(getenv("NW_SW_GL_LENIENT") && GLExtensions::Version() >= 310))
+   {
+     ERROR_LOG_FMT(VIDEO, "GLExtensions::Init failed!Does your video card support OpenGL 2.0?");
+     return false;

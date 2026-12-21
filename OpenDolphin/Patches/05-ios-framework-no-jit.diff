@@ -1,0 +1,1670 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 64b9f1b747..62c171ce7d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,8 +141,8 @@ if(WIN32)
+   option(RC_CLIENT_SUPPORTS_RAINTEGRATION "Enables RetroAchievements developer tools" ON)
+ endif()
+ 
+-# Enable SDL by default on operating systems that aren't Android.
+-if(NOT ANDROID)
++# Enable SDL by default on operating systems that aren't Android or iOS.
++if(NOT ANDROID AND NOT IOS)
+   option(ENABLE_SDL "Enables SDL as a generic controller backend" ON)
+ else()
+   option(ENABLE_SDL "Enables SDL as a generic controller backend" OFF)
+@@ -374,6 +374,11 @@ if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+   # Objective-C++ because fmt tries try to use throw because __EXCEPTIONS is defined.
+   add_definitions(-DFMT_EXCEPTIONS=0)
+ 
++  if(IOS)
++  find_library(AUDIOTOOLBOX_LIBRARY AudioToolbox)
++  find_library(COREFOUNDATION_LIBRARY CoreFoundation)
++  find_library(FOUNDATION_LIBRARY Foundation)
++  else()
+   find_library(APPKIT_LIBRARY AppKit)
+   find_library(APPSERV_LIBRARY ApplicationServices)
+   find_library(CARBON_LIBRARY Carbon)
+@@ -385,6 +390,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+   find_library(IOB_LIBRARY IOBluetooth)
+   find_library(IOK_LIBRARY IOKit)
+   find_library(OPENGL_LIBRARY OpenGL)
++  endif()
+ endif()
+ 
+ if(ENABLE_LTO)
+@@ -462,6 +468,23 @@ if(ANDROID)
+   SET(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+ endif()
+ 
++if(IOS)
++  message(STATUS "Building for iOS (NW-Emuji framework, no JIT)")
++  add_definitions(-DIPHONEOS -DNW_NO_JIT)
++  set(USE_UPNP 0)
++  set(ENABLE_NOGUI 0)
++  set(ENABLE_QT 0)
++  set(ENABLE_AUTOUPDATE 0)
++  set(ENABLE_CUBEB 0)
++  set(USE_DISCORD_PRESENCE 0)
++  set(ENABLE_CLI_TOOL 0)
++  set(ENABLE_VULKAN 0)
++  SET(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
++  SET(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
++  SET(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
++  SET(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
++endif()
++
+ if(ENABLE_HEADLESS)
+   message(STATUS "Enabling Headless! Disabling GUI.")
+   set(ENABLE_QT 0)
+@@ -647,8 +670,8 @@ if(ENABLE_VULKAN)
+   endif()
+ endif()
+ 
+-if(NOT (WIN32 AND _M_ARM_64))
+-  # OpenGL is available on all platforms except windows-arm64
++if(NOT (WIN32 AND _M_ARM_64) AND NOT IOS)
++  # OpenGL is available on all platforms except windows-arm64 and iOS
+   add_definitions(-DHAS_OPENGL)
+ endif()
+ 
+@@ -699,7 +722,7 @@ if(ENABLE_CUBEB)
+   add_definitions(-DHAVE_CUBEB)
+ endif()
+ 
+-if(NOT ANDROID)
++if(NOT ANDROID AND NOT IOS)
+   dolphin_find_optional_system_library(LibUSB Externals/libusb)
+   add_definitions(-D__LIBUSB__)
+ endif()
+@@ -720,7 +743,7 @@ dolphin_find_optional_system_library(MBEDTLS Externals/mbedtls 2.28)
+ 
+ dolphin_find_optional_system_library(CURL Externals/curl)
+ 
+-if(NOT ANDROID)
++if(NOT ANDROID AND NOT IOS)
+   dolphin_find_optional_system_library(HIDAPI Externals/hidapi)
+ endif()
+ 
+diff --git a/Source/Core/AudioCommon/AudioCommon.cpp b/Source/Core/AudioCommon/AudioCommon.cpp
+index b766815312..9beaab4a95 100644
+--- a/Source/Core/AudioCommon/AudioCommon.cpp
++++ b/Source/Core/AudioCommon/AudioCommon.cpp
+@@ -7,6 +7,7 @@
+ #include <fmt/format.h>
+ 
+ #include "AudioCommon/AlsaSoundStream.h"
++#include "AudioCommon/CoreAudioSoundStream.h"
+ #include "AudioCommon/CubebStream.h"
+ #include "AudioCommon/Mixer.h"
+ #include "AudioCommon/NullSoundStream.h"
+@@ -34,6 +35,10 @@ static std::unique_ptr<SoundStream> CreateSoundStreamForBackend(std::string_view
+     return std::make_unique<OpenALStream>();
+   else if (backend == BACKEND_NULLSOUND)
+     return std::make_unique<NullSound>();
++#ifdef IPHONEOS
++  else if (backend == BACKEND_COREAUDIO && CoreAudioSound::IsValid())
++    return std::make_unique<CoreAudioSound>();
++#endif
+   else if (backend == BACKEND_ALSA && AlsaSound::IsValid())
+     return std::make_unique<AlsaSound>();
+   else if (backend == BACKEND_PULSEAUDIO && PulseAudio::IsValid())
+@@ -96,6 +101,8 @@ std::string GetDefaultSoundBackend()
+ {
+ #if defined(ANDROID)
+   return BACKEND_OPENSLES;
++#elif defined(IPHONEOS)
++  return BACKEND_COREAUDIO;
+ #else
+   if (CubebStream::IsValid())
+     return BACKEND_CUBEB;
+@@ -119,6 +126,9 @@ std::vector<std::string> GetSoundBackends()
+   std::vector<std::string> backends;
+ 
+   backends.emplace_back(BACKEND_NULLSOUND);
++#ifdef IPHONEOS
++  backends.emplace_back(BACKEND_COREAUDIO);
++#endif
+   if (CubebStream::IsValid())
+     backends.emplace_back(BACKEND_CUBEB);
+   if (AlsaSound::IsValid())
+diff --git a/Source/Core/AudioCommon/CMakeLists.txt b/Source/Core/AudioCommon/CMakeLists.txt
+index 0db5600513..1cce297e02 100644
+--- a/Source/Core/AudioCommon/CMakeLists.txt
++++ b/Source/Core/AudioCommon/CMakeLists.txt
+@@ -74,6 +74,14 @@ else()
+   message(STATUS "PulseAudio explicitly disabled, disabling PulseAudio sound backend")
+ endif()
+ 
++if(IOS)
++  target_sources(audiocommon PRIVATE
++    CoreAudioSoundStream.cpp
++    CoreAudioSoundStream.h
++  )
++  target_link_libraries(audiocommon PRIVATE ${AUDIOTOOLBOX_LIBRARY})
++endif()
++
+ if(WIN32)
+   target_sources(audiocommon PRIVATE
+     # Dolphin loads openal32.dll at runtime
+diff --git a/Source/Core/AudioCommon/CoreAudioSoundStream.cpp b/Source/Core/AudioCommon/CoreAudioSoundStream.cpp
+new file mode 100644
+index 0000000000..f91d93595b
+--- /dev/null
++++ b/Source/Core/AudioCommon/CoreAudioSoundStream.cpp
+@@ -0,0 +1,102 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "AudioCommon/CoreAudioSoundStream.h"
++
++#ifdef IPHONEOS
++#include <algorithm>
++
++#include "AudioCommon/Mixer.h"
++#include "Common/Logging/Log.h"
++
++namespace
++{
++constexpr int UNITY_GAIN = 1 << 15;
++constexpr UInt32 CHANNELS = 2;
++
++bool Check(OSStatus status, const char* what)
++{
++  if (status == noErr)
++    return true;
++  ERROR_LOG_FMT(AUDIO, "RemoteIO: {} failed ({})", what, static_cast<int>(status));
++  return false;
++}
++}
++
++OSStatus CoreAudioSound::Render(void* context, AudioUnitRenderActionFlags*, const AudioTimeStamp*,
++                                UInt32, UInt32, AudioBufferList* buffers)
++{
++  auto* const stream = static_cast<CoreAudioSound*>(context);
++  const int gain = stream->m_gain.load(std::memory_order_relaxed);
++  for (UInt32 b = 0; b < buffers->mNumberBuffers; ++b)
++  {
++    AudioBuffer& buffer = buffers->mBuffers[b];
++    auto* const samples = static_cast<s16*>(buffer.mData);
++    const u32 frames = buffer.mDataByteSize / (CHANNELS * sizeof(s16));
++    stream->m_mixer->Mix(samples, frames);
++    if (gain == UNITY_GAIN)
++      continue;
++    for (u32 i = 0; i < frames * CHANNELS; ++i)
++      samples[i] = static_cast<s16>((static_cast<int>(samples[i]) * gain) >> 15);
++  }
++  return noErr;
++}
++
++CoreAudioSound::~CoreAudioSound()
++{
++  if (!m_unit)
++    return;
++  AudioOutputUnitStop(m_unit);
++  AudioUnitUninitialize(m_unit);
++  AudioComponentInstanceDispose(m_unit);
++}
++
++bool CoreAudioSound::Init()
++{
++  const AudioComponentDescription description{
++      .componentType = kAudioUnitType_Output,
++      .componentSubType = kAudioUnitSubType_RemoteIO,
++      .componentManufacturer = kAudioUnitManufacturer_Apple,
++  };
++  AudioComponent component = AudioComponentFindNext(nullptr, &description);
++  if (!component || !Check(AudioComponentInstanceNew(component, &m_unit), "open"))
++  {
++    m_unit = nullptr;
++    return false;
++  }
++
++  const AudioStreamBasicDescription format{
++      .mSampleRate = static_cast<Float64>(m_mixer->GetSampleRate()),
++      .mFormatID = kAudioFormatLinearPCM,
++      .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
++      .mBytesPerPacket = CHANNELS * sizeof(s16),
++      .mFramesPerPacket = 1,
++      .mBytesPerFrame = CHANNELS * sizeof(s16),
++      .mChannelsPerFrame = CHANNELS,
++      .mBitsPerChannel = 16,
++  };
++  const AURenderCallbackStruct render{.inputProc = Render, .inputProcRefCon = this};
++  return Check(AudioUnitSetProperty(m_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input,
++                                    0, &format, sizeof(format)),
++               "stream format") &&
++         Check(AudioUnitSetProperty(m_unit, kAudioUnitProperty_SetRenderCallback,
++                                    kAudioUnitScope_Input, 0, &render, sizeof(render)),
++               "render callback") &&
++         Check(AudioUnitInitialize(m_unit), "initialize");
++}
++
++bool CoreAudioSound::SetRunning(bool running)
++{
++  if (!m_unit)
++    return false;
++  if (running)
++    return Check(AudioOutputUnitStart(m_unit), "start");
++  AudioOutputUnitStop(m_unit);
++  return true;
++}
++
++void CoreAudioSound::SetVolume(int volume)
++{
++  m_gain.store(std::clamp(volume, 0, 100) * UNITY_GAIN / 100, std::memory_order_relaxed);
++}
++#endif
+diff --git a/Source/Core/AudioCommon/CoreAudioSoundStream.h b/Source/Core/AudioCommon/CoreAudioSoundStream.h
+new file mode 100644
+index 0000000000..7384a7fa79
+--- /dev/null
++++ b/Source/Core/AudioCommon/CoreAudioSoundStream.h
+@@ -0,0 +1,36 @@
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++
++#ifdef IPHONEOS
++#include <AudioUnit/AudioUnit.h>
++#endif
++
++#include "AudioCommon/SoundStream.h"
++
++class CoreAudioSound final : public SoundStream
++{
++#ifdef IPHONEOS
++public:
++  ~CoreAudioSound() override;
++  bool Init() override;
++  bool SetRunning(bool running) override;
++  void SetVolume(int volume) override;
++
++  static bool IsValid() { return true; }
++
++private:
++  static OSStatus Render(void* context, AudioUnitRenderActionFlags* flags,
++                         const AudioTimeStamp* time, UInt32 bus, UInt32 frame_count,
++                         AudioBufferList* buffers);
++
++  AudioUnit m_unit = nullptr;
++  std::atomic<int> m_gain{1 << 15};
++#else
++public:
++  static bool IsValid() { return false; }
++#endif
++};
+diff --git a/Source/Core/CMakeLists.txt b/Source/Core/CMakeLists.txt
+index 3349637d4f..483af09f9e 100644
+--- a/Source/Core/CMakeLists.txt
++++ b/Source/Core/CMakeLists.txt
+@@ -19,7 +19,11 @@ if(ENABLE_QT)
+   add_subdirectory(DolphinQt)
+ endif()
+ 
+-if (APPLE OR WIN32)
++if(IOS)
++  add_subdirectory(NWDolphin)
++endif()
++
++if ((APPLE AND NOT IOS) OR WIN32)
+   add_subdirectory(UpdaterCommon)
+ endif()
+ 
+diff --git a/Source/Core/Common/CMakeLists.txt b/Source/Core/Common/CMakeLists.txt
+index c94c3e2da9..5b4fa09574 100644
+--- a/Source/Core/Common/CMakeLists.txt
++++ b/Source/Core/Common/CMakeLists.txt
+@@ -194,7 +194,7 @@ PRIVATE
+   CURL::libcurl
+   FatFs
+   spng::spng
+-  watcher
++  $<$<NOT:$<BOOL:${IOS}>>:watcher>
+   ${VTUNE_LIBRARIES}
+ )
+ 
+@@ -321,7 +321,7 @@ if(WIN32)
+     WindowsDevice.h
+     WindowsRegistry.cpp
+   )
+-elseif(APPLE)
++elseif(APPLE AND NOT IOS)
+   target_sources(common PRIVATE
+     GL/GLInterface/AGL.h
+     GL/GLInterface/AGL.mm
+diff --git a/Source/Core/Common/FileUtil.cpp b/Source/Core/Common/FileUtil.cpp
+index 50d6b036f4..544eb97904 100644
+--- a/Source/Core/Common/FileUtil.cpp
++++ b/Source/Core/Common/FileUtil.cpp
+@@ -691,6 +691,7 @@ std::string GetBundleDirectory()
+   //
+   // The headers can be found under "Security" on opensource.apple.com:
+   // Security/OSX/libsecurity_translocate/lib/SecTranslocate.h
++#ifndef IPHONEOS
+   if (!s_security_framework.IsOpen())
+   {
+     s_security_framework.Open("/System/Library/Frameworks/Security.framework/Security");
+@@ -707,6 +708,7 @@ std::string GetBundleDirectory()
+     CFRelease(bundle_ref);
+     bundle_ref = untranslocated_ref;
+   }
++#endif
+ 
+   char app_bundle_path[MAXPATHLEN];
+   CFStringRef bundle_path = CFURLCopyFileSystemPath(bundle_ref, kCFURLPOSIXPathStyle);
+@@ -765,7 +767,9 @@ std::string GetExeDirectory()
+ static std::string CreateSysDirectoryPath()
+ {
+ #define SYS_FOLDER_NAME "Sys"
+-#if defined __APPLE__
++#if defined(IPHONEOS)
++#define SYSDATA_DIR "Dolphin/" SYS_FOLDER_NAME
++#elif defined __APPLE__
+ #define SYSDATA_DIR "Contents/Resources/" SYS_FOLDER_NAME
+ #else
+ #define SYSDATA_DIR DATA_DIR SYS_FOLDER_NAME
+diff --git a/Source/Core/Common/FilesystemWatcher.cpp b/Source/Core/Common/FilesystemWatcher.cpp
+index 94970232b2..fd1aca8f88 100644
+--- a/Source/Core/Common/FilesystemWatcher.cpp
++++ b/Source/Core/Common/FilesystemWatcher.cpp
+@@ -3,7 +3,19 @@
+ 
+ #include "Common/FilesystemWatcher.h"
+ 
++#ifndef IPHONEOS
+ #include <wtr/watcher.hpp>
++#else
++namespace wtr
++{
++inline namespace watcher
++{
++class watch
++{
++};
++}
++}  // namespace wtr
++#endif
+ 
+ #include "Common/Logging/Log.h"
+ #include "Common/StringUtil.h"
+@@ -15,6 +27,9 @@ FilesystemWatcher::~FilesystemWatcher() = default;
+ 
+ void FilesystemWatcher::Watch(const std::string& path)
+ {
++#ifdef IPHONEOS
++  (void)path;
++#else
+   const auto [iter, inserted] = m_watched_paths.try_emplace(path, nullptr);
+   if (inserted)
+   {
+@@ -58,6 +73,7 @@ void FilesystemWatcher::Watch(const std::string& path)
+       }
+     });
+   }
++#endif
+ }
+ 
+ void FilesystemWatcher::Unwatch(const std::string& path)
+diff --git a/Source/Core/Common/GL/GLContext.cpp b/Source/Core/Common/GL/GLContext.cpp
+index eef689616e..3db6485e09 100644
+--- a/Source/Core/Common/GL/GLContext.cpp
++++ b/Source/Core/Common/GL/GLContext.cpp
+@@ -5,7 +5,7 @@
+ 
+ #include "Common/GL/GLContext.h"
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && !defined(IPHONEOS)
+ #include "Common/GL/GLInterface/AGL.h"
+ #endif
+ #if defined(_WIN32)
+@@ -79,7 +79,7 @@ std::unique_ptr<GLContext> GLContext::Create(const WindowSystemInfo& wsi, bool s
+                                              bool prefer_gles)
+ {
+   std::unique_ptr<GLContext> context;
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && !defined(IPHONEOS)
+   if (wsi.type == WindowSystemType::MacOS || wsi.type == WindowSystemType::Headless)
+     context = std::make_unique<GLContextAGL>();
+ #endif
+diff --git a/Source/Core/Common/MemoryUtil.cpp b/Source/Core/Common/MemoryUtil.cpp
+index 0d66890d2b..4b65f396fa 100644
+--- a/Source/Core/Common/MemoryUtil.cpp
++++ b/Source/Core/Common/MemoryUtil.cpp
+@@ -16,7 +16,7 @@
+ #else
+ #include <stdio.h>
+ #include <sys/mman.h>
+-#if defined(_M_ARM_64) && defined(__APPLE__)
++#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT)
+ #include <pthread.h>
+ #endif
+ #if defined __APPLE__ || defined __FreeBSD__ || defined __OpenBSD__ || defined __NetBSD__
+@@ -35,11 +35,15 @@ namespace Common
+ 
+ void* AllocateExecutableMemory(size_t size)
+ {
++#ifdef NW_NO_JIT
++  PanicAlertFmt("Executable memory requested in a no-JIT build ({} bytes)", size);
++  return nullptr;
++#else
+ #if defined(_WIN32)
+   void* ptr = VirtualAlloc(nullptr, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+ #else
+   int map_flags = MAP_ANON | MAP_PRIVATE;
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && !defined(NW_NO_JIT)
+   map_flags |= MAP_JIT;
+ #endif
+   void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, map_flags, -1, 0);
+@@ -51,6 +55,7 @@ void* AllocateExecutableMemory(size_t size)
+     PanicAlertFmt("Failed to allocate executable memory");
+ 
+   return ptr;
++#endif
+ }
+ // This function is used to provide a counter for the JITPageWrite*Execute*
+ // functions to enable nesting. The static variable is wrapped in a a function
+@@ -93,7 +98,7 @@ static int& JITPageWriteNestCounter()
+ // Allows a thread to write to executable memory, but not execute the data.
+ void JITPageWriteEnableExecuteDisable()
+ {
+-#if defined(_M_ARM_64) && defined(__APPLE__)
++#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT)
+   if (JITPageWriteNestCounter() == 0)
+   {
+     pthread_jit_write_protect_np(0);
+@@ -112,7 +117,7 @@ void JITPageWriteDisableExecuteEnable()
+   if (JITPageWriteNestCounter() < 0)
+     PanicAlertFmt("JITPageWriteNestCounter() underflowed");
+ 
+-#if defined(_M_ARM_64) && defined(__APPLE__)
++#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT)
+   if (JITPageWriteNestCounter() == 0)
+   {
+     pthread_jit_write_protect_np(1);
+diff --git a/Source/Core/Common/WindowSystemInfo.h b/Source/Core/Common/WindowSystemInfo.h
+index 9d154776f6..63acfbe7f4 100644
+--- a/Source/Core/Common/WindowSystemInfo.h
++++ b/Source/Core/Common/WindowSystemInfo.h
+@@ -13,6 +13,7 @@ enum class WindowSystemType
+   Wayland,
+   FBDev,
+   Haiku,
++  iOS,
+ };
+ 
+ struct WindowSystemInfo
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 2b6d953454..383cba84c1 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -656,7 +656,7 @@ if(_M_X86_64)
+     PowerPC/Jit64Common/TrampolineCache.h
+     PowerPC/Jit64Common/TrampolineInfo.h
+   )
+-elseif(_M_ARM_64)
++elseif(_M_ARM_64 AND NOT IOS)
+   target_sources(core PRIVATE
+     PowerPC/JitArm64/Jit.cpp
+     PowerPC/JitArm64/Jit.h
+diff --git a/Source/Core/Core/Config/MainSettings.h b/Source/Core/Core/Config/MainSettings.h
+index 297564ae29..6fad8a0cbf 100644
+--- a/Source/Core/Core/Config/MainSettings.h
++++ b/Source/Core/Core/Config/MainSettings.h
+@@ -16,6 +16,7 @@
+ 
+ // DSP Backend Types
+ #define BACKEND_NULLSOUND _trans("No Audio Output")
++#define BACKEND_COREAUDIO "CoreAudio"
+ #define BACKEND_ALSA "ALSA"
+ #define BACKEND_CUBEB "Cubeb"
+ #define BACKEND_OPENAL "OpenAL"
+diff --git a/Source/Core/Core/HW/VideoInterface.cpp b/Source/Core/Core/HW/VideoInterface.cpp
+index abff4aadb8..4fa1ac5428 100644
+--- a/Source/Core/Core/HW/VideoInterface.cpp
++++ b/Source/Core/Core/HW/VideoInterface.cpp
+@@ -10,7 +10,8 @@
+ #include <cstring>
+ #include <chrono>
+ #include <csignal>
+-#ifdef __APPLE__
++#include <unistd.h>
++#if defined(__APPLE__) && !defined(IPHONEOS)
+ #include <libproc.h>
+ #include <mach/mach_time.h>
+ #include <pthread.h>
+@@ -56,7 +57,7 @@ struct NWThreadCounts
+ {
+   u64 ins = 0, cyc_p = 0, cyc_e = 0, cpu_mach = 0;
+ };
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(IPHONEOS)
+ struct NWPtcData
+ {
+   uint64_t ins, cyc, ut, st, nj;
+@@ -982,7 +983,7 @@ void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
+                            m_system.GetSystemTimers().GetTicksPerSecond();
+         const double n = double(nw_win.second - nw_win.first);
+         double cpu_s = 0;
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(IPHONEOS)
+         mach_timebase_info_data_t tb;
+         mach_timebase_info(&tb);
+         cpu_s = double(c1.cpu_mach - nw_c0.cpu_mach) * tb.numer / tb.denom / 1e9;
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp b/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
+index 35a9b966be..3264c17edc 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
+@@ -65,7 +65,7 @@ bool JitBaseBlockCache::Init()
+   Common::JitRegister::Init(Config::Get(Config::MAIN_PERF_MAP_DIR));
+ 
+   m_entry_points_ptr = nullptr;
+-#ifdef _ARCH_64
++#if defined(_ARCH_64) && !defined(IPHONEOS)
+   if (Config::Get(Config::MAIN_LARGE_ENTRY_POINTS_MAP))
+     m_entry_points_ptr = static_cast<u8**>(m_entry_points_arena.Create(FAST_BLOCK_MAP_SIZE));
+ #endif
+diff --git a/Source/Core/Core/PowerPC/JitInterface.cpp b/Source/Core/Core/PowerPC/JitInterface.cpp
+index 2054441684..ea6741502e 100644
+--- a/Source/Core/Core/PowerPC/JitInterface.cpp
++++ b/Source/Core/Core/PowerPC/JitInterface.cpp
+@@ -24,7 +24,7 @@
+ #include "Core/PowerPC/Jit64/Jit.h"
+ #endif
+ 
+-#ifdef _M_ARM_64
++#if defined(_M_ARM_64) && !defined(NW_NO_JIT)
+ #include "Core/PowerPC/JitArm64/Jit.h"
+ #endif
+ 
+@@ -54,7 +54,7 @@ CPUCoreBase* JitInterface::InitJitCore(PowerPC::CPUCore core)
+     m_jit = std::make_unique<Jit64>(m_system);
+     break;
+ #endif
+-#ifdef _M_ARM_64
++#if defined(_M_ARM_64) && !defined(NW_NO_JIT)
+   case PowerPC::CPUCore::JITARM64:
+     m_jit = std::make_unique<JitArm64>(m_system);
+     break;
+@@ -96,7 +96,7 @@ void JitInterface::UpdateMembase()
+ 
+   auto& ppc_state = m_system.GetPPCState();
+   auto& memory = m_system.GetMemory();
+-#ifdef _M_ARM_64
++#if defined(_M_ARM_64) && !defined(NW_NO_JIT)
+   // JitArm64 is currently using the no fastmem arena code path even when only fastmem is off.
+   const bool fastmem_arena = m_jit->jo.fastmem;
+ #else
+diff --git a/Source/Core/Core/PowerPC/PowerPC.cpp b/Source/Core/Core/PowerPC/PowerPC.cpp
+index f6d09356f6..194aa743ff 100644
+--- a/Source/Core/Core/PowerPC/PowerPC.cpp
++++ b/Source/Core/Core/PowerPC/PowerPC.cpp
+@@ -230,7 +230,7 @@ std::span<const CPUCore> AvailableCPUCores()
+   static constexpr auto cpu_cores = {
+ #ifdef _M_X86_64
+       CPUCore::JIT64,
+-#elif defined(_M_ARM_64)
++#elif defined(_M_ARM_64) && !defined(NW_NO_JIT)
+       CPUCore::JITARM64,
+ #endif
+       CPUCore::CachedInterpreter,
+@@ -244,7 +244,7 @@ CPUCore DefaultCPUCore()
+ {
+ #ifdef _M_X86_64
+   return CPUCore::JIT64;
+-#elif defined(_M_ARM_64)
++#elif defined(_M_ARM_64) && !defined(NW_NO_JIT)
+   return CPUCore::JITARM64;
+ #else
+   return CPUCore::CachedInterpreter;
+diff --git a/Source/Core/InputCommon/CMakeLists.txt b/Source/Core/InputCommon/CMakeLists.txt
+index 5cc6b66ca6..5ad88d431e 100644
+--- a/Source/Core/InputCommon/CMakeLists.txt
++++ b/Source/Core/InputCommon/CMakeLists.txt
+@@ -108,6 +108,11 @@ if(WIN32)
+     ControllerInterface/ForceFeedback/ForceFeedbackDevice.cpp
+     ControllerInterface/ForceFeedback/ForceFeedbackDevice.h
+   )
++elseif(IOS)
++  target_sources(inputcommon PRIVATE
++    ControllerInterface/NW/NWInput.cpp
++    ControllerInterface/NW/NWInput.h
++  )
+ elseif(APPLE)
+   target_sources(inputcommon PRIVATE
+     ControllerInterface/Quartz/Quartz.h
+@@ -144,7 +149,7 @@ elseif(ANDROID)
+   )
+ endif()
+ 
+-if(NOT ANDROID)
++if(TARGET LibUSB::LibUSB)
+   target_link_libraries(inputcommon PUBLIC LibUSB::LibUSB)
+ endif()
+ 
+diff --git a/Source/Core/InputCommon/ControllerInterface/ControllerInterface.cpp b/Source/Core/InputCommon/ControllerInterface/ControllerInterface.cpp
+index 20fd517b2d..d28aeb66b8 100644
+--- a/Source/Core/InputCommon/ControllerInterface/ControllerInterface.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/ControllerInterface.cpp
+@@ -30,6 +30,9 @@
+ #ifdef CIFACE_USE_PIPES
+ #include "InputCommon/ControllerInterface/Pipes/Pipes.h"
+ #endif
++#ifdef CIFACE_USE_NW
++#include "InputCommon/ControllerInterface/NW/NWInput.h"
++#endif
+ #ifdef CIFACE_USE_DUALSHOCKUDPCLIENT
+ #include "InputCommon/ControllerInterface/DualShockUDPClient/DualShockUDPClient.h"
+ #endif
+@@ -79,6 +82,9 @@ void ControllerInterface::Initialize(const WindowSystemInfo& wsi)
+ #ifdef CIFACE_USE_PIPES
+   m_input_backends.emplace_back(ciface::Pipes::CreateInputBackend(this));
+ #endif
++#ifdef CIFACE_USE_NW
++  m_input_backends.emplace_back(ciface::NW::CreateInputBackend(this));
++#endif
+ #ifdef CIFACE_USE_DUALSHOCKUDPCLIENT
+   m_input_backends.emplace_back(ciface::DualShockUDPClient::CreateInputBackend(this));
+ #endif
+diff --git a/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h b/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h
+index 8f7f4baf40..c822576d5d 100644
+--- a/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h
++++ b/Source/Core/InputCommon/ControllerInterface/ControllerInterface.h
+@@ -22,9 +22,12 @@
+ #ifdef HAVE_X11
+ #define CIFACE_USE_XLIB
+ #endif
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && !defined(IPHONEOS)
+ #define CIFACE_USE_OSX
+ #endif
++#ifdef IPHONEOS
++#define CIFACE_USE_NW
++#endif
+ #if defined(HAVE_LIBEVDEV) && defined(HAVE_LIBUDEV)
+ #define CIFACE_USE_EVDEV
+ #endif
+diff --git a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
+new file mode 100644
+index 0000000000..10b2de2597
+--- /dev/null
++++ b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
+@@ -0,0 +1,130 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "InputCommon/ControllerInterface/NW/NWInput.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <string>
++
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
++#include "InputCommon/ControllerInterface/CoreDevice.h"
++
++namespace ciface::NW
++{
++namespace
++{
++struct PadState
++{
++  std::atomic<u32> buttons{0};
++  std::array<std::atomic<float>, AXIS_COUNT> axes{};
++};
++std::array<PadState, kPorts> s_pads;
++
++class PadDevice final : public Core::Device
++{
++  class Button final : public Input
++  {
++  public:
++    Button(int port, u32 mask, std::string name) : m_port(port), m_mask(mask), m_name(std::move(name))
++    {
++    }
++    std::string GetName() const override { return m_name; }
++    ControlState GetState() const override
++    {
++      return (s_pads[m_port].buttons.load(std::memory_order_relaxed) & m_mask) ? 1.0 : 0.0;
++    }
++
++  private:
++    int m_port;
++    u32 m_mask;
++    std::string m_name;
++  };
++
++  class HalfAxis final : public Input
++  {
++  public:
++    HalfAxis(int port, int axis, float sign, std::string name)
++        : m_port(port), m_axis(axis), m_sign(sign), m_name(std::move(name))
++    {
++    }
++    std::string GetName() const override { return m_name; }
++    ControlState GetState() const override
++    {
++      const float v = s_pads[m_port].axes[m_axis].load(std::memory_order_relaxed) * m_sign;
++      return std::clamp(v, 0.0f, 1.0f);
++    }
++
++  private:
++    int m_port;
++    int m_axis;
++    float m_sign;
++    std::string m_name;
++  };
++
++public:
++  explicit PadDevice(int port) : m_port(port)
++  {
++    const std::pair<u32, const char*> buttons[] = {
++        {BTN_A, "A"},         {BTN_B, "B"},       {BTN_X, "X"},       {BTN_Y, "Y"},
++        {BTN_Z, "Z"},         {BTN_START, "Start"}, {BTN_UP, "Up"},   {BTN_DOWN, "Down"},
++        {BTN_LEFT, "Left"},   {BTN_RIGHT, "Right"}, {BTN_L, "L"},     {BTN_R, "R"}};
++    for (const auto& [mask, name] : buttons)
++      AddInput(new Button(port, mask, name));
++    AddInput(new HalfAxis(port, AXIS_MAIN_Y, 1.0f, "Main Up"));
++    AddInput(new HalfAxis(port, AXIS_MAIN_Y, -1.0f, "Main Down"));
++    AddInput(new HalfAxis(port, AXIS_MAIN_X, -1.0f, "Main Left"));
++    AddInput(new HalfAxis(port, AXIS_MAIN_X, 1.0f, "Main Right"));
++    AddInput(new HalfAxis(port, AXIS_C_Y, 1.0f, "C Up"));
++    AddInput(new HalfAxis(port, AXIS_C_Y, -1.0f, "C Down"));
++    AddInput(new HalfAxis(port, AXIS_C_X, -1.0f, "C Left"));
++    AddInput(new HalfAxis(port, AXIS_C_X, 1.0f, "C Right"));
++    AddInput(new HalfAxis(port, AXIS_L, 1.0f, "L-Analog"));
++    AddInput(new HalfAxis(port, AXIS_R, 1.0f, "R-Analog"));
++  }
++  std::string GetName() const override { return "Pad"; }
++  std::string GetSource() const override { return "NW"; }
++  std::optional<int> GetPreferredId() const override { return m_port; }
++
++private:
++  int m_port;
++};
++
++class Backend final : public InputBackend
++{
++public:
++  using InputBackend::InputBackend;
++  void PopulateDevices() override
++  {
++    for (int port = 0; port < kPorts; port++)
++      GetControllerInterface().AddDevice(std::make_shared<PadDevice>(port));
++  }
++};
++}
++
++void SetPadState(int port, u32 buttons, const float axes[AXIS_COUNT])
++{
++  if (port < 0 || port >= kPorts)
++    return;
++  auto& pad = s_pads[port];
++  for (int i = 0; i < AXIS_COUNT; i++)
++    pad.axes[i].store(axes[i], std::memory_order_relaxed);
++  pad.buttons.store(buttons, std::memory_order_release);
++}
++
++void ReleaseAll()
++{
++  for (auto& pad : s_pads)
++  {
++    pad.buttons.store(0, std::memory_order_relaxed);
++    for (auto& axis : pad.axes)
++      axis.store(0.0f, std::memory_order_relaxed);
++  }
++}
++
++std::unique_ptr<ciface::InputBackend> CreateInputBackend(ControllerInterface* controller_interface)
++{
++  return std::make_unique<Backend>(controller_interface);
++}
++}
+diff --git a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h
+new file mode 100644
+index 0000000000..be7e839f3a
+--- /dev/null
++++ b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <memory>
++
++#include "Common/CommonTypes.h"
++#include "InputCommon/ControllerInterface/InputBackend.h"
++
++class ControllerInterface;
++
++namespace ciface::NW
++{
++constexpr int kPorts = 4;
++
++enum : u32
++{
++  BTN_A = 1u << 0,
++  BTN_B = 1u << 1,
++  BTN_X = 1u << 2,
++  BTN_Y = 1u << 3,
++  BTN_Z = 1u << 4,
++  BTN_START = 1u << 5,
++  BTN_UP = 1u << 6,
++  BTN_DOWN = 1u << 7,
++  BTN_LEFT = 1u << 8,
++  BTN_RIGHT = 1u << 9,
++  BTN_L = 1u << 10,
++  BTN_R = 1u << 11,
++};
++
++enum Axis
++{
++  AXIS_MAIN_X,
++  AXIS_MAIN_Y,
++  AXIS_C_X,
++  AXIS_C_Y,
++  AXIS_L,
++  AXIS_R,
++  AXIS_COUNT
++};
++
++void SetPadState(int port, u32 buttons, const float axes[AXIS_COUNT]);
++void ReleaseAll();
++
++std::unique_ptr<ciface::InputBackend> CreateInputBackend(ControllerInterface* controller_interface);
++}
+diff --git a/Source/Core/InputCommon/GCAdapter.cpp b/Source/Core/InputCommon/GCAdapter.cpp
+index dbffc4d81d..c0d1ee2ca5 100644
+--- a/Source/Core/InputCommon/GCAdapter.cpp
++++ b/Source/Core/InputCommon/GCAdapter.cpp
+@@ -3,7 +3,10 @@
+ 
+ #include "InputCommon/GCAdapter.h"
+ 
+-#ifndef ANDROID
++#if defined(IPHONEOS)
++#define GCADAPTER_USE_LIBUSB_IMPLEMENTATION false
++#define GCADAPTER_USE_ANDROID_IMPLEMENTATION false
++#elif !defined(ANDROID)
+ #define GCADAPTER_USE_LIBUSB_IMPLEMENTATION true
+ #define GCADAPTER_USE_ANDROID_IMPLEMENTATION false
+ #else
+diff --git a/Source/Core/NWDolphin/CMakeLists.txt b/Source/Core/NWDolphin/CMakeLists.txt
+new file mode 100644
+index 0000000000..33c1830083
+--- /dev/null
++++ b/Source/Core/NWDolphin/CMakeLists.txt
+@@ -0,0 +1,38 @@
++add_library(DolphinCore SHARED
++  NWDolphin.cpp
++  NWDolphin.h
++)
++target_link_libraries(DolphinCore PRIVATE
++  core
++  uicommon
++  inputcommon
++  audiocommon
++  videocommon
++  "-framework Foundation"
++  "-framework CoreFoundation"
++  "-framework Metal"
++  "-framework QuartzCore"
++  "-framework AudioToolbox"
++  "-framework UIKit"
++  "-framework Security"
++  "-framework SystemConfiguration"
++  "-framework CFNetwork"
++  "-framework CoreGraphics"
++  "-framework IOSurface"
++  iconv
++  z
++)
++set_target_properties(DolphinCore PROPERTIES
++  FRAMEWORK TRUE
++  FRAMEWORK_VERSION A
++  MACOSX_FRAMEWORK_IDENTIFIER org.nihongowayfinder.emuji.dolphincore
++  MACOSX_FRAMEWORK_SHORT_VERSION_STRING "1.0"
++  MACOSX_FRAMEWORK_BUNDLE_VERSION "1"
++  PUBLIC_HEADER NWDolphin.h
++  OUTPUT_NAME DolphinCore
++)
++target_link_options(DolphinCore PRIVATE
++  "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/exports.txt"
++  "-Wl,-dead_strip"
++  "-Wl,-install_name,@rpath/DolphinCore.framework/DolphinCore"
++)
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+new file mode 100644
+index 0000000000..15c6fa1d90
+--- /dev/null
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -0,0 +1,483 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "NWDolphin/NWDolphin.h"
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <deque>
++#include <filesystem>
++#include <functional>
++#include <future>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++
++#include "AudioCommon/AudioCommon.h"
++#include "Common/CommonPaths.h"
++#include "Common/Config/Config.h"
++#include "Common/FileUtil.h"
++#include "Common/IniFile.h"
++#include "Common/WindowSystemInfo.h"
++#include "Core/Boot/Boot.h"
++#include "Core/BootManager.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/Core.h"
++#include "Core/Host.h"
++#include "Core/PowerPC/PowerPC.h"
++#include "Core/State.h"
++#include "Core/System.h"
++#include "DiscIO/Enums.h"
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
++#include "InputCommon/ControllerInterface/NW/NWInput.h"
++#include "UICommon/GameFile.h"
++#include "UICommon/UICommon.h"
++#include "VideoCommon/FrameDumper.h"
++#include "VideoCommon/PerformanceMetrics.h"
++#include "VideoCommon/Present.h"
++#include "VideoCommon/VideoConfig.h"
++
++namespace
++{
++class HostThread
++{
++public:
++  HostThread() : m_thread([this] { Loop(); }) {}
++
++  template <typename F>
++  auto Run(F&& f) -> decltype(f())
++  {
++    using R = decltype(f());
++    std::packaged_task<R()> task(std::forward<F>(f));
++    auto future = task.get_future();
++    {
++      std::lock_guard lk(m_mutex);
++      m_jobs.emplace_back([&task] { task(); });
++    }
++    m_cv.notify_one();
++    return future.get();
++  }
++
++private:
++  void Loop()
++  {
++    pthread_setname_np("NW Dolphin host");
++    while (true)
++    {
++      std::deque<std::function<void()>> jobs;
++      {
++        std::unique_lock lk(m_mutex);
++        m_cv.wait_for(lk, std::chrono::milliseconds(10), [this] { return !m_jobs.empty(); });
++        jobs.swap(m_jobs);
++      }
++      for (auto& job : jobs)
++        job();
++      Core::HostDispatchJobs(Core::System::GetInstance());
++    }
++  }
++
++  std::mutex m_mutex;
++  std::condition_variable m_cv;
++  std::deque<std::function<void()>> m_jobs;
++  std::thread m_thread;
++};
++
++HostThread* s_host = nullptr;
++std::mutex s_init_mutex;
++bool s_initialized = false;
++bool s_dual_core = true;
++void* s_layer = nullptr;
++
++constexpr const char* kPadIni = R"([GCPad1]
++Device = NW/0/Pad
++Buttons/A = `A`
++Buttons/B = `B`
++Buttons/X = `X`
++Buttons/Y = `Y`
++Buttons/Z = `Z`
++Buttons/Start = `Start`
++Main Stick/Up = `Main Up`
++Main Stick/Down = `Main Down`
++Main Stick/Left = `Main Left`
++Main Stick/Right = `Main Right`
++Main Stick/Calibration = 100.00 141.42 100.00 141.42 100.00 141.42 100.00 141.42
++C-Stick/Up = `C Up`
++C-Stick/Down = `C Down`
++C-Stick/Left = `C Left`
++C-Stick/Right = `C Right`
++C-Stick/Calibration = 100.00 141.42 100.00 141.42 100.00 141.42 100.00 141.42
++Triggers/L = `L`
++Triggers/R = `R`
++Triggers/L-Analog = `L-Analog`
++Triggers/R-Analog = `R-Analog`
++D-Pad/Up = `Up`
++D-Pad/Down = `Down`
++D-Pad/Left = `Left`
++D-Pad/Right = `Right`
++)";
++
++void ApplyFixedConfig()
++{
++  Config::SetCurrent(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
++  Config::SetCurrent(Config::MAIN_FASTMEM, false);
++  Config::SetCurrent(Config::MAIN_FASTMEM_ARENA, false);
++  Config::SetCurrent(Config::MAIN_LARGE_ENTRY_POINTS_MAP, false);
++  Config::SetCurrent(Config::MAIN_DSP_HLE, true);
++  Config::SetCurrent(Config::MAIN_SKIP_IPL, true);
++  Config::SetCurrent(Config::MAIN_GFX_BACKEND, std::string("Metal"));
++  Config::SetCurrent(Config::MAIN_AUDIO_BACKEND, std::string(BACKEND_COREAUDIO));
++  Config::SetCurrent(Config::MAIN_OSD_MESSAGES, false);
++  Config::SetCurrent(Config::MAIN_ANALYTICS_PERMISSION_ASKED, true);
++  Config::SetCurrent(Config::MAIN_ANALYTICS_ENABLED, false);
++  Config::SetCurrent(Config::GFX_SHOW_FPS, false);
++  Config::SetCurrent(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, false);
++}
++
++bool WaitFile(const std::string& path, std::filesystem::file_time_type after, int timeout_ms)
++{
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++  std::error_code ec;
++  std::uintmax_t last_size = 0;
++  int stable = 0;
++  while (std::chrono::steady_clock::now() < deadline)
++  {
++    if (std::filesystem::exists(path, ec) && std::filesystem::last_write_time(path, ec) >= after)
++    {
++      const auto size = std::filesystem::file_size(path, ec);
++      stable = (size > 0 && size == last_size) ? stable + 1 : 0;
++      last_size = size;
++      if (stable >= 2)
++        return true;
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++  }
++  return false;
++}
++}
++
++extern "C" {
++
++int nwd_init(const char* user_dir)
++{
++  std::lock_guard lk(s_init_mutex);
++  if (s_initialized)
++    return 1;
++  if (!user_dir)
++    return 0;
++  s_host = new HostThread();
++  const std::string user(user_dir);
++  s_initialized = s_host->Run([&user] {
++    UICommon::SetUserDirectory(user);
++    UICommon::CreateDirectories();
++    UICommon::Init();
++    ApplyFixedConfig();
++    File::WriteStringToFile(File::GetUserPath(D_CONFIG_IDX) + "GCPadNew.ini", kPadIni);
++    WindowSystemInfo wsi(WindowSystemType::iOS, nullptr, nullptr, nullptr);
++    UICommon::InitControllers(wsi);
++    return true;
++  });
++  return s_initialized ? 1 : 0;
++}
++
++const char* nwd_version(void)
++{
++  return "Dolphin 32a2b828 + NW sprint (CachedInterpreter, no JIT)";
++}
++
++int nwd_probe(const char* path, nwd_disc_info* info, uint32_t* banner_rgba,
++              uint32_t banner_capacity_pixels)
++{
++  if (!path || !info)
++    return 0;
++  std::memset(info, 0, sizeof(*info));
++  UICommon::GameFile game(path);
++  if (!game.IsValid())
++    return 0;
++  const auto copy = [](char* dst, size_t cap, const std::string& src) {
++    const size_t n = std::min(cap - 1, src.size());
++    std::memcpy(dst, src.data(), n);
++    dst[n] = 0;
++  };
++  copy(info->game_id, sizeof(info->game_id), game.GetGameID());
++  copy(info->title, sizeof(info->title),
++       game.GetName(UICommon::GameFile::Variant::LongAndNotCustom));
++  copy(info->maker, sizeof(info->maker),
++       game.GetMaker(UICommon::GameFile::Variant::LongAndNotCustom));
++  info->file_size = game.GetFileSize();
++  info->is_wii = game.GetPlatform() == DiscIO::Platform::WiiDisc ||
++                 game.GetPlatform() == DiscIO::Platform::WiiWAD;
++  const auto& banner = game.GetBannerImage();
++  info->banner_width = banner.width;
++  info->banner_height = banner.height;
++  if (banner_rgba && !banner.buffer.empty() &&
++      banner.buffer.size() <= static_cast<size_t>(banner_capacity_pixels))
++  {
++    std::memcpy(banner_rgba, banner.buffer.data(), banner.buffer.size() * sizeof(u32));
++  }
++  return 1;
++}
++
++int nwd_boot(const char* path, void* metal_layer, const char* savestate)
++{
++  if (!s_initialized || !path || !metal_layer)
++    return 0;
++  const std::string disc(path);
++  std::optional<std::string> state;
++  if (savestate)
++    state = std::string(savestate);
++  return s_host->Run([&]() -> int {
++    auto& system = Core::System::GetInstance();
++    if (!Core::IsUninitialized(system))
++      return 0;
++    Core::Shutdown(system);
++    ApplyFixedConfig();
++    Config::SetCurrent(Config::MAIN_CPU_THREAD, s_dual_core);
++    ciface::NW::ReleaseAll();
++    s_layer = metal_layer;
++    auto boot = BootParameters::GenerateFromFile(
++        disc, BootSessionData(std::move(state), DeleteSavestateAfterBoot::No));
++    if (!boot)
++      return 0;
++    WindowSystemInfo wsi(WindowSystemType::iOS, nullptr, metal_layer, metal_layer);
++    return BootManager::BootCore(system, std::move(boot), wsi) ? 1 : 0;
++  });
++}
++
++void nwd_surface_changed(void* metal_layer)
++{
++  if (!s_initialized)
++    return;
++  s_host->Run([metal_layer] {
++    if (!g_presenter)
++      return;
++    if (metal_layer && metal_layer != s_layer)
++    {
++      s_layer = metal_layer;
++      g_presenter->ChangeSurface(metal_layer);
++    }
++    else
++    {
++      g_presenter->ResizeSurface();
++    }
++  });
++}
++
++void nwd_stop(void)
++{
++  if (!s_initialized)
++    return;
++  s_host->Run([] {
++    auto& system = Core::System::GetInstance();
++    ciface::NW::ReleaseAll();
++    if (!Core::IsUninitialized(system))
++    {
++      Core::Stop(system);
++      while (!Core::IsUninitialized(system))
++      {
++        Core::HostDispatchJobs(system);
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++      }
++    }
++    Core::Shutdown(system);
++    s_layer = nullptr;
++  });
++}
++
++int nwd_is_running(void)
++{
++  if (!s_initialized)
++    return 0;
++  return Core::IsUninitialized(Core::System::GetInstance()) ? 0 : 1;
++}
++
++void nwd_pause(int paused)
++{
++  if (!s_initialized)
++    return;
++  s_host->Run([paused] {
++    auto& system = Core::System::GetInstance();
++    if (Core::IsRunningOrStarting(system) || Core::GetState(system) == Core::State::Paused)
++      Core::SetState(system, paused ? Core::State::Paused : Core::State::Running);
++  });
++}
++
++void nwd_set_pad(int port, uint32_t buttons, float main_x, float main_y, float c_x, float c_y,
++                 float l, float r)
++{
++  const float axes[ciface::NW::AXIS_COUNT] = {main_x, main_y, c_x, c_y, l, r};
++  ciface::NW::SetPadState(port, buttons, axes);
++}
++
++void nwd_release_input(void)
++{
++  ciface::NW::ReleaseAll();
++}
++
++int nwd_save_state(const char* path)
++{
++  if (!s_initialized || !path)
++    return 0;
++  const std::string file(path);
++  const auto start = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(1);
++  const bool requested = s_host->Run([&file] {
++    auto& system = Core::System::GetInstance();
++    if (Core::IsUninitialized(system))
++      return false;
++    State::SaveAs(system, file);
++    return true;
++  });
++  if (!requested)
++    return 0;
++  const bool ok = WaitFile(file, start, 8000);
++  UICommon::FlushUnsavedData();
++  return ok ? 1 : 0;
++}
++
++int nwd_load_state(const char* path)
++{
++  if (!s_initialized || !path)
++    return 0;
++  const std::string file(path);
++  if (!File::Exists(file))
++    return 0;
++  return s_host->Run([&file] {
++    auto& system = Core::System::GetInstance();
++    if (Core::IsUninitialized(system))
++      return 0;
++    State::LoadAs(system, file);
++    return 1;
++  });
++}
++
++int nwd_screenshot(const char* png_path, int timeout_ms)
++{
++  if (!s_initialized || !png_path || !g_frame_dumper)
++    return 0;
++  const std::string file(png_path);
++  std::error_code ec;
++  std::filesystem::remove(file, ec);
++  const auto start = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(1);
++  g_frame_dumper->SaveScreenshot(file);
++  return WaitFile(file, start, std::max(timeout_ms, 100)) ? 1 : 0;
++}
++
++void nwd_set_option(int option, int value)
++{
++  switch (option)
++  {
++  case NWD_OPT_INTERNAL_RESOLUTION:
++    Config::SetCurrent(Config::GFX_EFB_SCALE, std::clamp(value, 1, 4));
++    break;
++  case NWD_OPT_ASPECT:
++  {
++    static constexpr AspectMode modes[] = {AspectMode::Auto, AspectMode::ForceWide,
++                                           AspectMode::ForceStandard, AspectMode::Stretch};
++    Config::SetCurrent(Config::GFX_ASPECT_RATIO, modes[std::clamp(value, 0, 3)]);
++    break;
++  }
++  case NWD_OPT_VOLUME:
++    Config::SetCurrent(Config::MAIN_AUDIO_VOLUME, std::clamp(value, 0, 100));
++    if (s_initialized)
++      AudioCommon::UpdateSoundStream(Core::System::GetInstance());
++    break;
++  case NWD_OPT_SPEED_LIMIT:
++    Config::SetCurrent(Config::MAIN_EMULATION_SPEED, std::max(value, 0) / 100.0f);
++    break;
++  case NWD_OPT_DUAL_CORE:
++    s_dual_core = value != 0;
++    break;
++  default:
++    break;
++  }
++}
++
++void nwd_get_stats(nwd_stats* stats)
++{
++  if (!stats)
++    return;
++  std::memset(stats, 0, sizeof(*stats));
++  if (!s_initialized)
++    return;
++  auto& system = Core::System::GetInstance();
++  const auto state = Core::GetState(system);
++  stats->running = state == Core::State::Running || state == Core::State::Paused;
++  stats->paused = state == Core::State::Paused;
++  auto& perf = system.GetPerfMetrics();
++  stats->fps = perf.GetFPS();
++  stats->vps = perf.GetVPS();
++  stats->speed = perf.GetSpeed() * 100.0;
++}
++
++}
++
++std::vector<std::string> Host_GetPreferredLocales()
++{
++  return {};
++}
++void Host_PPCSymbolsChanged()
++{
++}
++void Host_PPCBreakpointsChanged()
++{
++}
++bool Host_UIBlocksControllerState()
++{
++  return false;
++}
++void Host_Message(HostMessageID)
++{
++}
++void Host_UpdateTitle(const std::string&)
++{
++}
++void Host_UpdateDisasmDialog()
++{
++}
++void Host_JitCacheInvalidation()
++{
++}
++void Host_JitProfileDataWiped()
++{
++}
++void Host_RequestRenderWindowSize(int, int)
++{
++}
++bool Host_RendererHasFocus()
++{
++  return true;
++}
++bool Host_RendererHasFullFocus()
++{
++  return true;
++}
++bool Host_RendererIsFullscreen()
++{
++  return true;
++}
++bool Host_TASInputHasFocus()
++{
++  return false;
++}
++void Host_YieldToUI()
++{
++}
++void Host_TitleChanged()
++{
++}
++void Host_UpdateDiscordClientID(const std::string&)
++{
++}
++bool Host_UpdateDiscordPresenceRaw(const std::string&, const std::string&, const std::string&,
++                                   const std::string&, const std::string&, const std::string&,
++                                   const int64_t, const int64_t, const int, const int)
++{
++  return false;
++}
++std::unique_ptr<GBAHostInterface> Host_CreateGBAHost(std::weak_ptr<HW::GBA::Core>)
++{
++  return nullptr;
++}
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+new file mode 100644
+index 0000000000..d7f6b98dd3
+--- /dev/null
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef NW_DOLPHIN_H
++#define NW_DOLPHIN_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define NWD_API __attribute__((visibility("default")))
++
++typedef enum nwd_button : uint32_t
++{
++  NWD_BTN_A = 1u << 0,
++  NWD_BTN_B = 1u << 1,
++  NWD_BTN_X = 1u << 2,
++  NWD_BTN_Y = 1u << 3,
++  NWD_BTN_Z = 1u << 4,
++  NWD_BTN_START = 1u << 5,
++  NWD_BTN_UP = 1u << 6,
++  NWD_BTN_DOWN = 1u << 7,
++  NWD_BTN_LEFT = 1u << 8,
++  NWD_BTN_RIGHT = 1u << 9,
++  NWD_BTN_L = 1u << 10,
++  NWD_BTN_R = 1u << 11,
++} nwd_button;
++
++typedef enum nwd_option : int32_t
++{
++  NWD_OPT_INTERNAL_RESOLUTION = 1,
++  NWD_OPT_ASPECT = 2,
++  NWD_OPT_VOLUME = 3,
++  NWD_OPT_SPEED_LIMIT = 4,
++  NWD_OPT_DUAL_CORE = 5,
++} nwd_option;
++
++typedef struct nwd_disc_info
++{
++  char game_id[16];
++  char title[256];
++  char maker[64];
++  uint64_t file_size;
++  int32_t is_wii;
++  uint32_t banner_width;
++  uint32_t banner_height;
++} nwd_disc_info;
++
++typedef struct nwd_stats
++{
++  double fps;
++  double vps;
++  double speed;
++  int32_t running;
++  int32_t paused;
++} nwd_stats;
++
++NWD_API int nwd_init(const char* user_dir);
++NWD_API const char* nwd_version(void);
++
++NWD_API int nwd_probe(const char* path, nwd_disc_info* info, uint32_t* banner_rgba,
++                      uint32_t banner_capacity_pixels);
++
++NWD_API int nwd_boot(const char* path, void* metal_layer, const char* savestate);
++NWD_API void nwd_surface_changed(void* metal_layer);
++NWD_API void nwd_stop(void);
++NWD_API int nwd_is_running(void);
++NWD_API void nwd_pause(int paused);
++
++NWD_API void nwd_set_pad(int port, uint32_t buttons, float main_x, float main_y, float c_x,
++                         float c_y, float l, float r);
++NWD_API void nwd_release_input(void);
++
++NWD_API int nwd_save_state(const char* path);
++NWD_API int nwd_load_state(const char* path);
++NWD_API int nwd_screenshot(const char* png_path, int timeout_ms);
++
++NWD_API void nwd_set_option(int option, int value);
++NWD_API void nwd_get_stats(nwd_stats* stats);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/Source/Core/NWDolphin/exports.txt b/Source/Core/NWDolphin/exports.txt
+new file mode 100644
+index 0000000000..f725b19d16
+--- /dev/null
++++ b/Source/Core/NWDolphin/exports.txt
+@@ -0,0 +1 @@
++_nwd_*
+diff --git a/Source/Core/UICommon/UICommon.cpp b/Source/Core/UICommon/UICommon.cpp
+index 51e0798463..d9e1e9db2e 100644
+--- a/Source/Core/UICommon/UICommon.cpp
++++ b/Source/Core/UICommon/UICommon.cpp
+@@ -53,7 +53,7 @@
+ #include "UICommon/DBusUtils.h"
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(IPHONEOS)
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+ #endif
+ 
+@@ -513,7 +513,7 @@ void InhibitScreenSaver(bool inhibit)
+                           (inhibit ? (ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) : 0));
+ #endif
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(IPHONEOS)
+   static IOPMAssertionID s_power_assertion = kIOPMNullAssertionID;
+   if (inhibit)
+   {
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.mm b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+index 4b744fe511..efd99a17ca 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -21,7 +21,9 @@
+ Metal::Gfx::Gfx(MRCOwned<CAMetalLayer*> layer) : m_layer(std::move(layer))
+ {
+   UpdateActiveConfig();
++#if TARGET_OS_OSX
+   [m_layer setDisplaySyncEnabled:g_ActiveConfig.bVSyncActive];
++#endif
+ 
+   SetupSurface();
+   g_state_tracker->FlushEncoders();
+@@ -289,7 +291,9 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+   AbstractGfx::OnConfigChanged(bits);
+ 
+   if (bits & CONFIG_CHANGE_BIT_VSYNC)
++#if TARGET_OS_OSX
+     [m_layer setDisplaySyncEnabled:g_ActiveConfig.bVSyncActive];
++#endif
+ 
+   if (bits & CONFIG_CHANGE_BIT_ANISOTROPY)
+   {
+diff --git a/Source/Core/VideoBackends/Metal/MTLMain.mm b/Source/Core/VideoBackends/Metal/MTLMain.mm
+index ff8480edda..63722ab4f3 100644
+--- a/Source/Core/VideoBackends/Metal/MTLMain.mm
++++ b/Source/Core/VideoBackends/Metal/MTLMain.mm
+@@ -6,8 +6,12 @@
+ // This must be included before we use any TARGET_OS_* macros.
+ #include <TargetConditionals.h>
+ 
++#if TARGET_OS_OSX
+ #if TARGET_OS_OSX
+ #include <AppKit/AppKit.h>
++#else
++#include <QuartzCore/CAMetalLayer.h>
++#endif
+ #endif
+ 
+ #include <Metal/Metal.h>
+@@ -56,6 +60,7 @@ static bool WindowSystemTypeSupportsMetal(WindowSystemType type)
+   switch (type)
+   {
+   case WindowSystemType::MacOS:
++  case WindowSystemType::iOS:
+   case WindowSystemType::Headless:
+     return true;
+   default:
+diff --git a/Source/Core/VideoBackends/Metal/MTLUtil.h b/Source/Core/VideoBackends/Metal/MTLUtil.h
+index 1752c82aa5..935475faad 100644
+--- a/Source/Core/VideoBackends/Metal/MTLUtil.h
++++ b/Source/Core/VideoBackends/Metal/MTLUtil.h
+@@ -3,7 +3,10 @@
+ 
+ #pragma once
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #include <AppKit/NSScreen.h>
++#endif
+ #include <Metal/Metal.h>
+ 
+ #include <vector>
+diff --git a/Source/Core/VideoBackends/Metal/MTLUtil.mm b/Source/Core/VideoBackends/Metal/MTLUtil.mm
+index 9298c5b8ac..4b076be9f3 100644
+--- a/Source/Core/VideoBackends/Metal/MTLUtil.mm
++++ b/Source/Core/VideoBackends/Metal/MTLUtil.mm
+@@ -78,8 +78,12 @@
+   backend_info->bSupportsPartialMultisampleResolve = false;
+   backend_info->bSupportsDynamicVertexLoader = true;
+   backend_info->bSupportsVSLinePointExpand = true;
++#if TARGET_OS_OSX
+   backend_info->bSupportsHDROutput =
+       1.0 < [[NSScreen deepestScreen] maximumPotentialExtendedDynamicRangeColorComponentValue];
++#else
++  backend_info->bSupportsHDROutput = false;
++#endif
+ }
+ 
+ void Metal::Util::PopulateBackendInfoAdapters(BackendInfo* backend_info,
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 659dcf6912..62925547af 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -254,6 +254,10 @@ if(_M_X86_64)
+     VertexLoaderX64.cpp
+     VertexLoaderX64.h
+   )
++elseif(_M_ARM_64 AND IOS)
++  target_sources(videocommon PRIVATE
++    TextureDecoder_ARM64.cpp
++  )
+ elseif(_M_ARM_64)
+   target_sources(videocommon PRIVATE
+     TextureDecoder_ARM64.cpp
+diff --git a/Source/Core/VideoCommon/VertexLoaderBase.cpp b/Source/Core/VideoCommon/VertexLoaderBase.cpp
+index 98eb651796..212bc0f131 100644
+--- a/Source/Core/VideoCommon/VertexLoaderBase.cpp
++++ b/Source/Core/VideoCommon/VertexLoaderBase.cpp
+@@ -25,7 +25,7 @@
+ 
+ #ifdef _M_X86_64
+ #include "VideoCommon/VertexLoaderX64.h"
+-#elif defined(_M_ARM_64)
++#elif defined(_M_ARM_64) && !defined(NW_NO_JIT)
+ #include "VideoCommon/VertexLoaderARM64.h"
+ #endif
+ 
+@@ -246,7 +246,7 @@ std::unique_ptr<VertexLoaderBase> VertexLoaderBase::CreateVertexLoader(const TVt
+ 
+ #if defined(_M_X86_64)
+   native_loader = std::make_unique<VertexLoaderX64>(vtx_desc, vtx_attr);
+-#elif defined(_M_ARM_64)
++#elif defined(_M_ARM_64) && !defined(NW_NO_JIT)
+   native_loader = std::make_unique<VertexLoaderARM64>(vtx_desc, vtx_attr);
+ #endif
+ 

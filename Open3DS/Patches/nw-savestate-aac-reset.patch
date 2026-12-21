@@ -1,0 +1,14 @@
+diff --git a/src/audio_core/hle/hle.cpp b/src/audio_core/hle/hle.cpp
+index ba8cae2895..38e70d6312 100644
+--- a/src/audio_core/hle/hle.cpp
++++ b/src/audio_core/hle/hle.cpp
+@@ -126,6 +126,9 @@ private:
+         ar & sources;
+         ar & mixers;
+         // interrupt_handler is reregistered when loading state from DSP_DSP
++        if constexpr (Archive::is_loading::value) {
++            aac_decoder->Reset();
++        }
+     }
+     friend class boost::serialization::access;
+ };

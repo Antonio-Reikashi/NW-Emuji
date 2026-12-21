@@ -1,0 +1,16 @@
+diff --git a/src/native_kernels.inc b/src/native_kernels.inc
+index 2c69e56dd8..3323f98e13 100644
+--- a/src/native_kernels.inc
++++ b/src/native_kernels.inc
+@@ -345,6 +345,11 @@ bool Engine::run_native_kernel(uint16_t id) {
+ }
+ 
+ void Engine::nk_publish_stats() noexcept {
++    static const bool verbose=[]{
++        const char *value=std::getenv("NWVITA_OFFICIAL_VERBOSE_LOGGING");
++        return value&&value[0]=='1'&&value[1]=='\0';
++    }();
++    if(!verbose)return;
+     static std::mutex mutex;static std::array<NativeKernelStats,native_kernel_count> total{};
+     static uint64_t last_ns=0;
+     timespec now{};clock_gettime(CLOCK_MONOTONIC,&now);

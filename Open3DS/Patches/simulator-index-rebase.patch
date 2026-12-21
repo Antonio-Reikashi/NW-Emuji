@@ -1,0 +1,65 @@
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c68dab8788..16c5f44739 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2,6 +2,10 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#ifdef NW_AZAHAR_SIMULATOR_INDEX_REBASE
++#include "NWIndexRebase.h"
++#include <stdexcept>
++#endif
+ #include "common/alignment.h"
+ #include "common/literals.h"
+ #include "common/logging/log.h"
+@@ -495,7 +499,11 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+ 
+     const DrawParams params = {
+         .vertex_count = regs.pipeline.num_vertices,
++#ifdef NW_AZAHAR_SIMULATOR_INDEX_REBASE
++        .vertex_offset = 0,
++#else
+         .vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min),
++#endif
+         .binding_count = pipeline_info.state.vertex_layout.binding_count,
+         .bindings = binding_offsets,
+         .is_indexed = is_indexed,
+@@ -518,14 +526,29 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+ 
+ void RasterizerVulkan::SetupIndexArray() {
+     const bool index_u8 = regs.pipeline.index_array.format == 0;
++#ifdef NW_AZAHAR_SIMULATOR_INDEX_REBASE
++    const auto checked_size = NW3DS::RebasedIndexByteCount(regs.pipeline.num_vertices);
++    if (!checked_size || *checked_size > STREAM_BUFFER_SIZE)
++        throw std::runtime_error("Indexed Vulkan draw exceeds the simulator stream buffer");
++    const u32 index_buffer_size = *checked_size;
++    const vk::IndexType index_type = vk::IndexType::eUint32;
++#else
+     const bool native_u8 = index_u8 && instance.IsIndexTypeUint8Supported();
+     const u32 index_buffer_size = regs.pipeline.num_vertices * (native_u8 ? 1 : 2);
+     const vk::IndexType index_type = native_u8 ? vk::IndexType::eUint8EXT : vk::IndexType::eUint16;
++#endif
+ 
+     const u8* index_data =
+         memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                                   regs.pipeline.index_array.offset);
+ 
++#ifdef NW_AZAHAR_SIMULATOR_INDEX_REBASE
++    auto [index_ptr, index_offset, _] = stream_buffer.Map(index_buffer_size, 4);
++    const std::size_t count = regs.pipeline.num_vertices;
++    if (!NW3DS::RebaseIndexBytes({index_data, count * (index_u8 ? 1 : 2)}, index_u8,
++            vertex_info.vs_input_index_min, {reinterpret_cast<u32*>(index_ptr), count}))
++        throw std::runtime_error("Invalid indexed Vulkan input in simulator rebasing");
++#else
+     auto [index_ptr, index_offset, _] = stream_buffer.Map(index_buffer_size, 2);
+ 
+     if (index_u8 && !native_u8) {
+@@ -536,6 +559,7 @@ void RasterizerVulkan::SetupIndexArray() {
+     } else {
+         std::memcpy(index_ptr, index_data, index_buffer_size);
+     }
++#endif
+ 
+     stream_buffer.Commit(index_buffer_size);
+ 

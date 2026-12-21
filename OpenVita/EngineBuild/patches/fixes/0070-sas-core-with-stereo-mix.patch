@@ -1,0 +1,103 @@
+diff --git a/vita3k/modules/SceSas/SceSas.cpp b/vita3k/modules/SceSas/SceSas.cpp
+index 05b838571d..caba289e40 100644
+--- a/vita3k/modules/SceSas/SceSas.cpp
++++ b/vita3k/modules/SceSas/SceSas.cpp
+@@ -27,13 +27,11 @@ EXPORT(int, sceSasCore) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasCoreWithMix) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
+ #if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasExit) {
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index 10794e451b..5f92ea436c 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -90,7 +90,7 @@ struct Mixer {
+     }
+ 
+     template<size_t Channels>
+-    void render_channels(uint8_t *dst, const PcmBuffers &pcm) {
++    void render_channels(uint8_t *dst, const PcmBuffers &pcm, const std::array<int, 2> *input_gain = nullptr) {
+         const int ramp = std::min(grain, 256);
+         std::array<std::array<int, Channels>, 32> steps{};
+         for (size_t id = 0; id < voices.size(); ++id) {
+@@ -125,6 +125,14 @@ struct Mixer {
+                         mixed[c] = int((int64_t(mixed[c]) * gain) >> 12);
+                 }
+             }
++            if constexpr (Channels == 2) {
++                if (input_gain) {
++                    int16_t input[2];
++                    std::memcpy(input, dst + size_t(i) * sizeof(input), sizeof(input));
++                    for (size_t channel = 0; channel < 2; ++channel)
++                        mixed[channel] += (int(input[channel]) * (*input_gain)[channel]) >> 12;
++                }
++            }
+             int16_t output[Channels];
+             for (size_t c = 0; c < Channels; ++c)
+                 output[c] = int16_t(std::clamp(mixed[c], -32768, 32767));
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index ed37aa3baa..b07cf0b55a 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -74,9 +74,17 @@ EXPORT(int, sceSasSetOutputmode, int mode) {
+         return 0;
+     });
+ }
+-EXPORT(int, sceSasCore, Ptr<uint8_t> output) {
+-    return with_mixer(emuenv, [&](sas::Mixer &m) {
+-        if (!output || !is_valid_addr_len(emuenv.mem, output.address(), uint32_t(m.output_bytes())))
++namespace {
++int render_sas(EmuEnvState &env, Ptr<uint8_t> output, const std::array<int, 2> *input_gain = nullptr) {
++    return with_mixer(env, [&](sas::Mixer &m) {
++        if (input_gain) {
++            if ((*input_gain)[0] < 0 || (*input_gain)[0] > 4096 ||
++                (*input_gain)[1] < 0 || (*input_gain)[1] > 4096)
++                return sas_bad_volume;
++            if (m.output_mode != 0)
++                return sas_unsupported;
++        }
++        if (!output || !is_valid_addr_len(env.mem, output.address(), uint32_t(m.output_bytes())))
+             return sas::invalid_address;
+         sas::Mixer::PcmBuffers buffers{};
+         for (size_t id = 0; id < m.voices.size(); ++id) {
+@@ -84,15 +92,26 @@ EXPORT(int, sceSasCore, Ptr<uint8_t> output) {
+             const auto &pcm = voice.playing_pcm;
+             if (voice.started && pcm.address && pcm.samples) {
+                 const uint32_t bytes = uint32_t(pcm.samples) * sizeof(int16_t);
+-                if (!is_valid_addr_len(emuenv.mem, pcm.address, bytes))
++                if (!is_valid_addr_len(env.mem, pcm.address, bytes))
+                     return sas::invalid_address;
+-                buffers[id] = Ptr<const uint8_t>(pcm.address).get(emuenv.mem);
++                buffers[id] = Ptr<const uint8_t>(pcm.address).get(env.mem);
+             }
+         }
+-        m.render(output.get(emuenv.mem), buffers);
++        if (input_gain)
++            m.render_channels<2>(output.get(env.mem), buffers, input_gain);
++        else
++            m.render(output.get(env.mem), buffers);
+         return 0;
+     });
+ }
++}
++EXPORT(int, sceSasCore, Ptr<uint8_t> output) {
++    return render_sas(emuenv, output);
++}
++EXPORT(int, sceSasCoreWithMix, Ptr<uint8_t> output, int left, int right) {
++    const std::array<int, 2> input_gain{left, right};
++    return render_sas(emuenv, output, &input_gain);
++}
+ EXPORT(int, sceSasSetVoice, int id, Ptr<const uint8_t> data, int bytes, int loop) {
+     return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
+         if (bytes <= 0 || bytes % 16) return sas_bad_size;

@@ -1,0 +1,50 @@
+diff --git a/vita3k/modules/SceAudio/SceAudio.cpp b/vita3k/modules/SceAudio/SceAudio.cpp
+index 953d31b979..19c8c87548 100644
+--- a/vita3k/modules/SceAudio/SceAudio.cpp
++++ b/vita3k/modules/SceAudio/SceAudio.cpp
+@@ -18,6 +18,8 @@
+ #include <module/module.h>
+ 
+ #include <audio/state.h>
++#include <mem/functions.h>
++#include <vector>
+ #include <kernel/state.h>
+ #include <kernel/thread/thread_state.h>
+ #include <util/lock_and_find.h>
+@@ -188,7 +190,7 @@ EXPORT(int, sceAudioOutOpenPort, SceAudioOutPortType type, int len, int freq, Sc
+     return port_id;
+ }
+ 
+-EXPORT(int, sceAudioOutOutput, int port, const void *buf) {
++EXPORT(int, sceAudioOutOutput, int port, Ptr<const uint8_t> buf) {
+     TRACY_FUNC(sceAudioOutOutput, port, buf);
+     const AudioOutPortPtr prt = lock_and_find(port, emuenv.audio.out_ports, emuenv.audio.mutex);
+     if (!prt) {
+@@ -205,7 +207,26 @@ EXPORT(int, sceAudioOutOutput, int port, const void *buf) {
+     if (!thread)
+         return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_PORT);
+     const ThreadState::HostWait waiting(*thread);
+-    emuenv.audio.audio_output(*prt, buf);
++    if (prt->len_bytes <= 0)
++        return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_SIZE);
++    const auto count = static_cast<uint32_t>(prt->len_bytes);
++    thread_local std::vector<int16_t> pcm;
++    {
++        const std::lock_guard lock(emuenv.mem.generation_mutex);
++        if (!is_valid_addr_len(emuenv.mem, buf.address(), count))
++            return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_POINTER);
++        pcm.resize(count / sizeof(int16_t));
++        uint8_t *dest = reinterpret_cast<uint8_t *>(pcm.data());
++        size_t copied = 0;
++        while (copied < count) {
++            const Address addr = buf.address() + static_cast<Address>(copied);
++            const size_t page_left = KiB(4) - (addr % KiB(4));
++            const size_t n = std::min<size_t>(count - copied, page_left);
++            std::memcpy(dest + copied, Ptr<const uint8_t>(addr).get(emuenv.mem), n);
++            copied += n;
++        }
++    }
++    emuenv.audio.audio_output(*prt, pcm.data());
+     return prt->len;
+ }
+ 

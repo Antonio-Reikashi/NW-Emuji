@@ -1,0 +1,114 @@
+Copyright notice for the NW-Emuji files of this tree whose headers carry only a licence tag
+
+The files listed below were added to ARMSX2 for NW-Emuji. Their headers name the licence
+(SPDX-License-Identifier) but no copyright holder. The notice is kept here instead
+of in each file.
+
+    SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
+    SPDX-License-Identifier: GPL-3.0-or-later
+
+They are part of a work based on PCSX2 (Copyright 2002-2025 PCSX2 Dev Team) and ARMSX2
+(ARMSX2 contributors), both GPL-3.0-or-later; see COPYING.GPLv3 at the top of this tree.
+The same holder appears as "NW-Emuji" in pcsx2/EmujiBios and as "Nihongo Wayfinder
+contributors" in pcsx2/NWIOPIdleSkip.h.
+
+    common/AppleThreadQoS.h
+    pcsx2/EeFpuCached3.h
+    pcsx2/NWCodeGeneration.h
+    pcsx2/NWEEAdaptiveQoS.h
+    pcsx2/NWEECached3Cop1.h
+    pcsx2/NWEEcached3Cop1.inl
+    pcsx2/NWEEcached3Cop1Provider.inl
+    pcsx2/NWEEcached3Cop2.inl
+    pcsx2/NWEEcached3Mem2.inl
+    pcsx2/NWEEcop2Math.h
+    pcsx2/NWEventBatch.h
+    pcsx2/NWIOPRecords.inl
+    pcsx2/NWLateBoost.h
+    pcsx2/NWStaticVuFpu.cpp
+    pcsx2/NWStaticVuFpu.h
+    pcsx2/NWVU0Cached.inl
+    pcsx2/NWVU1ArithCounters.h
+    pcsx2/NWVU1Bookkeeping.h
+    pcsx2/NWVU1BookkeepingConfig.h
+    pcsx2/NWVU1BookkeepingData.h
+    pcsx2/NWVU1CachedArithmetic.inl
+    pcsx2/NWVU1CachedBlockEnd.h
+    pcsx2/NWVU1CachedCommands.h
+    pcsx2/NWVU1CachedCrossExact.inl
+    pcsx2/NWVU1CachedFastIndex.h
+    pcsx2/NWVU1CachedFlagSchedule2.h
+    pcsx2/NWVU1CachedPair.inl
+    pcsx2/NWVU1CachedPipeline.h
+    pcsx2/NWVU1CachedRunner.inl
+    pcsx2/NWVU1CachedScopedBlock.h
+    pcsx2/NWVU1CachedStaticFlags.h
+    pcsx2/NWVU1CachedTail.h
+    pcsx2/NWVU1CachedVIBackup.h
+    pcsx2/NWVU1CanonicalInvariants.h
+    pcsx2/NWVU1ConstMetadataReaders.h
+    pcsx2/NWVU1DiffReplay.h
+    pcsx2/NWVU1DispatchTables.h
+    pcsx2/NWVU1DispatchTables.inl
+    pcsx2/NWVU1FallbackStats.h
+    pcsx2/NWVU1Frontend.h
+    pcsx2/NWVU1FusedBranch.h
+    pcsx2/NWVU1FusedBranchStages.h
+    pcsx2/NWVU1FusedCross.inl
+    pcsx2/NWVU1FusedFdiv.h
+    pcsx2/NWVU1FusedLower.h
+    pcsx2/NWVU1FusedLower2.h
+    pcsx2/NWVU1FusedMiscLower.inl
+    pcsx2/NWVU1FusedPairs.h
+    pcsx2/NWVU1FusedPairs2.h
+    pcsx2/NWVU1FusedUarch.inl
+    pcsx2/NWVU1FusedUarchConfig.h
+    pcsx2/NWVU1FusedUarchLower.inl
+    pcsx2/NWVU1FusedUpper.inl
+    pcsx2/NWVU1IPC.h
+    pcsx2/NWVU1IntLowers.h
+    pcsx2/NWVU1KnownMask.h
+    pcsx2/NWVU1LazyTrivialStorage.h
+    pcsx2/NWVU1LegacyReasons.h
+    pcsx2/NWVU1Lower128.h
+    pcsx2/NWVU1Lower128Masked.h
+    pcsx2/NWVU1MetadataBorrow.h
+    pcsx2/NWVU1MetadataKnownTables.h
+    pcsx2/NWVU1MoveNeon.h
+    pcsx2/NWVU1OwnedContext.h
+    pcsx2/NWVU1PairFmacStalls.h
+    pcsx2/NWVU1PairShapes.h
+    pcsx2/NWVU1PublishStats.h
+    pcsx2/NWVU1RebuildStats.h
+    pcsx2/NWVU1Records.h
+    pcsx2/NWVU1RecordsConfig.h
+    pcsx2/NWVU1RecordsCover2.h
+    pcsx2/NWVU1RecordsData.h
+    pcsx2/NWVU1RecordsDecode.h
+    pcsx2/NWVU1RecordsDecode.inl
+    pcsx2/NWVU1RecordsFast.inl
+    pcsx2/NWVU1RecordsFlagLowers.h
+    pcsx2/NWVU1RecordsLayout.h
+    pcsx2/NWVU1RecordsLiveness.inl
+    pcsx2/NWVU1RecordsLiveness2.inl
+    pcsx2/NWVU1RecordsQP.h
+    pcsx2/NWVU1RecordsStats.h
+    pcsx2/NWVU1RecordsUpper.inl
+    pcsx2/NWVU1RecordsVIPlan.h
+    pcsx2/NWVU1RegisterMetadataCache.h
+    pcsx2/NWVU1ScopedWhitelist.inl
+    pcsx2/NWVU1SlowClass.h
+    pcsx2/NWVU1Upper2.h
+    pcsx2/NWVU1UpperMisc.h
+    pcsx2/NWVU1VIBackupPlan.h
+    pcsx2/NWVU1WorkloadCapture.cpp
+    pcsx2/NWVU1WorkloadCapture.h
+    pcsx2/NWVU1WriteOverlap.h
+    pcsx2/NWVUFlagCommit.h
+    pcsx2/NWVUFmacPairEnqueue.h
+    pcsx2/NWVUStaticAliasWriteFence.h
+    pcsx2/NWWorkgroup.h
+    pcsx2/decoded-block-runner.h
+    pcsx2/ps2/BiosCompanionFile.h
+    platforms/ios/Runtime/NWPowerHint.mm
+    platforms/ios/scripts/gen_hot_order.py

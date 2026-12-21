@@ -1,0 +1,245 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 77c9d754b9..34e3fcab39 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -87,6 +87,9 @@
+ #ifndef OPENVITA_CPU_OPT_DIRECT_NEON25
+ #define OPENVITA_CPU_OPT_DIRECT_NEON25 0
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_LIFT
++#define OPENVITA_CPU_OPT_DIRECT_LIFT OPENVITA_CPU_OPT_DIRECT_NEON25
++#endif
+ #ifndef OPENVITA_CPU_OPT_NK_FASTSIG
+ #define OPENVITA_CPU_OPT_NK_FASTSIG 0
+ #endif
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 4b674d4a23..28281ff9f0 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -182,6 +182,9 @@ struct DirectBuilder {
+     bool vfp(const std::string& f,const std::vector<uint32_t>& a);
+     bool arm(const std::string& f,const std::vector<uint32_t>& a);
+     bool asimd(const std::string& f,const std::vector<uint32_t>& a);
++#if OPENVITA_CPU_OPT_DIRECT_LIFT
++    bool lift(const std::string& f,const std::vector<uint32_t>& a);
++#endif
+     static unsigned logical(const std::string& op) {
+         if(op=="AND")return TH_D_AND_I;if(op=="ORR")return TH_D_ORR_I;if(op=="EOR")return TH_D_EOR_I;if(op=="BIC")return TH_D_BIC_I;
+         if(op=="ORN")return TH_D_ORN_I;if(op=="MOV")return TH_D_MOV_I;if(op=="MVN")return TH_D_MVN_I;return TH_D_COUNT;
+@@ -468,6 +471,84 @@ bool DirectBuilder::thumb32(const std::string& f,const std::vector<uint32_t>& a)
+     return false;
+ }
+ 
++#if OPENVITA_CPU_OPT_DIRECT_LIFT
++bool DirectBuilder::lift(const std::string& f,const std::vector<uint32_t>& a) {
++    const auto vreg=[](unsigned V,unsigned D)->unsigned{return 2*((D<<4)|V);};
++    if(f=="asimd_VCGT_zero"||f=="asimd_VCGE_zero"||f=="asimd_VCLE_zero"||f=="asimd_VCLT_zero") {
++        const unsigned D=a[0],sz=a[1],Vd=a[2],F=a[3],Q=a[4],M=a[5],Vm=a[6];
++        if(!F||sz!=2||(Q&&((Vd|Vm)&1)))return false;
++        const unsigned kind=f=="asimd_VCGT_zero"?0u:f=="asimd_VCGE_zero"?1u:f=="asimd_VCLE_zero"?2u:3u;
++        const unsigned d=vreg(Vd,D);
++        emit(TH_D_VCMPZF,d,0,vreg(Vm,M),Q?4:2,kind);ext(d,Q?4:2);return true;
++    }
++    if(f=="asimd_VCEQ_reg") {
++        const unsigned sz=a[1],Q=a[5];
++        if(sz==3||(Q&&((a[2]|a[3]|a[7])&1u)))return false;
++        const unsigned d=vreg(a[3],a[0]);
++        emit(TH_D_VCEQI,d,vreg(a[2],a[4]),vreg(a[7],a[6]),Q?2:1,8u<<sz);ext(d,Q?4:2);return true;
++    }
++    if(f=="asimd_VPADD") {
++        const unsigned sz=a[1],Q=a[5];
++        if(Q||sz==3)return false;
++        const unsigned d=vreg(a[3],a[0]);
++        emit(TH_D_VPADDI,d,vreg(a[2],a[4]),vreg(a[7],a[6]),0,8u<<sz);ext(d,2);return true;
++    }
++    if(f=="asimd_VPADDL") {
++        const unsigned D=a[0],sz=a[1],Vd=a[2],op=a[3],Q=a[4],M=a[5],Vm=a[6];
++        if(sz==3||(Q&&((Vd|Vm)&1)))return false;
++        const unsigned d=vreg(Vd,D);
++        emit(TH_D_VPADDL,d,Q?2:1,vreg(Vm,M),op,8u<<sz);ext(d,Q?4:2);return true;
++    }
++    if(f=="asimd_VCNT") {
++        const unsigned D=a[0],sz=a[1],Vd=a[2],Q=a[3],M=a[4],Vm=a[5];
++        if(sz!=0||(Q&&((Vd|Vm)&1)))return false;
++        const unsigned d=vreg(Vd,D);
++        emit(TH_D_VCNT,d,Q?2:1,vreg(Vm,M));ext(d,Q?4:2);return true;
++    }
++    if(f=="asimd_VMOVN") {
++        const unsigned D=a[0],sz=a[1],Vd=a[2],M=a[3],Vm=a[4];
++        if(sz==3||(Vm&1))return false;
++        const unsigned d=vreg(Vd,D);
++        emit(TH_D_VMOVN,d,0,vreg(Vm,M),0,8u<<sz);ext(d,2);return true;
++    }
++    if(f=="asimd_VMAX_float"||f=="asimd_VMIN_float") {
++        const unsigned Q=a[5];
++        if(a[1]||(Q&&((a[2]|a[3]|a[7])&1u)))return false;
++        const unsigned d=vreg(a[3],a[0]);
++        emit(TH_D_NFP_MINMAX,d,vreg(a[2],a[4]),vreg(a[7],a[6]),Q?4:2,f=="asimd_VMAX_float"?1u:0u);ext(d,Q?4:2);return true;
++    }
++    if(f=="vfp_VCVT_from_int") {
++        if(a[0]==15||a[3]||!fp_scalar_ok)return false;
++        const unsigned d=(a[2]<<1)|a[1];
++        emit(TH_D_VCVT_FI,d,0,(a[6]<<1)|a[5],a[4]?0u:1u);ext(d,1);return true;
++    }
++    if(f=="vfp_VCVT_to_u32"||f=="vfp_VCVT_to_s32") {
++        if(a[0]==15||a[3]||!fp_scalar_ok)return false;
++        const unsigned d=(a[2]<<1)|a[1];
++        emit(TH_D_VCVT_IF,d,0,(a[6]<<1)|a[5],f=="vfp_VCVT_to_s32"?1u:0u,a[4]);ext(d,1);return true;
++    }
++    if(f=="vfp_VMOV_to_i32") {
++        if(a[0]==15||a[3]>=15)return false;
++        emit(TH_D_VMOV_RS,a[3],2*((a[4]<<4)|a[2])+a[1]);return true;
++    }
++    if(f=="arm_MRC"||f=="thumb32_MRC") {
++        const bool two=f=="thumb32_MRC"&&a[0];
++        if(f=="arm_MRC"&&a[0]==15)return false;
++        const unsigned opc1=a[1],CRn=a[2],t=a[3],cp=a[4],opc2=a[5],CRm=a[6];
++        if(t==15||cp!=15||opc1!=0||CRm!=0)return false;
++        unsigned k;
++        if(CRn==13&&opc2==3)k=0;
++        else if(two)return false;
++        else if(CRn==13&&opc2==2)k=1;
++        else if(CRn==1&&opc2==0)k=2;
++        else if(CRn==3&&opc2==0)k=3;
++        else return false;
++        emit(TH_D_MRC,t,0,0,0,k);return true;
++    }
++    return false;
++}
++#endif
++
+ bool DirectBuilder::vfp(const std::string& f,const std::vector<uint32_t>& a) {
+     if(a.empty()||a[0]==15)return false;
+     const auto xreg=[](bool sz,unsigned V,unsigned D)->unsigned{return sz?2*((D<<4)|V):((V<<1)|D);};
+@@ -856,6 +937,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+         else if(e->fn.starts_with("asimd_")||e->fn.starts_with("v8_"))ok=b.asimd(e->fn,args);
+         else if(e->fn.starts_with("arm_"))ok=b.arm(e->fn,args);
+         else ok=b.thumb32(e->fn,args);
++#if OPENVITA_CPU_OPT_DIRECT_LIFT
++        if(!ok){b.ops.resize(before);ok=b.lift(e->fn,args);}
++#endif
+         if(ok)continue;
+         b.ops.resize(before);
+         IR::Block block{at};
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 50304b1158..adb2fe969b 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -884,6 +884,91 @@
+         DN();
+     }
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_LIFT
++    L_D_VCMPZF:{
++        const unsigned lanes=dop->x,k=dop->imm;uint32_t out[4],va[4];bool fast=true;
++        for(unsigned j=0;j<lanes;j++){va[j]=DE[dop->m+j];const uint32_t e_=va[j]&0x7f800000u;
++            fast=fast&&e_!=0x7f800000u&&(e_!=0||(va[j]&0x7fffffu)==0);}
++        if(fast) {
++            for(unsigned j=0;j<lanes;j++){const float v=std::bit_cast<float>(va[j]);
++                out[j]=(k==0?v>0.0f:k==1?v>=0.0f:k==2?v<=0.0f:v<0.0f)?~0u:0u;}
++        } else {
++            const uint32_t ctl=FP::FPCR{state.fpscr}.ASIMDStandardValue().Value();
++            for(unsigned j=0;j<lanes;j++){const auto r_=k<2?arm_fp(32,FPArithmetic::compare,va[j],0,ctl):arm_fp(32,FPArithmetic::compare,0,va[j],ctl);
++                const bool t_=(k==0||k==3)?r_.nzcv==0x20000000u:(r_.nzcv==0x20000000u||r_.nzcv==0x60000000u);
++                out[j]=t_?~0u:0u;state.fpscr|=r_.exceptions;}
++        }
++        for(unsigned j=0;j<lanes;j++)DE[dop->d+j]=out[j];DN();
++    }
++    L_D_VCEQI:{
++        const unsigned es=dop->imm;const uint64_t ones=(1ull<<es)-1;uint64_t out[2];
++        for(unsigned j=0;j<dop->x;j++){const uint64_t nv=D_Q(dop->n+2*j),mv=D_Q(dop->m+2*j);uint64_t r=0;
++            for(unsigned l=0;l<64;l+=es)if(((nv>>l)&ones)==((mv>>l)&ones))r|=ones<<l;out[j]=r;}
++        for(unsigned j=0;j<dop->x;j++)D_SETQ(dop->d+2*j,out[j]);DN();
++    }
++    L_D_VPADDI:{
++        const unsigned es=dop->imm;const uint64_t ones=(1ull<<es)-1;const uint64_t nv=D_Q(dop->n),mv=D_Q(dop->m);uint64_t r=0;
++        const unsigned half=32/es;
++        for(unsigned i=0;i<half;i++){
++            r|=((((nv>>(2*i*es))&ones)+((nv>>((2*i+1)*es))&ones))&ones)<<(i*es);
++            r|=((((mv>>(2*i*es))&ones)+((mv>>((2*i+1)*es))&ones))&ones)<<((i+half)*es);
++        }
++        D_SETQ(dop->d,r);DN();
++    }
++    L_D_VPADDL:{
++        const unsigned es=dop->imm;const uint64_t ones=(1ull<<es)-1,wide=es==32?~0ull:((1ull<<(2*es))-1);uint64_t out[2];
++        for(unsigned j=0;j<dop->n;j++){const uint64_t mv=D_Q(dop->m+2*j);uint64_t r=0;
++            for(unsigned l=0;l<64;l+=2*es){uint64_t lo=(mv>>l)&ones,hi=(mv>>(l+es))&ones;
++                if(!dop->x){const unsigned sh=64-es;lo=uint64_t(int64_t(lo<<sh)>>sh);hi=uint64_t(int64_t(hi<<sh)>>sh);}
++                r|=((lo+hi)&wide)<<l;}
++            out[j]=r;}
++        for(unsigned j=0;j<dop->n;j++)D_SETQ(dop->d+2*j,out[j]);DN();
++    }
++    L_D_VCNT:{
++        uint64_t out[2];
++        for(unsigned j=0;j<dop->n;j++){const uint64_t mv=D_Q(dop->m+2*j);uint64_t r=0;
++            for(unsigned l=0;l<64;l+=8)r|=uint64_t(__builtin_popcountll((mv>>l)&0xffu))<<l;out[j]=r;}
++        for(unsigned j=0;j<dop->n;j++)D_SETQ(dop->d+2*j,out[j]);DN();
++    }
++    L_D_VMOVN:{
++        const unsigned es=dop->imm;const uint64_t ones=(1ull<<es)-1;const uint64_t lo=D_Q(dop->m),hi=D_Q(dop->m+2);uint64_t r=0;
++        const unsigned per=64/(2*es);
++        for(unsigned i=0;i<per;i++){r|=((lo>>(2*es*i))&ones)<<(es*i);r|=((hi>>(2*es*i))&ones)<<(es*(i+per));}
++        D_SETQ(dop->d,r);DN();
++    }
++    L_D_NFP_MINMAX:{
++        const FP::FPCR ctl_=FP::FPCR{state.fpscr}.ASIMDStandardValue();FP::FPSR fpsr_{state.fpscr};uint32_t out[4];
++        for(unsigned j=0;j<dop->x;j++)out[j]=vector_minmax32(DE[dop->n+j],DE[dop->m+j],dop->imm!=0,ctl_,fpsr_);
++        for(unsigned j=0;j<dop->x;j++)DE[dop->d+j]=out[j];
++        state.fpscr|=fpsr_.Value()&0x9fu;DN();
++    }
++    L_D_VCVT_FI:{
++        const uint32_t v=DE[dop->m];const bool u=dop->x!=0;
++        if(u?v<=0x1000000u:(int32_t(v)>=-0x1000000&&int32_t(v)<=0x1000000)) {
++            DE[dop->d]=std::bit_cast<uint32_t>(u?float(v):float(int32_t(v)));DN();
++        }
++        const auto r_=arm_fixed_to_float(32,32,u,v,0,(state.fpscr>>22)&3u);
++        DE[dop->d]=uint32_t(r_.bits);state.fpscr|=r_.exceptions&0x9fu;DN();
++    }
++    L_D_VCVT_IF:{
++        const uint32_t v=DE[dop->m];
++        if(dop->imm) {
++            const uint32_t e_=(v>>23)&0xffu;
++            if(e_>=127&&(dop->x?e_<=157:(e_<=158&&!(v>>31)))) {
++                const uint32_t dropped=e_<150?v&((1u<<(150-e_))-1u):0u;
++                const float f_=std::bit_cast<float>(v);
++                DE[dop->d]=dop->x?uint32_t(int32_t(f_)):uint32_t(f_);
++                if(dropped)state.fpscr|=0x10u;
++                DN();
++            }
++        }
++        const FP::FPCR c_{state.fpscr};FP::FPSR s_{state.fpscr};
++        const FP::RoundingMode rm_=dop->imm?FP::RoundingMode::TowardsZero:FP::RoundingMode((state.fpscr>>22)&3u);
++        const uint64_t r_=dop->x?FP::FPToFixed<uint32_t>(32,v,0,false,c_,rm_,s_):scalar_fp_to_unsigned<uint32_t>(32,v,0,c_,rm_,s_);
++        DE[dop->d]=uint32_t(r_);state.fpscr|=s_.Value()&0x9fu;DN();
++    }
++    L_D_MRC:DR[dop->d]=state.cp15[dop->imm];DN();
++#endif
+ #undef D_Q
+ #undef D_SETQ
+ 
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index b131d0a627..70352d8049 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -11,6 +11,12 @@
+ #else
+ #define TH_DX_NEON25
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_LIFT
++#define TH_DX_LIFT X(D_VCMPZF) X(D_VCEQI) X(D_VPADDI) X(D_VPADDL) X(D_VCNT) X(D_VMOVN) X(D_NFP_MINMAX) \
++    X(D_VCVT_FI) X(D_VCVT_IF) X(D_MRC)
++#else
++#define TH_DX_LIFT
++#endif
+ #define TH_DIRECT_HANDLERS \
+     X(D_END) X(D_END_LINK) X(D_SEAM) X(D_SEAM_LINK) X(D_ISLAND) X(D_ISLAND_RET) X(D_MOVT) \
+     TH_DXL(AND) TH_DXL(ORR) TH_DXL(EOR) TH_DXL(BIC) TH_DXL(ORN) TH_DXL(MOV) TH_DXL(MVN) \
+@@ -30,7 +36,7 @@
+     X(D_NFP_ADD) X(D_NFP_SUB) X(D_NFP_MUL) X(D_NFP_MLA) X(D_NFP_MLS) X(D_NFPS_MUL) X(D_NFPS_MLA) X(D_NFPS_MLS) \
+     X(D_VCONST) X(D_VDUPS) X(D_VEXT) X(D_VSRI) X(D_VSLI) X(D_VTRN) X(D_VMOV_DRR) X(D_VMOV_RRD) \
+     X(D_VAND) X(D_VORR) X(D_VEOR) X(D_VBIC) X(D_VORN) X(D_VBSL) X(D_VBIT) X(D_VBIF) \
+-    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25
++    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT
+ inline uint32_t d_shift(uint32_t v,unsigned type,unsigned amount,uint32_t carry_in,uint32_t& carry_out) {
+     switch(type) {
+     case 0:

@@ -1,0 +1,18 @@
+diff --git a/src/native_kernels.inc b/src/native_kernels.inc
+index a5c0e5c185..2c69e56dd8 100644
+--- a/src/native_kernels.inc
++++ b/src/native_kernels.inc
+@@ -203,6 +203,13 @@ bool Engine::nk_readable(uint32_t address,uint32_t length) const noexcept {
+ bool Engine::nk_writable(uint32_t address,uint32_t length) const noexcept {
+     if(!nk_readable(address,length))return false;
+     const uint64_t end=uint64_t(address)+length;
++#if OPENVITA_CPU_OPT_INLINE_INVALIDATE && OPENVITA_CPU_OPT_CODE_PAGE_INDEX
++    if(length&&!store_code_exact) {
++        bool clear=true;
++        for(uint64_t c=address>>16;c<=((end-1)>>16)&&clear;c++)clear=!((store_code_chunks[c>>6]>>(c&63u))&1u);
++        if(clear)return true;
++    }
++#endif
+     for(uint64_t a=address;a<end;a=(a|7u)+1)
+         if(store_may_hit_code(uint32_t(a),size_t(std::min<uint64_t>(end,(a|7u)+1)-a)))return false;
+     return true;

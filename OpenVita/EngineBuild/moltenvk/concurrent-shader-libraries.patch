@@ -1,0 +1,150 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index f46595e..286f03f 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2539,10 +2539,31 @@ static void addCommonImplicitBuffersToShaderConfig(SPIRVToMSLConversionConfigura
+ 													 uint64_t startTime) {
+ 	if (_isExternallySynchronized) {
+ 		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime);
+-	} else {
++	}
++
++	MVKShaderModuleKey smKey = shaderModule->getKey();
++	{
+ 		lock_guard<mutex> lock(_shaderCacheLock);
+-		return getShaderLibraryImpl(pContext, shaderModule, pipeline, pShaderFeedback, startTime);
++		MVKShaderLibrary* shLib = getShaderLibraryCache(smKey)->findShaderLibrary(pContext, pShaderFeedback, startTime);
++		if (shLib) {
++			if (pShaderFeedback) { mvkEnableFlags(pShaderFeedback->flags, VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT); }
++			return shLib;
++		}
+ 	}
++	if (pipeline->shouldFailOnPipelineCompileRequired()) { return nullptr; }
++
++	SPIRVToMSLConversionResult conversionResult;
++	if ( !shaderModule->convert(pContext, conversionResult) ) { return nullptr; }
++
++	lock_guard<mutex> lock(_shaderCacheLock);
++	MVKShaderLibraryCache* slCache = getShaderLibraryCache(smKey);
++	MVKShaderLibrary* shLib = slCache->findShaderLibrary(pContext);
++	if ( !shLib ) {
++		shLib = slCache->addShaderLibrary(pContext, conversionResult);
++		markDirty();
++	}
++	if (pShaderFeedback) { pShaderFeedback->duration += mvkGetElapsedNanoseconds(startTime); }
++	return shLib;
+ }
+ 
+ MVKShaderLibrary* MVKPipelineCache::getShaderLibraryImpl(SPIRVToMSLConversionConfiguration* pContext,
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+index c76c3d1..91f1cf3 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+@@ -148,10 +148,13 @@ protected:
+ 						const std::vector<std::pair<uint32_t, MVKShaderMacroValue> >* specializationMacroDef = nullptr);
+ 	void compressMSL(const std::string& msl);
+ 	void decompressMSL(std::string& msl);
++	id<MTLLibrary> getCompiledMTLLibrary();
+ 	MVKCompressor<std::string>& getCompressedMSL() { return _compressedMSL; }
+ 
+ 	MVKVulkanAPIDeviceObject* _owner;
+-	id<MTLLibrary> _mtlLibrary;
++	id<MTLLibrary> _mtlLibrary = nil;
++	mutable std::mutex _compileLock;
++	bool _isCompiled = false;
+ 	MVKCompressor<std::string> _compressedMSL;
+ 	mvk::SPIRVToMSLConversionResultInfo _shaderConversionResultInfo;
+ 
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+index a75dfb6..00480db 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -73,9 +73,9 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 												VkPipelineCreationFeedback* pShaderFeedback,
+ 												MVKShaderModule* shaderModule) {
+ 
+-	if ( !_mtlLibrary ) { return MVKMTLFunctionNull; }
+-
+-	id<MTLLibrary> lib = _mtlLibrary;
++	unique_lock<mutex> compileLock(_compileLock);
++	id<MTLLibrary> lib = getCompiledMTLLibrary();
++	if ( !lib ) { return MVKMTLFunctionNull; }
+ 
+ 	// If specialization happens on constants mapped to macro, find or compile a library variant
+ 	// with proper macro definition instead of the "generic" library
+@@ -108,6 +108,7 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 			}
+ 		}
+ 	}
++	compileLock.unlock();
+ 
+ 
+ 	@synchronized (getMTLDevice()) {
+@@ -207,7 +208,6 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 
+ 	_shaderConversionResultInfo = conversionResult.resultInfo;
+ 	compressMSL(conversionResult.msl);
+-	compileLibrary(conversionResult.msl);
+ }
+ 
+ MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,
+@@ -220,9 +220,22 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+ 
+ 	_shaderConversionResultInfo = resultInfo;
+ 	_compressedMSL = compressedMSL;
+-	string msl;
+-	decompressMSL(msl);
+-	compileLibrary(msl, specializationMacroDef);
++	if (specializationMacroDef) {
++		string msl;
++		decompressMSL(msl);
++		compileLibrary(msl, specializationMacroDef);
++		_isCompiled = true;
++	}
++}
++
++id<MTLLibrary> MVKShaderLibrary::getCompiledMTLLibrary() {
++	if ( !_isCompiled ) {
++		string msl;
++		decompressMSL(msl);
++		compileLibrary(msl);
++		_isCompiled = true;
++	}
++	return _mtlLibrary;
+ }
+ 
+ void MVKShaderLibrary::compileLibrary(const string& msl,
+@@ -265,24 +278,31 @@ static uint32_t getWorkgroupDimensionSize(const SPIRVWorkgroupSizeDimension& wgD
+         [shdrData release];
+     }
+ 	addPerformanceInterval(getPerformanceStats().shaderCompilation.mslLoad, startTime);
++	_isCompiled = true;
+ }
+ 
+ MVKShaderLibrary::MVKShaderLibrary(const MVKShaderLibrary& other) :
+ 	MVKBaseDeviceObject(other._device),
+ 	_owner(other._owner),
+-	_maySpecializeWithMacro(other._maySpecializeWithMacro),
+-	_specializationVariants(other._specializationVariants) {
++	_maySpecializeWithMacro(other._maySpecializeWithMacro) {
+ 
++	lock_guard<mutex> lock(other._compileLock);
++	_specializationVariants = other._specializationVariants;
+ 	_mtlLibrary = [other._mtlLibrary retain];
++	_isCompiled = other._isCompiled;
+ 	_shaderConversionResultInfo = other._shaderConversionResultInfo;
+ 	_compressedMSL = other._compressedMSL;
+ }
+ 
+ MVKShaderLibrary& MVKShaderLibrary::operator=(const MVKShaderLibrary& other) {
++	if (this == &other) { return *this; }
++	lock_guard<mutex> otherLock(other._compileLock);
++	lock_guard<mutex> lock(_compileLock);
+ 	if (_mtlLibrary != other._mtlLibrary) {
+ 		[_mtlLibrary release];
+ 		_mtlLibrary = [other._mtlLibrary retain];
+ 	}
++	_isCompiled = other._isCompiled;
+ 	_owner = other._owner;
+ 	_shaderConversionResultInfo = other._shaderConversionResultInfo;
+ 	_compressedMSL = other._compressedMSL;

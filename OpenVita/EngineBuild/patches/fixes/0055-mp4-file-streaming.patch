@@ -1,0 +1,1115 @@
+diff --git a/vita3k/modules/SceMp4/SceMp4.cpp b/vita3k/modules/SceMp4/SceMp4.cpp
+index 720ed29a7e..935e4be091 100644
+--- a/vita3k/modules/SceMp4/SceMp4.cpp
++++ b/vita3k/modules/SceMp4/SceMp4.cpp
+@@ -72,3 +72,7 @@ EXPORT(int, sceMp4StartFileStreaming) {
+ EXPORT(int, sceMp4TimeToPTS) {
+     return UNIMPLEMENTED();
+ }
++
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "title_mp4.inc"
++#endif
+diff --git a/vita3k/modules/SceMp4/access_units.h b/vita3k/modules/SceMp4/access_units.h
+new file mode 100644
+index 0000000000..67f5b8c2df
+--- /dev/null
++++ b/vita3k/modules/SceMp4/access_units.h
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "packet_reader.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <span>
++#include <vector>
++
++class Mp4AvcUnits {
++    unsigned length_size = 0;
++    bool needs_config = true;
++    std::vector<uint8_t> header;
++
++    static bool parameters(std::span<const uint8_t> &src, unsigned count, std::vector<uint8_t> &out) {
++        while (count--) {
++            if (src.size() < 2) return false;
++            const size_t size = (uint32_t(src[0]) << 8) | src[1];
++            src = src.subspan(2);
++            if (!size || size > src.size()) return false;
++            if (!out.empty()) out.push_back(0);
++            out.insert(out.end(), {0, 0, 1});
++            out.insert(out.end(), src.begin(), src.begin() + size);
++            src = src.subspan(size);
++        }
++        return true;
++    }
++
++public:
++    uint64_t capacity_for(uint32_t sample_bytes) const {
++        if (!length_size) return 0;
++        return uint64_t(sample_bytes) + uint64_t(4 - length_size) *
++            (sample_bytes / (length_size + 1)) + header.size();
++    }
++
++    bool configure(std::span<const uint8_t> bytes) {
++        header.clear();
++        length_size = 0;
++        needs_config = true;
++        if (bytes.size() < 7 || bytes[0] != 1) return false;
++        const unsigned width = (bytes[4] & 3) + 1;
++        if (width == 3) return false;
++        const unsigned sps = bytes[5] & 31;
++        bytes = bytes.subspan(6);
++        std::vector<uint8_t> config;
++        if (!sps || !parameters(bytes, sps, config) || bytes.empty()) return false;
++        unsigned pps = bytes.front();
++        bytes = bytes.subspan(1);
++        if (!pps || !parameters(bytes, pps, config)) return false;
++        header.swap(config);
++        length_size = width;
++        return true;
++    }
++
++    bool convert(std::span<const uint8_t> src, bool sync, std::vector<uint8_t> &out) {
++        out.clear();
++        if (!length_size || src.empty()) return false;
++        if (sync && needs_config) out.insert(out.end(), header.begin(), header.end());
++        while (!src.empty()) {
++            if (src.size() < length_size) { out.clear(); return false; }
++            uint32_t size = 0;
++            for (unsigned i = 0; i < length_size; ++i) size = (size << 8) | src[i];
++            src = src.subspan(length_size);
++            if (!size || size > src.size()) { out.clear(); return false; }
++            out.insert(out.end(), {0, 0, 0, 1});
++            out.insert(out.end(), src.begin(), src.begin() + size);
++            src = src.subspan(size);
++        }
++        if (sync) needs_config = false;
++        return true;
++    }
++};
++
++struct Mp4AccessUnit {
++    std::vector<uint8_t> bytes;
++    int64_t pts, dts, duration;
++    int stream;
++    bool sync;
++};
++
++class Mp4AccessUnitReader {
++    Mp4TrackReader file;
++    AVPacket *packet = nullptr;
++    std::vector<int64_t> origins;
++    std::vector<Mp4AvcUnits> avc;
++    bool ready = false;
++
++public:
++    Mp4AccessUnitReader() : packet(av_packet_alloc()) {}
++    ~Mp4AccessUnitReader() { av_packet_free(&packet); }
++    template <class Input>
++    int open(Input &&input) {
++        ready = false;
++        origins.clear();
++        avc.clear();
++        if (!packet) return AVERROR(ENOMEM);
++        int rc = file.open(std::forward<Input>(input));
++        if (rc < 0) return rc;
++        for (int i = 0; const AVStream *stream = file.stream(i); ++i) {
++            origins.push_back(AV_NOPTS_VALUE);
++            avc.emplace_back();
++            const auto &p = *stream->codecpar;
++            if (p.codec_id == AV_CODEC_ID_H264 &&
++                (!p.extradata || p.extradata_size <= 0 ||
++                 !avc.back().configure({p.extradata, size_t(p.extradata_size)})))
++                return AVERROR_INVALIDDATA;
++        }
++        ready = !origins.empty();
++        return ready ? 0 : AVERROR_STREAM_NOT_FOUND;
++    }
++    const AVStream *stream(int track) const { return file.stream(track); }
++    uint32_t indexed_capacity(int track) const {
++        const auto *s = stream(track);
++        if (!s || track < 0 || static_cast<size_t>(track) >= avc.size()) return 0;
++        const int count = avformat_index_get_entries_count(s);
++        if (count <= 0 || count != s->nb_frames) return 0;
++        uint32_t largest = 0;
++        for (int i = 0; i < count; ++i) {
++            const auto *entry = avformat_index_get_entry(const_cast<AVStream *>(s), i);
++            if (!entry || entry->size <= 0) return 0;
++            largest = std::max(largest, static_cast<uint32_t>(entry->size));
++        }
++        uint64_t bound = largest;
++        if (s->codecpar->codec_id == AV_CODEC_ID_H264) bound = avc[track].capacity_for(largest);
++        return bound <= UINT32_MAX ? static_cast<uint32_t>(bound) : 0;
++    }
++    int next(Mp4AccessUnit &unit) {
++        unit.bytes.clear();
++        if (!ready) return AVERROR(EINVAL);
++        int rc = file.next(packet);
++        if (rc < 0) return rc;
++        int idx = packet->stream_index;
++        const AVStream *stream = file.stream(idx);
++        if (!stream || static_cast<size_t>(idx) >= origins.size() ||
++            packet->dts == AV_NOPTS_VALUE || packet->pts == AV_NOPTS_VALUE) return AVERROR_INVALIDDATA;
++        const auto ticks = [&](int64_t n, int64_t &result) {
++            const auto time = static_cast<float>(n * (90000.0 * stream->time_base.num / stream->time_base.den));
++            if (!std::isfinite(time) || time >= 0x1p63f || time < -0x1p63f) return false;
++            result = static_cast<int64_t>(time);
++            return true;
++        };
++        if (origins[idx] == AV_NOPTS_VALUE) origins[idx] = packet->dts;
++        int64_t elapsed, composition;
++        if (__builtin_sub_overflow(packet->dts, origins[idx], &elapsed) ||
++            __builtin_sub_overflow(packet->pts, packet->dts, &composition) ||
++            !ticks(elapsed, unit.dts) || !ticks(composition, composition) ||
++            __builtin_add_overflow(unit.dts, composition, &unit.pts) ||
++            !ticks(packet->duration, unit.duration)) return AVERROR_INVALIDDATA;
++        unit.stream = idx;
++        unit.sync = (packet->flags & AV_PKT_FLAG_KEY) != 0;
++        if (!packet->data || packet->size <= 0) return AVERROR_INVALIDDATA;
++        std::span<const uint8_t> data(packet->data, static_cast<size_t>(packet->size));
++        switch (stream->codecpar->codec_id) {
++        case AV_CODEC_ID_AAC:
++            unit.bytes.assign(data.begin(), data.end());
++            return 0;
++        case AV_CODEC_ID_H264:
++            return avc[idx].convert(data, unit.sync, unit.bytes) ? 0 : AVERROR_INVALIDDATA;
++        default:
++            return AVERROR_DECODER_NOT_FOUND;
++        }
++    }
++};
+diff --git a/vita3k/modules/SceMp4/guest_avio.h b/vita3k/modules/SceMp4/guest_avio.h
+new file mode 100644
+index 0000000000..39d4311828
+--- /dev/null
++++ b/vita3k/modules/SceMp4/guest_avio.h
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++extern "C" {
++#include <libavformat/avio.h>
++#include <libavutil/error.h>
++#include <libavutil/mem.h>
++}
++
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <utility>
++
++class Mp4SeekableInput {
++public:
++    virtual ~Mp4SeekableInput() = default;
++    virtual int read(uint8_t *destination, int count) = 0;
++    virtual int64_t seek(int64_t offset, int whence) = 0;
++    virtual int64_t size() = 0;
++};
++
++class Mp4GuestAvio {
++public:
++    Mp4GuestAvio() = default;
++    Mp4GuestAvio(const Mp4GuestAvio &) = delete;
++    Mp4GuestAvio &operator=(const Mp4GuestAvio &) = delete;
++    ~Mp4GuestAvio() { reset(); }
++
++    int open(std::unique_ptr<Mp4SeekableInput> input) {
++        reset();
++        if (!input)
++            return AVERROR(EINVAL);
++        constexpr int buffer_size = 32 * 1024;
++        auto *buffer = static_cast<uint8_t *>(av_malloc(buffer_size));
++        if (!buffer)
++            return AVERROR(ENOMEM);
++        context_ = avio_alloc_context(buffer, buffer_size, 0, input.get(), read_packet, nullptr, seek_packet);
++        if (!context_) {
++            av_free(buffer);
++            return AVERROR(ENOMEM);
++        }
++        input_ = std::move(input);
++        context_->seekable = AVIO_SEEKABLE_NORMAL;
++        return 0;
++    }
++
++    AVIOContext *get() const { return context_; }
++
++    void reset() {
++        if (context_) {
++            av_freep(&context_->buffer);
++            avio_context_free(&context_);
++        }
++        input_.reset();
++    }
++
++private:
++    static int read_packet(void *opaque, uint8_t *destination, int count) {
++        if (!destination || count <= 0)
++            return AVERROR(EINVAL);
++        const int read = static_cast<Mp4SeekableInput *>(opaque)->read(destination, count);
++        if (read > count)
++            return AVERROR(EIO);
++        return read == 0 ? AVERROR_EOF : read;
++    }
++
++    static int64_t seek_packet(void *opaque, int64_t offset, int whence) {
++        auto &input = *static_cast<Mp4SeekableInput *>(opaque);
++        whence &= ~AVSEEK_FORCE;
++        if (whence == AVSEEK_SIZE)
++            return input.size();
++        if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
++            return AVERROR(EINVAL);
++        return input.seek(offset, whence);
++    }
++
++    AVIOContext *context_ = nullptr;
++    std::unique_ptr<Mp4SeekableInput> input_;
++};
+diff --git a/vita3k/modules/SceMp4/guest_descriptor.h b/vita3k/modules/SceMp4/guest_descriptor.h
+new file mode 100644
+index 0000000000..e07cf3b71b
+--- /dev/null
++++ b/vita3k/modules/SceMp4/guest_descriptor.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "access_units.h"
++#include <algorithm>
++
++namespace mp4_guest {
++using Descriptor = std::span<uint32_t, 12>;
++
++inline bool describe(Descriptor words, uint32_t address, uint32_t capacity, const Mp4AccessUnit &unit) {
++    if (!address || unit.bytes.empty() || unit.bytes.size() > capacity || unit.stream < 0) return false;
++    const auto write_pair = [&](size_t offset, int64_t value) {
++        const auto bits = static_cast<uint64_t>(value);
++        words[offset] = static_cast<uint32_t>(bits);
++        words[offset + 1] = static_cast<uint32_t>(bits >> 32);
++    };
++    words[0] = address;
++    words[1] = capacity;
++    words[2] = static_cast<uint32_t>(unit.bytes.size());
++    words[3] = 0;
++    write_pair(4, unit.pts);
++    write_pair(6, unit.dts);
++    write_pair(8, unit.duration);
++    words[10] = unit.sync;
++    words[11] = static_cast<uint32_t>(unit.stream);
++    return true;
++}
++
++inline bool clear_released(Descriptor words, uint32_t owned_address) {
++    if (!owned_address || words[0] != owned_address) return false;
++    std::fill_n(words.begin(), 4, 0u);
++    return true;
++}
++}
+diff --git a/vita3k/modules/SceMp4/movie_time.h b/vita3k/modules/SceMp4/movie_time.h
+new file mode 100644
+index 0000000000..8383a2d0a3
+--- /dev/null
++++ b/vita3k/modules/SceMp4/movie_time.h
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "guest_avio.h"
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++
++inline bool mp4_movie_duration(Mp4SeekableInput &source, uint64_t &ticks) {
++    auto read_at = [&](int64_t pos, uint8_t *dst, int length) {
++        if (source.seek(pos, SEEK_SET) != pos) return false;
++        while (length > 0) {
++            const int n = source.read(dst, length);
++            if (n <= 0 || n > length) return false;
++            dst += n;
++            length -= n;
++        }
++        return true;
++    };
++    const auto be = [](const uint8_t *bytes, unsigned count) {
++        uint64_t result = 0;
++        for (unsigned i = 0; i < count; ++i) result = (result << 8) | bytes[i];
++        return result;
++    };
++    int64_t cursor = 0, end = source.size();
++    unsigned depth = 0;
++    for (unsigned boxes = 0; boxes < 65536 && cursor >= 0 && end - cursor >= 8; ++boxes) {
++        std::array<uint8_t, 32> data{};
++        if (!read_at(cursor, data.data(), 8)) return false;
++        uint64_t size = be(data.data(), 4);
++        int header = 8;
++        if (size == 1) {
++            if (end - cursor < 16 || !read_at(cursor + 8, data.data() + 8, 8)) return false;
++            size = be(data.data() + 8, 8);
++            header = 16;
++        } else if (!size) size = end - cursor;
++        if (size < static_cast<unsigned>(header) || size > static_cast<uint64_t>(end - cursor)) return false;
++        auto body = cursor + header;
++        if (!depth && std::memcmp(data.data() + 4, "moov", 4) == 0) {
++            end = cursor + static_cast<int64_t>(size);
++            cursor = body;
++            ++depth;
++            continue;
++        }
++        if (depth && std::memcmp(data.data() + 4, "mvhd", 4) == 0) {
++            if (size - header < 20 || !read_at(body, data.data(), 20)) return false;
++            unsigned rate_offset = 12, duration_bytes = 4;
++            if (data[0] == 1) {
++                if (size - header < 32 || !read_at(body, data.data(), 32)) return false;
++                rate_offset = 20;
++                duration_bytes = 8;
++            } else if (data[0] != 0) return false;
++            uint64_t rate = be(data.data() + rate_offset, 4);
++            uint64_t duration = be(data.data() + rate_offset + 4, duration_bytes);
++            if (!rate || duration > std::numeric_limits<uint64_t>::max() / 10000) return false;
++            ticks = duration * 10000 / rate;
++            return source.seek(0, SEEK_SET) == 0;
++        }
++        cursor += static_cast<int64_t>(size);
++    }
++    return false;
++}
+diff --git a/vita3k/modules/SceMp4/packet_reader.h b/vita3k/modules/SceMp4/packet_reader.h
+new file mode 100644
+index 0000000000..c229f9b5a6
+--- /dev/null
++++ b/vita3k/modules/SceMp4/packet_reader.h
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <cerrno>
++#include <filesystem>
++#include "guest_avio.h"
++extern "C" {
++#include <libavformat/avformat.h>
++}
++
++class Mp4TrackReader {
++    AVFormatContext *format = nullptr;
++    Mp4GuestAvio guest;
++    int index = -1;
++
++    int open_format(const char *url, int track) {
++        auto *demuxer = av_find_input_format("mov");
++        if (!demuxer) return AVERROR_DEMUXER_NOT_FOUND;
++        AVDictionary *options = nullptr;
++        av_dict_set(&options, "protocol_whitelist", url ? "file" : "", 0);
++        av_dict_set(&options, "enable_drefs", "0", 0);
++        int rc = avformat_open_input(&format, url, demuxer, &options);
++        av_dict_free(&options);
++        if (rc >= 0) rc = avformat_find_stream_info(format, nullptr);
++        if (rc >= 0 && track >= 0 && static_cast<unsigned>(track) >= format->nb_streams)
++            rc = AVERROR_STREAM_NOT_FOUND;
++        if (rc < 0) {
++            close();
++            return rc;
++        }
++        index = track;
++        return 0;
++    }
++
++public:
++    Mp4TrackReader() = default;
++    Mp4TrackReader(const Mp4TrackReader &) = delete;
++    Mp4TrackReader &operator=(const Mp4TrackReader &) = delete;
++    ~Mp4TrackReader() { close(); }
++    void close() {
++        avformat_close_input(&format);
++        guest.reset();
++        index = -1;
++    }
++
++    int open(const std::filesystem::path &local, int track = -1) {
++        close();
++        if (track < -1 || !local.is_absolute()) return AVERROR(EINVAL);
++        return open_format(local.c_str(), track);
++    }
++    int open(std::unique_ptr<Mp4SeekableInput> input, int track = -1) {
++        close();
++        if (track < -1) return AVERROR(EINVAL);
++        int rc = guest.open(std::move(input));
++        if (rc < 0) return rc;
++        format = avformat_alloc_context();
++        if (!format) { close(); return AVERROR(ENOMEM); }
++        format->pb = guest.get();
++        format->flags |= AVFMT_FLAG_CUSTOM_IO;
++        return open_format(nullptr, track);
++    }
++    const AVStream *stream(int track) const {
++        return format && track >= 0 && static_cast<unsigned>(track) < format->nb_streams
++            ? format->streams[track] : nullptr;
++    }
++    const AVStream *stream() const { return stream(index); }
++
++    int next(AVPacket *out) {
++        if (!out) return AVERROR(EINVAL);
++        av_packet_unref(out);
++        if (!format) return AVERROR(EINVAL);
++        int rc;
++        while ((rc = av_read_frame(format, out)) >= 0) {
++            if (index < 0 || out->stream_index == index) return 0;
++            av_packet_unref(out);
++        }
++        return rc;
++    }
++
++    int seek(int64_t pts) {
++        return format && index >= 0 ? av_seek_frame(format, index, pts, AVSEEK_FLAG_BACKWARD) : AVERROR(EINVAL);
++    }
++};
+diff --git a/vita3k/modules/SceMp4/title_mp4.h b/vita3k/modules/SceMp4/title_mp4.h
+new file mode 100644
+index 0000000000..73b2d67e64
+--- /dev/null
++++ b/vita3k/modules/SceMp4/title_mp4.h
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <cpu/common.h>
++#include <optional>
++struct EmuEnvState;
++struct CPUState;
++namespace title_mp4 {
++bool supports(EmuEnvState &env);
++void activate(EmuEnvState &env);
++std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid);
++}
+diff --git a/vita3k/modules/SceMp4/title_mp4.inc b/vita3k/modules/SceMp4/title_mp4.inc
+new file mode 100644
+index 0000000000..616549930e
+--- /dev/null
++++ b/vita3k/modules/SceMp4/title_mp4.inc
+@@ -0,0 +1,312 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "title_mp4.h"
++#include "guest_descriptor.h"
++#include "movie_time.h"
++#include "track_descriptor.h"
++#include "track_read_span.h"
++#include <cpu/state.h>
++#include <emuenv/state.h>
++#include <io/functions.h>
++#include <io/io.h>
++#include <kernel/state.h>
++#include <map>
++#include <mem/functions.h>
++#include <mutex>
++#include <util/log.h>
++
++namespace title_mp4 {
++namespace {
++constexpr uint32_t open_file_nid = 0x05474af0, close_file_nid = 0x920623c8, start_nid = 0x30e49e4d,
++                   describe_nid = 0xd5b26179, enable_nid = 0x609e57ad, reset_nid = 0x40351e1a,
++                   next_nid = 0x20a01112, data_nid = 0xd092a066, release_nid = 0x7b4832fe;
++constexpr uint32_t unsupported = SCE_ERROR_ERRNO_ENOSYS;
++constexpr auto label = "SceMp4 HLE";
++
++class GuestFile final : public Mp4SeekableInput {
++    std::shared_ptr<FileStats> file;
++
++public:
++    explicit GuestFile(std::shared_ptr<FileStats> file)
++        : file(std::move(file)) {}
++
++    static std::unique_ptr<GuestFile> open(EmuEnvState &env, const std::string &path) {
++        const auto fd = open_file(env.io, path.c_str(), SCE_O_RDONLY, env.vita_fs_path, label);
++        if (fd < 0)
++            return {};
++        const std::lock_guard lock(env.io.fd_mutex);
++        auto node = env.io.std_files.extract(fd);
++        return node.empty() ? nullptr : std::make_unique<GuestFile>(std::move(node.mapped()));
++    }
++    int read(uint8_t *dst, int count) override {
++        const auto n = file->read(dst, 1, static_cast<SceSize>(count));
++        if (n < 0 || (n == 0 && std::ferror(file->get_file_pointer())))
++            return AVERROR(EIO);
++        return static_cast<int>(n);
++    }
++    int64_t seek(int64_t offset, int whence) override {
++        if (!file->seek(offset, static_cast<SceIoSeekMode>(whence)))
++            return AVERROR(EIO);
++        const auto pos = file->tell();
++        return pos < 0 ? AVERROR(EIO) : pos;
++    }
++    int64_t size() override {
++        const int64_t cursor = seek(0, SEEK_CUR);
++        if (cursor < 0)
++            return cursor;
++        const int64_t end = seek(0, SEEK_END);
++        return seek(cursor, SEEK_SET) == cursor ? end : AVERROR(EIO);
++    }
++};
++
++struct Movie {
++    std::mutex guard;
++    std::string path;
++    std::unique_ptr<Mp4AccessUnitReader> reader;
++    Mp4AccessUnit unit{};
++    uint64_t duration = 0, delivered = 0;
++    std::vector<bool> enabled;
++    std::optional<uint32_t> read_span;
++    uint32_t movie_capacity = 0;
++    MemState &mem;
++    Address buffer = 0;
++    uint32_t capacity = 0;
++    bool started = false, closed = false, current = false;
++
++    explicit Movie(MemState &mem)
++        : mem(mem) {}
++    ~Movie() {
++        if (!closed && delivered)
++            LOG_DEBUG("SceMp4 HLE interrupted {} after {} deliveries", path, delivered);
++        if (buffer)
++            free(mem, buffer);
++    }
++    bool rewind(EmuEnvState &env) {
++        auto file = GuestFile::open(env, path);
++        if (!file)
++            return false;
++        auto next = std::make_unique<Mp4AccessUnitReader>();
++        if (!mp4_movie_duration(*file, duration) || next->open(std::move(file)) < 0)
++            return false;
++        reader = std::move(next);
++        current = false;
++        return true;
++    }
++};
++
++struct Registry {
++    std::mutex guard;
++    std::map<Address, std::shared_ptr<Movie>> movies;
++};
++
++bool unit_call(uint32_t nid) {
++    switch (nid) {
++    case open_file_nid:
++    case close_file_nid:
++    case start_nid:
++    case describe_nid:
++    case enable_nid:
++    case reset_nid:
++    case next_nid:
++    case data_nid:
++    case release_nid:
++    case 0x32a15788:
++    case 0x40c64dc0:
++    case 0x96676ba0:
++    case 0xa7c09746:
++    case 0x6b69f900:
++    case 0x8be0e3d3:
++    case 0x94e1305d:
++    case 0xa870587f:
++    case 0xcb91cebc:
++    case 0xd2871f1c:
++    case 0xefe299c9:
++    case 0xc05dff01:
++        return true;
++    default: return false;
++    }
++}
++bool get_path(MemState &mem, Address address, std::string &path) {
++    for (unsigned i = 0; i < 1024 && address <= UINT32_MAX - i; ++i) {
++        if (!is_valid_addr_len(mem, address + i, 1))
++            return false;
++        char c = *Ptr<const char>(address + i).get(mem);
++        if (!c) {
++            if (!path.starts_with("app0:"))
++                return false;
++            const auto part = std::string_view(path).substr(5);
++            if (part.empty() || part.find(':') != part.npos || part.find('\\') != part.npos)
++                return false;
++            for (const auto &component : std::filesystem::path(part))
++                if (component == "..")
++                    return false;
++            return true;
++        }
++        path.push_back(c);
++    }
++    return false;
++}
++uint32_t dispatch(Registry &registry, EmuEnvState &env, uint32_t nid, Address a, Address b, Address c, Address d) {
++    if (nid == open_file_nid) {
++        if (!d || d > UINT32_MAX - 0x3c0 || !is_valid_addr_len(env.mem, d, 0x3c4))
++            return 0;
++        auto movie = std::make_shared<Movie>(env.mem);
++        if (!get_path(env.mem, a, movie->path) || !movie->rewind(env))
++            return 0;
++        for (int i = 0; movie->reader->stream(i); ++i) {
++            movie->enabled.push_back(false);
++            const uint32_t bound = movie->reader->indexed_capacity(i);
++            movie->movie_capacity = std::max(movie->movie_capacity, bound);
++        }
++        if (movie->enabled.size() == 2) {
++            auto *first = movie->reader->stream(0);
++            auto *second = movie->reader->stream(1);
++            if (first->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
++                std::swap(first, second);
++            movie->read_span = mp4_guest::indexed_read_span(*first, *second);
++        }
++        if (movie->enabled.empty())
++            return 0;
++        const Address handle = d + 0x3c0;
++        const std::lock_guard lock(registry.guard);
++        if (!registry.movies.emplace(handle, movie).second)
++            return 0;
++        LOG_INFO("SceMp4 HLE opened {} with {} tracks", movie->path, movie->enabled.size());
++        return handle;
++    }
++    std::shared_ptr<Movie> movie;
++    {
++        const std::lock_guard lock(registry.guard);
++        const auto it = registry.movies.find(a);
++        if (it == registry.movies.end())
++            return SCE_ERROR_ERRNO_EINVAL;
++        movie = it->second;
++    }
++    const std::lock_guard lock(movie->guard);
++    const auto retire = [&] {
++        if (!movie->closed || movie->buffer)
++            return;
++        const std::lock_guard registry_lock(registry.guard);
++        auto it = registry.movies.find(a);
++        if (it != registry.movies.end() && it->second == movie)
++            registry.movies.erase(it);
++    };
++    if (nid == release_nid) {
++        if (b % alignof(uint32_t) || !is_valid_addr_len(env.mem, b, 48))
++            return SCE_ERROR_ERRNO_EINVAL;
++        auto words = std::span<uint32_t, 12>(Ptr<uint32_t>(b).get(env.mem), 12);
++        if (!mp4_guest::clear_released(words, movie->buffer))
++            return SCE_ERROR_ERRNO_EINVAL;
++        free(env.mem, movie->buffer);
++        movie->buffer = movie->capacity = 0;
++        movie->current = false;
++        retire();
++        return 0;
++    }
++    if (movie->closed)
++        return SCE_ERROR_ERRNO_EINVAL;
++    switch (nid) {
++    case start_nid: {
++        if (!is_valid_addr_len(env.mem, b, 4) || !is_valid_addr_len(env.mem, c, 8))
++            return SCE_ERROR_ERRNO_EINVAL;
++        const auto track_count = static_cast<uint32_t>(movie->enabled.size());
++        memcpy(Ptr<uint8_t>(b).get(env.mem), &track_count, sizeof(track_count));
++        memcpy(Ptr<uint8_t>(c).get(env.mem), &movie->duration, 8);
++        movie->started = true;
++        return 0;
++    }
++    case describe_nid: {
++        if (b >= movie->enabled.size())
++            return UINT32_MAX;
++        const auto *stream = movie->reader->stream(static_cast<int>(b));
++        const auto size = mp4_guest::track_descriptor_size(*stream);
++        const bool video = stream->codecpar->codec_id == AV_CODEC_ID_H264;
++        if (!size || size > 62u + (video ? 48u : 5u) || !is_valid_addr_len(env.mem, c, size))
++            return SCE_ERROR_ERRNO_EINVAL;
++        auto *out = Ptr<uint8_t>(c).get(env.mem);
++        if (!mp4_guest::describe_track(*stream, { out, size }))
++            return unsupported;
++        if (video && movie->read_span) {
++            const uint32_t capacity = *movie->read_span;
++            memcpy(out + 32, &capacity, sizeof(capacity));
++        }
++        return 0;
++    }
++    case enable_nid:
++        if (b >= movie->enabled.size() || c > 1)
++            return SCE_ERROR_ERRNO_EINVAL;
++        movie->enabled[b] = c != 0;
++        return 0;
++    case next_nid: {
++        if (!movie->started || std::none_of(movie->enabled.begin(), movie->enabled.end(), [](bool enabled) { return enabled; }) || b % alignof(uint32_t) || !is_valid_addr_len(env.mem, b, 48))
++            return SCE_ERROR_ERRNO_EINVAL;
++        movie->current = false;
++        for (;;) {
++            const int rc = movie->reader->next(movie->unit);
++            if (rc == AVERROR_EOF)
++                return 1;
++            if (rc < 0)
++                return SCE_ERROR_ERRNO_EIO;
++            const auto idx = movie->unit.stream;
++            if (idx < 0 || static_cast<size_t>(idx) >= movie->enabled.size())
++                return SCE_ERROR_ERRNO_EIO;
++            if (movie->enabled[idx])
++                break;
++        }
++        const auto bytes = movie->unit.bytes.size();
++        if (!bytes || bytes > UINT32_MAX - 4095u)
++            return SCE_ERROR_ERRNO_ENOMEM;
++        if (bytes > movie->capacity) {
++            const size_t wanted = std::max<size_t>(bytes, movie->movie_capacity);
++            if (wanted > UINT32_MAX - 4095u || wanted > mem_available(env.mem))
++                return SCE_ERROR_ERRNO_ENOMEM;
++            const uint32_t n = static_cast<uint32_t>((wanted + 4095u) & ~size_t(4095u));
++            Address new_buffer = alloc(env.mem, n, label);
++            if (!new_buffer)
++                return SCE_ERROR_ERRNO_ENOMEM;
++            if (movie->buffer)
++                free(env.mem, movie->buffer);
++            movie->buffer = new_buffer;
++            movie->capacity = n;
++        }
++        auto words = std::span<uint32_t, 12>(Ptr<uint32_t>(b).get(env.mem), 12);
++        if (!mp4_guest::describe(words, movie->buffer, movie->capacity, movie->unit))
++            return SCE_ERROR_ERRNO_EINVAL;
++        memcpy(Ptr<uint8_t>(movie->buffer).get(env.mem), movie->unit.bytes.data(), bytes);
++        movie->current = true;
++        return 0;
++    }
++    case data_nid:
++        if (!movie->current || !is_valid_addr_len(env.mem, b, movie->unit.bytes.size()))
++            return SCE_ERROR_ERRNO_EINVAL;
++        memcpy(Ptr<uint8_t>(b).get(env.mem), movie->unit.bytes.data(), movie->unit.bytes.size());
++        ++movie->delivered;
++        return 0;
++    case reset_nid:
++        movie->started = false;
++        return movie->rewind(env) ? 0 : SCE_ERROR_ERRNO_EIO;
++    case close_file_nid:
++        LOG_INFO("SceMp4 HLE closed {} after {} deliveries", movie->path, movie->delivered);
++        movie->reader.reset();
++        movie->current = false;
++        movie->closed = true;
++        retire();
++        return 0;
++    default: return unsupported;
++    }
++}
++}
++
++bool supports(EmuEnvState &env) {
++    return !env.io.title_id.empty();
++}
++void activate(EmuEnvState &env) { env.kernel.obj_store.create<Registry>(); }
++std::optional<CallResult> call(EmuEnvState &env, CPUState &cpu, uint32_t nid) {
++    if (!unit_call(nid) || !supports(env))
++        return {};
++    auto *registry = env.kernel.obj_store.find<Registry>();
++    if (!registry)
++        return {};
++    const uint32_t rc = dispatch(*registry, env, nid, cpu.get_reg(0), cpu.get_reg(1), cpu.get_reg(2), cpu.get_reg(3));
++    return CallResult{ .regs = { rc }, .count = 1 };
++}
++}
+diff --git a/vita3k/modules/SceMp4/track_avc_parameters.h b/vita3k/modules/SceMp4/track_avc_parameters.h
+new file mode 100644
+index 0000000000..7e1ccc40ab
+--- /dev/null
++++ b/vita3k/modules/SceMp4/track_avc_parameters.h
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <vector>
++
++namespace mp4_guest {
++namespace track_avc {
++class Bits {
++    std::vector<uint8_t> data;
++    size_t position = 0;
++    bool valid = true;
++
++public:
++    explicit Bits(std::span<const uint8_t> escaped) {
++        unsigned zeros = 0;
++        for (auto byte : escaped) {
++            if (zeros == 2 && byte == 3) {
++                zeros = 0;
++                continue;
++            }
++            data.push_back(byte);
++            zeros = byte == 0 ? zeros + 1 : 0;
++        }
++    }
++
++    bool good() const { return valid; }
++    uint32_t read(unsigned count) {
++        if (count > 32 || count > data.size() * 8 - position) {
++            valid = false;
++            return 0;
++        }
++        uint32_t value = 0;
++        while (count--) {
++            value = (value << 1) | ((data[position / 8] >> (7 - position % 8)) & 1);
++            ++position;
++        }
++        return value;
++    }
++
++    uint32_t ue() {
++        unsigned zeros = 0;
++        while (read(1) == 0) {
++            if (!valid || ++zeros > 30) {
++                valid = false;
++                return 0;
++            }
++        }
++        return (uint32_t(1) << zeros) - 1 + read(zeros);
++    }
++
++    void skip_scaling_list(unsigned length) {
++        int32_t last = 8, next = 8;
++        for (unsigned i = 0; i < length && good(); ++i) {
++            if (next != 0) {
++                const auto code = ue();
++                const auto delta = code & 1 ? int32_t((code + 1) / 2) : -int32_t(code / 2);
++                next = (last + delta) & 255;
++            }
++            if (next) last = next;
++        }
++    }
++};
++
++struct Parameters {
++    uint32_t reference_frames;
++    uint64_t aspect_millionths;
++};
++
++inline std::optional<Parameters> read_parameters(std::span<const uint8_t> config) {
++    if (config.size() < 9 || config[0] != 1 || !(config[5] & 31)) return {};
++    const size_t length = (size_t(config[6]) << 8) | config[7];
++    if (length < 5 || length > config.size() - 8 || (config[8] & 31) != 7) return {};
++    Bits bits(config.subspan(9, length - 1));
++    const auto profile = bits.read(8);
++    bits.read(16);
++    bits.ue();
++    if (profile == 100) {
++        const auto chroma = bits.ue();
++        if (chroma > 3) return {};
++        if (chroma == 3) bits.read(1);
++        bits.ue(); bits.ue();
++        bits.read(1);
++        if (bits.read(1)) {
++            const unsigned lists = chroma == 3 ? 12 : 8;
++            for (unsigned i = 0; i < lists; ++i)
++                if (bits.read(1)) bits.skip_scaling_list(i < 6 ? 16 : 64);
++        }
++    } else if (profile != 66 && profile != 77) {
++        return {};
++    }
++    bits.ue();
++    const auto poc = bits.ue();
++    if (poc == 0) bits.ue();
++    else if (poc == 1) {
++        bits.read(1); bits.ue(); bits.ue();
++        const auto count = bits.ue();
++        if (count > 255) return {};
++        for (unsigned i = 0; i < count; ++i) bits.ue();
++    } else if (poc != 2) return {};
++    const auto refs = bits.ue();
++    if (refs > 16) return {};
++    bits.read(1); bits.ue(); bits.ue();
++    if (!bits.read(1)) bits.read(1);
++    bits.read(1);
++    if (bits.read(1))
++        for (unsigned i = 0; i < 4; ++i) bits.ue();
++    uint64_t aspect = 1000000;
++    if (bits.read(1) && bits.read(1) && bits.read(8) == 255) {
++        auto width = bits.read(16);
++        auto height = bits.read(16);
++        if (!width || !height) return {};
++        aspect = uint64_t(width) * 1000000 / height;
++    }
++    return bits.good() ? std::optional<Parameters>({refs, aspect}) : std::nullopt;
++}
++}
++}
+diff --git a/vita3k/modules/SceMp4/track_descriptor.h b/vita3k/modules/SceMp4/track_descriptor.h
+new file mode 100644
+index 0000000000..e1b9b22ea6
+--- /dev/null
++++ b/vita3k/modules/SceMp4/track_descriptor.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "track_avc_parameters.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <span>
++extern "C" {
++#include <libavformat/avformat.h>
++}
++
++namespace mp4_guest {
++inline size_t track_descriptor_size(const AVStream &stream) {
++    const auto *p = stream.codecpar;
++    if (!p || !p->extradata || p->extradata_size <= 0 ||
++        p->extradata_size > std::numeric_limits<uint16_t>::max()) return 0;
++    if (p->codec_type == AVMEDIA_TYPE_VIDEO && p->codec_id == AV_CODEC_ID_H264) {
++        if (p->width <= 0 || p->height <= 0 || p->extradata_size < 7 || p->extradata[0] != 1)
++            return 0;
++    } else if (p->codec_type == AVMEDIA_TYPE_AUDIO && p->codec_id == AV_CODEC_ID_AAC) {
++        if (p->sample_rate <= 0 || p->ch_layout.nb_channels <= 0 || p->extradata_size < 2)
++            return 0;
++    } else {
++        return 0;
++    }
++    return 62u + static_cast<size_t>(p->extradata_size);
++}
++
++inline bool describe_track(const AVStream &stream, std::span<uint8_t> output) {
++    const auto size = track_descriptor_size(stream);
++    if (!size || output.size() < size) return false;
++    const auto &p = *stream.codecpar;
++    const auto word = [&](size_t offset, uint32_t value) {
++        for (unsigned i = 0; i < 4; ++i) output[offset+i] = static_cast<uint8_t>(value >> (8*i));
++    };
++    const auto wide = [&](size_t offset, uint64_t value) {
++        word(offset, static_cast<uint32_t>(value));
++        word(offset + 4, static_cast<uint32_t>(value >> 32));
++    };
++    if (p.codec_type == AVMEDIA_TYPE_VIDEO) {
++        const auto info = track_avc::read_parameters({p.extradata, static_cast<size_t>(p.extradata_size)});
++        if (!info) return false;
++        word(0, 0);
++        word(4, 1);
++        word(8, p.width);
++        word(12, p.height);
++        word(16, p.extradata[1]);
++        word(24, info->reference_frames);
++        auto fps = stream.avg_frame_rate;
++        if (fps.num <= 0 || fps.den <= 0) fps = stream.r_frame_rate;
++        wide(40, fps.num > 0 && fps.den > 0 ? av_rescale_rnd(10000, fps.den, fps.num, AV_ROUND_DOWN) : 0);
++        wide(48, info->aspect_millionths);
++    } else {
++        word(0, 1);
++        word(4, 2);
++        word(8, p.sample_rate);
++        word(12, 16);
++        word(20, static_cast<uint32_t>(std::clamp<int64_t>(p.bit_rate, 0, UINT32_MAX)));
++        word(24, 0);
++        word(28, p.ch_layout.nb_channels);
++    }
++    const auto *language = av_dict_get(stream.metadata, "language", nullptr, 0);
++    const char *tag = language && std::strlen(language->value) == 3 ? language->value : "und";
++    std::copy_n(tag, 3, output.begin() + 56);
++    output[59] = 0;
++    output[60] = static_cast<uint8_t>(p.extradata_size);
++    output[61] = static_cast<uint8_t>(p.extradata_size >> 8);
++    std::copy_n(p.extradata, p.extradata_size, output.begin() + 62);
++    return true;
++}
++}
+diff --git a/vita3k/modules/SceMp4/track_read_span.h b/vita3k/modules/SceMp4/track_read_span.h
+new file mode 100644
+index 0000000000..93bcf45ab4
+--- /dev/null
++++ b/vita3k/modules/SceMp4/track_read_span.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <optional>
++extern "C" {
++#include <libavformat/avformat.h>
++}
++
++namespace mp4_guest {
++inline std::optional<uint32_t> indexed_read_span(const AVStream &video, const AVStream &audio) {
++    if (!video.codecpar || video.codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++        !audio.codecpar || audio.codecpar->codec_type != AVMEDIA_TYPE_AUDIO) return {};
++    struct Cursor {
++        const AVStream &stream;
++        int offset = 0;
++        int count = 0;
++        int64_t start = 0;
++        int64_t time = 0;
++        int64_t end_time = 0;
++        const AVIndexEntry *sample = nullptr;
++
++        bool load() {
++            if (offset >= count) { sample = nullptr; return true; }
++            sample = avformat_index_get_entry(const_cast<AVStream *>(&stream), offset);
++            if (!sample || sample->pos < 0 || sample->timestamp == AV_NOPTS_VALUE) return false;
++            if (offset == 0) start = sample->timestamp;
++            if (sample->timestamp < start ||
++                (start < 0 && sample->timestamp > INT64_MAX + start)) return false;
++            auto next_time = sample->timestamp - start;
++            if (next_time < time || next_time > end_time) return false;
++            time = next_time;
++            return true;
++        }
++
++        bool init() {
++            count = avformat_index_get_entries_count(&stream);
++            if (count <= 0 || stream.time_base.num <= 0 || stream.time_base.den <= 0 || !load()) return false;
++            const auto *last = avformat_index_get_entry(const_cast<AVStream *>(&stream), count - 1);
++            if (!last || last->timestamp < start ||
++                (start < 0 && last->timestamp > INT64_MAX + start)) return false;
++            end_time = last->timestamp - start;
++            return true;
++        }
++    };
++    Cursor v{video}, a{audio};
++    if (!v.init() || !a.init()) return {};
++    const auto comparable = [](int64_t time, AVRational from, AVRational to) {
++        return av_rescale_q_rnd(time, from, to, AV_ROUND_UP) >= 0;
++    };
++    if (!comparable(v.end_time, video.time_base, audio.time_base) ||
++        !comparable(a.end_time, audio.time_base, video.time_base)) return {};
++    int64_t previous = -1;
++    uint32_t largest = 0;
++    while (v.sample || a.sample) {
++        const bool take_video = !a.sample || (v.sample &&
++            av_compare_ts(v.time, video.time_base, a.time, audio.time_base) <= 0);
++        auto &cursor = take_video ? v : a;
++        auto pos = cursor.sample->pos;
++        if (previous >= 0 && pos > previous) {
++            const auto distance = static_cast<uint64_t>(pos - previous);
++            if (distance > std::numeric_limits<uint32_t>::max()) return {};
++            largest = std::max(largest, static_cast<uint32_t>(distance));
++        }
++        previous = pos;
++        ++cursor.offset;
++        if (!cursor.load()) return {};
++    }
++    return largest ? std::optional<uint32_t>(largest) : std::nullopt;
++}
++}
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 8d886d239d..85262e04fb 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -17,6 +17,7 @@
+ 
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ #include "firmware_hle.h"
++#include "SceMp4/title_mp4.h"
+ #include <kernel/offline_web.h>
+ #if NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
+ #include <NWPack.h>
+@@ -189,6 +190,9 @@ void configure_offline_web(EmuEnvState &emuenv) {
+ }
+ 
+ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    if (const auto result = title_mp4::call(emuenv, cpu, nid)) return *result;
++#endif
+     // HLE - call our C++ function
+     if (emuenv.kernel.debugger.watch_import_calls) {
+         const std::unordered_set<uint32_t> hle_nid_blacklist = {
+@@ -264,6 +268,13 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+             use_hle = true;
+ #endif
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        if (module_path == "vs0:sys/external/libscemp4.suprx" &&
++            emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC && title_mp4::supports(emuenv) &&
++            firmware_hle::module_missing(emuenv.vita_fs_path, "vs0/sys/external/libscemp4.suprx", emuenv.io.case_isens_find_enabled)) {
++            title_mp4::activate(emuenv);
++            use_hle = true;
++            LOG_INFO("Using the HLE MP4 reader for {}", emuenv.io.title_id);
++        }
+         if (!use_hle && emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC && firmware_hle::has_service(module_path)) {
+             const auto relative = fs::path("vs0/sys/external") / (module_name + ".suprx");
+             use_hle = firmware_hle::module_missing(emuenv.vita_fs_path, relative, emuenv.io.case_isens_find_enabled);

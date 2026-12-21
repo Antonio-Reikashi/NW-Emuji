@@ -1,0 +1,176 @@
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index b9257fcaa9..da2e06c896 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -25,6 +25,7 @@
+ #include <mem/ptr.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <condition_variable>
+ #include <initializer_list>
+ #include <memory>
+@@ -121,6 +122,7 @@ public:
+     // Runs the dormant thread's entry as a call with one argument from another thread and returns
+     // its exit status once it ends. Used for the GXM display queue callback.
+     uint32_t call_and_wait(Address arg);
++    void defer_guest_callback(ThreadStateRef worker, std::array<uint32_t, 4> args);
+ 
+     // Status and info
+     ThreadStatus get_status() const;
+@@ -373,6 +375,14 @@ private:
+     bool parked = false;
+     // Blocked in a host wait inside an export
+     bool host_waiting = false;
++
++    struct DeferredCallback {
++        ThreadStateRef worker;
++        std::array<uint32_t, 4> args;
++    };
++    void start_deferred_callback();
++    std::optional<DeferredCallback> deferred_callback;
++    bool delete_on_exit = false;
+ };
+ 
+ ThreadState *Waitable::find_waiter(std::predicate<ThreadState &> auto pick) {
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 306b9f9f12..73831be3e0 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -264,14 +264,14 @@ bool ThreadState::finish_run(std::unique_lock<std::mutex> &lock) {
+         // they are woken, so a start can't come in between.
+         const auto end_guard = this->lock();
+         lock.lock();
+-        update_status(ending == Ending::exit ? ThreadStatus::dormant : ThreadStatus::deleted);
++        update_status(ending == Ending::exit && !delete_on_exit ? ThreadStatus::dormant : ThreadStatus::deleted);
+         wake_waiters_if([&](auto &waiter) {
+             if (waiter.wait_request().out_status)
+                 *waiter.wait_request().out_status = static_cast<SceInt32>(returned_value);
+             return true;
+         });
+     }
+-    if (ending != Ending::exit)
++    if (ending != Ending::exit || delete_on_exit)
+         return false;
+     // The thread is dormant now, and the next run_guest parks it until a start or a delete
+     set_ending(Ending::none);
+@@ -324,6 +324,7 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
+         case GuestExit::Kind::import:
+             cpu->write_call_result(kernel.call_import(*cpu, exit.value, id));
+             cpu->clear_exclusive();
++            start_deferred_callback();
+             after_kernel_call = true;
+             break;
+         case GuestExit::Kind::stopped:
+@@ -436,6 +437,33 @@ uint32_t ThreadState::start_and_wait(SceSize args, const Ptr<void> argp) {
+     return returned_value;
+ }
+ 
++void ThreadState::defer_guest_callback(ThreadStateRef worker, std::array<uint32_t, 4> args) {
++    assert(!deferred_callback);
++    deferred_callback.emplace(DeferredCallback{std::move(worker), args});
++}
++
++void ThreadState::start_deferred_callback() {
++    if (!deferred_callback)
++        return;
++    auto [worker, args] = std::move(*deferred_callback);
++    deferred_callback.reset();
++    bool cancelled;
++    {
++        const std::lock_guard lock(thread_mutex);
++        cancelled = exiting();
++    }
++    if (cancelled) {
++        worker->remove();
++        return;
++    }
++    const std::lock_guard worker_lock(worker->thread_mutex);
++    if (worker->status != ThreadStatus::dormant)
++        return;
++    worker->delete_on_exit = true;
++    worker->begin_run(initial_context(worker->stack.get() + worker->stack_size),
++        {args[0], args[1], args[2], args[3]}, false);
++}
++
+ uint32_t ThreadState::call_and_wait(Address arg) {
+     std::unique_lock<std::mutex> lock(thread_mutex);
+     if (status != ThreadStatus::dormant)
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 047815ae8c..b86342218a 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -27,6 +27,7 @@
+ #include <util/log.h>
+ 
+ #include <algorithm>
++#include <vector>
+ 
+ // Defines stop/pause behaviour. If true, GetVideo/AudioData will return false when stopped.
+ constexpr bool REJECT_DATA_ON_PAUSE = true;
+@@ -77,6 +78,9 @@ struct PlayerInfoState {
+     std::mutex playback_mutex;
+     std::atomic_flag callback_source_busy{};
+     bool closed = false;
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    std::vector<SceUID> ready_workers;
++#endif
+     PlayerState player;
+ 
+     // Framebuffer count is defined in info. I'm being safe now and forcing it to 4 (even though its usually 2).
+@@ -338,12 +342,37 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+         file_path = temporary->path;
+     }
+ 
++    const auto event = player_info->player.auto_start ? SCE_AVPLAYER_STATE_PLAY : SCE_AVPLAYER_STATE_READY;
+     {
+         const auto lock = lock_player(player_info);
+-        if (!lock || !player_info->player.queue(file_path.string(), std::move(temporary)))
++        if (!lock)
++            return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        ThreadStateRef worker;
++        if (event == SCE_AVPLAYER_STATE_READY && player_info->event_manager.event_callback) {
++            worker = emuenv.kernel.create_thread(emuenv.mem, "AvPlayerReady", player_info->event_manager.event_callback,
++                SCE_KERNEL_DEFAULT_PRIORITY_USER, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, KiB(32), 0);
++            if (!worker)
++                return SCE_AVPLAYER_ERROR_NOT_ENOUGH_MEMORY;
++        }
++#endif
++        if (!player_info->player.queue(file_path.string(), std::move(temporary))) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++            if (worker)
++                worker->remove();
++#endif
+             return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++        }
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        if (worker) {
++            auto &workers = player_info->ready_workers;
++            std::erase_if(workers, [&](SceUID id) { return !emuenv.kernel.get_thread(id); });
++            workers.push_back(worker->id);
++            thread->defer_guest_callback(std::move(worker), {player_info->event_manager.user_data, event, 0, 0});
++            return 0;
++        }
++#endif
+     }
+-    const auto event = player_info->player.auto_start ? SCE_AVPLAYER_STATE_PLAY : SCE_AVPLAYER_STATE_READY;
+     run_event_callback(emuenv, *thread, player_info, event, 0, Ptr<void>(0));
+     return 0;
+ }
+@@ -356,6 +385,15 @@ EXPORT(int, sceAvPlayerClose, SceUID player_handle) {
+     {
+         const std::lock_guard lock(player_info->playback_mutex);
+         player_info->closed = true;
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        for (auto id : player_info->ready_workers) {
++            if (id == thread_id)
++                continue;
++            if (auto worker = emuenv.kernel.get_thread(id))
++                worker->remove();
++        }
++        player_info->ready_workers.clear();
++#endif
+         player_info->player.free_video();
+         player_info->player.videos_queue = {};
+     }

@@ -1,0 +1,228 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e99de6a818..27773ea629 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -615,11 +615,6 @@ if (USE_SYSTEM_XXHASH)
+     pkg_check_modules(libxxhash_PKGCONFIG IMPORTED_TARGET libxxhash REQUIRED)
+ endif()
+ 
+-if (USE_SYSTEM_FAAD)
+-    find_package(PkgConfig REQUIRED)
+-    pkg_check_modules(libfaad_PKGCONFIG IMPORTED_TARGET faad2 REQUIRED)
+-endif()
+-
+ add_subdirectory(src)
+ 
+ set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT citra_meta)
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index 9e8ad8c433..0d855e63f2 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -172,11 +172,6 @@ endif()
+ # Open Source Archives
+ add_subdirectory(open_source_archives EXCLUDE_FROM_ALL)
+ 
+-# faad2
+-if(NOT USE_SYSTEM_FAAD)
+-    add_subdirectory(faad2 EXCLUDE_FROM_ALL)
+-endif()
+-
+ # SoundTouch
+ if(NOT USE_SYSTEM_SOUNDTOUCH)
+     set(INTEGER_SAMPLES ON CACHE BOOL "")
+diff --git a/src/audio_core/CMakeLists.txt b/src/audio_core/CMakeLists.txt
+index f5cf72c63a..c0b510fd0b 100644
+--- a/src/audio_core/CMakeLists.txt
++++ b/src/audio_core/CMakeLists.txt
+@@ -50,11 +50,14 @@ create_target_directory_groups(audio_core)
+ 
+ target_link_libraries(audio_core PUBLIC citra_common citra_core)
+ target_link_libraries(audio_core PRIVATE SoundTouch teakra)
+-if(USE_SYSTEM_FAAD)
+-    target_link_libraries(audio_core PRIVATE faad)
+-else()
+-    target_link_libraries(audio_core PRIVATE faad2)
++if(NOT NW_SYSTEM_CODEC_DIR)
++    if(NOT NW_3DS_INTEGRATION)
++        message(FATAL_ERROR "Set NW_SYSTEM_CODEC_DIR to OpenVita/OfficialCodec/System")
++    endif()
++    set(NW_SYSTEM_CODEC_DIR "${NW_3DS_INTEGRATION}/../../OpenVita/OfficialCodec/System")
+ endif()
++include("${NW_SYSTEM_CODEC_DIR}/SystemCodec.cmake")
++nw_system_codec_sources(audio_core)
+ 
+ if(ENABLE_SDL2)
+     target_link_libraries(audio_core PRIVATE SDL2::SDL2)
+diff --git a/src/audio_core/hle/aac_decoder.cpp b/src/audio_core/hle/aac_decoder.cpp
+index 78de8de17b..0d0f3b3ff9 100644
+--- a/src/audio_core/hle/aac_decoder.cpp
++++ b/src/audio_core/hle/aac_decoder.cpp
+@@ -2,7 +2,7 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+-#include <neaacdec.h>
++#include <NWSysCodec.h>
+ #include "audio_core/hle/aac_decoder.h"
+ 
+ namespace AudioCore::HLE {
+@@ -11,12 +11,7 @@ AACDecoder::AACDecoder(Memory::MemorySystem& memory) : memory(memory) {
+     Reset();
+ }
+ 
+-AACDecoder::~AACDecoder() {
+-    if (decoder) {
+-        NeAACDecClose(decoder);
+-        decoder = nullptr;
+-    }
+-}
++AACDecoder::~AACDecoder() = default;
+ 
+ BinaryMessage AACDecoder::ProcessRequest(const BinaryMessage& request) {
+     if (request.header.codec != DecoderCodec::DecodeAAC) {
+@@ -78,7 +73,7 @@ BinaryMessage AACDecoder::Decode(const BinaryMessage& request) {
+     response.decode_aac_response.num_samples = 1024;
+ 
+     if (decoder == nullptr) {
+-        LOG_ERROR(Audio_DSP, "Failed to handle decode request: FAAD2 AAC decoder not open.");
++        LOG_ERROR(Audio_DSP, "Failed to handle decode request: AAC decoder not open.");
+         return response;
+     }
+ 
+@@ -89,51 +84,39 @@ BinaryMessage AACDecoder::Decode(const BinaryMessage& request) {
+                   request.decode_aac_request.src_addr);
+         return response;
+     }
+-    u8* data = memory.GetFCRAMPointer(request.decode_aac_request.src_addr - Memory::FCRAM_PADDR);
++    const u8* data =
++        memory.GetFCRAMPointer(request.decode_aac_request.src_addr - Memory::FCRAM_PADDR);
+     u32 data_len = request.decode_aac_request.size;
+ 
+-    if (!decoder_initialized) {
+-        unsigned long sample_rate;
+-        u8 num_channels;
+-        auto init_result = NeAACDecInit(decoder, data, data_len, &sample_rate, &num_channels);
+-        if (init_result < 0) {
+-            LOG_ERROR(Audio_DSP, "Could not initialize FAAD2 AAC decoder for request: {}",
+-                      init_result);
+-            return response;
+-        }
+-
+-        decoder_initialized = true;
+-
+-        // Advance past the frame header if needed.
+-        data += init_result;
+-        data_len -= init_result;
+-    }
+-
+     std::array<std::vector<s16>, 2> out_streams;
++    std::vector<s16> pcm;
+ 
+     while (data_len > 0) {
+-        NeAACDecFrameInfo frame_info;
+-        auto curr_sample_buffer =
+-            static_cast<s16*>(NeAACDecDecode(decoder, &frame_info, data, data_len));
+-        if (curr_sample_buffer == nullptr || frame_info.error != 0) {
+-            LOG_ERROR(Audio_DSP, "Failed to decode AAC buffer using FAAD2: {}", frame_info.error);
++        std::size_t consumed = 0;
++        if (!decoder->decode({data, data_len}, pcm, consumed) || consumed == 0 ||
++            consumed > data_len) {
++            LOG_ERROR(Audio_DSP, "Failed to decode AAC buffer ({} bytes left)", data_len);
++            return response;
++        }
++        const u32 channels = decoder->channels();
++        if (channels == 0) {
+             return response;
+         }
+ 
+         // Set the output frame info.
+-        response.decode_aac_response.sample_rate = GetSampleRateEnum(frame_info.samplerate);
+-        response.decode_aac_response.num_channels = frame_info.channels;
++        response.decode_aac_response.sample_rate = GetSampleRateEnum(decoder->sample_rate());
++        response.decode_aac_response.num_channels = channels;
+ 
+         // Split the decode result into channels.
+-        u32 num_samples = frame_info.samples / frame_info.channels;
+-        for (u32 sample = 0; sample < num_samples; sample++) {
+-            for (u32 ch = 0; ch < frame_info.channels; ch++) {
+-                out_streams[ch].push_back(curr_sample_buffer[(sample * frame_info.channels) + ch]);
++        const std::size_t num_samples = pcm.size() / channels;
++        for (std::size_t sample = 0; sample < num_samples; sample++) {
++            for (u32 ch = 0; ch < channels && ch < out_streams.size(); ch++) {
++                out_streams[ch].push_back(pcm[(sample * channels) + ch]);
+             }
+         }
+ 
+-        data += frame_info.bytesconsumed;
+-        data_len -= frame_info.bytesconsumed;
++        data += consumed;
++        data_len -= static_cast<u32>(consumed);
+     }
+ 
+     // Transfer the decoded buffer from vector to the FCRAM.
+@@ -160,27 +143,15 @@ BinaryMessage AACDecoder::Decode(const BinaryMessage& request) {
+ }
+ 
+ bool AACDecoder::OpenNewDecoder() {
+-    if (decoder) {
+-        NeAACDecClose(decoder);
+-    }
+-    decoder_initialized = false;
+-
+-    decoder = NeAACDecOpen();
++    nwsyscodec::AacConfig config;
++    config.sample_rate = 48000;
++    config.channels = 2;
++    config.measure_raw_frames = true;
++    decoder = nwsyscodec::AacDecoder::create(config);
+     if (decoder == nullptr) {
+-        LOG_CRITICAL(Audio_DSP, "Could not open FAAD2 decoder.");
++        LOG_CRITICAL(Audio_DSP, "Could not open the AAC decoder.");
+         return false;
+     }
+-
+-    auto config = NeAACDecGetCurrentConfiguration(decoder);
+-    config->defObjectType = LC;
+-    config->outputFormat = FAAD_FMT_16BIT;
+-    if (!NeAACDecSetConfiguration(decoder, config)) {
+-        LOG_CRITICAL(Audio_DSP, "Could not configure FAAD2 decoder.");
+-        NeAACDecClose(decoder);
+-        decoder = nullptr;
+-        return false;
+-    }
+-
+     return true;
+ }
+ 
+diff --git a/src/audio_core/hle/aac_decoder.h b/src/audio_core/hle/aac_decoder.h
+index 69e8ede8ad..eeaa25195d 100644
+--- a/src/audio_core/hle/aac_decoder.h
++++ b/src/audio_core/hle/aac_decoder.h
+@@ -4,11 +4,15 @@
+ 
+ #pragma once
+ 
++#include <memory>
++
+ #include "audio_core/hle/decoder.h"
+ 
+-namespace AudioCore::HLE {
++namespace nwsyscodec {
++class AacDecoder;
++}
+ 
+-using NeAACDecHandle = void*;
++namespace AudioCore::HLE {
+ 
+ class AACDecoder final : public DecoderBase {
+ public:
+@@ -23,8 +27,7 @@ private:
+     bool OpenNewDecoder();
+ 
+     Memory::MemorySystem& memory;
+-    NeAACDecHandle decoder = nullptr;
+-    bool decoder_initialized = false;
++    std::unique_ptr<nwsyscodec::AacDecoder> decoder;
+ };
+ 
+ } // namespace AudioCore::HLE

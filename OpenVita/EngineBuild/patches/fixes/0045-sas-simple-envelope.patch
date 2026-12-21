@@ -1,0 +1,160 @@
+diff --git a/vita3k/modules/SceSas/SceSas.cpp b/vita3k/modules/SceSas/SceSas.cpp
+index e9254021d8..b9898abf98 100644
+--- a/vita3k/modules/SceSas/SceSas.cpp
++++ b/vita3k/modules/SceSas/SceSas.cpp
+@@ -55,13 +55,11 @@ EXPORT(int, sceSasGetEndState) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetEnvelope) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
+ #if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetGrain) {
+diff --git a/vita3k/modules/SceSas/sas_envelope.h b/vita3k/modules/SceSas/sas_envelope.h
+new file mode 100644
+index 0000000000..75183bdb7f
+--- /dev/null
++++ b/vita3k/modules/SceSas/sas_envelope.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <algorithm>
++#include <cstdint>
++
++namespace sas {
++struct SimpleEnvelope {
++    static constexpr int32_t full = 1 << 30;
++    enum class Phase { attack, decay, sustain, release, off };
++
++    uint16_t attack_decay = 15, sustain_release = 0;
++    int32_t height = 0;
++    Phase phase = Phase::off;
++
++    void key_on() { height = 0; phase = Phase::attack; }
++    void key_off() { if (phase != Phase::off) phase = Phase::release; }
++    int guest_height() const { return height & ~0x7fff; }
++
++    static int speed(unsigned rate) {
++        return std::max(1, ((7 - int(rate & 3)) * (1 << 26)) >> (rate >> 2));
++    }
++
++    static int32_t subtract_fraction(int32_t value, unsigned shift) {
++        return static_cast<int32_t>((int64_t(value) + (int64_t(1) << shift) - 1) >> shift);
++    }
++
++    int advance() {
++        if (phase == Phase::attack) {
++            int step = speed((attack_decay >> 8) & 127);
++            if ((attack_decay & 0x8000) && height > full * 3LL / 4) step = std::max(1, step >> 2);
++            height += step;
++            if (height >= full) { height = full; phase = Phase::decay; }
++        }
++        if (phase == Phase::decay) {
++            const int target = ((attack_decay & 15) + 1) * (1 << 26);
++            if (height > target) height -= subtract_fraction(height, ((attack_decay >> 4) & 15) + 1);
++            if (height <= target) { height = target; phase = Phase::sustain; }
++        }
++        if (phase == Phase::sustain) {
++            const int step = speed((sustain_release >> 6) & 127);
++            switch (sustain_release >> 14) {
++            case 0: height = std::min(full, height + step); break;
++            case 1: height = std::max(0, height - step); break;
++            case 2: height = std::min(full, height + (height > full * 3LL / 4 ? std::max(1, step >> 2) : step)); break;
++            case 3: {
++                const auto decrement = static_cast<int32_t>((int64_t(height) * (step >> 4) + full - 1) >> 30);
++                height = std::max(0, height - std::max(1, decrement));
++                break;
++            }
++            }
++        } else if (phase == Phase::release) {
++            const unsigned rate = sustain_release & 31;
++            const int64_t step = (sustain_release & 32) ? subtract_fraction(height, rate + 1) : (2LL * full) >> rate;
++            height = static_cast<int32_t>(std::max<int64_t>(0, height - step));
++        }
++        if (height == 0 && (phase == Phase::sustain || phase == Phase::release)) phase = Phase::off;
++        return height >> 16;
++    }
++};
++}
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index 9d41bb2451..359ec63c4c 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
+ #include "sas_voice.h"
++#include "sas_envelope.h"
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
+@@ -10,6 +11,7 @@ namespace sas {
+ struct MixingVoice {
+     std::vector<uint8_t> data;
+     AdpcmVoice decoder;
++    SimpleEnvelope envelope;
+     int pitch = 4096;
+     int left = 4096, right = 4096;
+     bool looping = false, started = false, paused = false;
+@@ -19,6 +21,7 @@ struct MixingVoice {
+     bool have_current{}, have_next{};
+ 
+     void trigger() {
++        envelope.key_on();
+         started = decoder.start(data.data(), data.size(), looping);
+         phase = -8 * 4096;
+         fetched = -1;
+@@ -29,6 +32,11 @@ struct MixingVoice {
+     int tick() {
+         if (!started || paused)
+             return 0;
++        const int gain = envelope.advance();
++        if (envelope.phase == SimpleEnvelope::Phase::off) {
++            started = false;
++            return 0;
++        }
+         const int64_t here = phase;
+         phase += pitch;
+         if (here < 0)
+@@ -47,7 +55,8 @@ struct MixingVoice {
+         phase -= int64_t(fetched) * 4096;
+         fetched = 0;
+         const int f = int(here & 4095);
+-        return (int(current) * (4096 - f) + int(next) * f) >> 12;
++        const int sample = (int(current) * (4096 - f) + int(next) * f) >> 12;
++        return (sample * gain) >> 14;
+     }
+ };
+ struct Mixer {
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index 9d58f32b7d..2562076e01 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -114,10 +114,16 @@ EXPORT(int, sceSasSetPitch, int id, int pitch) {
+     });
+ }
+ EXPORT(int, sceSasSetSimpleADSR, int id, unsigned attack_decay, unsigned sustain_release) {
+-    return with_voice(emuenv, id, [&](sas::MixingVoice &) {
+-        return attack_decay == 15 && sustain_release == 0 ? 0 : sas_unsupported;
++    return with_voice(emuenv, id, [&](sas::MixingVoice &v) {
++        if (attack_decay > 0xffffu || sustain_release > 0xffffu) return sas_unsupported;
++        v.envelope.attack_decay = static_cast<uint16_t>(attack_decay);
++        v.envelope.sustain_release = static_cast<uint16_t>(sustain_release);
++        return 0;
+     });
+ }
+ EXPORT(int, sceSasSetKeyOff, int id) {
+-    return with_voice(emuenv, id, [](sas::MixingVoice &v) { v.started = false; return 0; });
++    return with_voice(emuenv, id, [](sas::MixingVoice &v) { v.envelope.key_off(); return 0; });
++}
++EXPORT(int, sceSasGetEnvelope, int id) {
++    return with_voice(emuenv, id, [](sas::MixingVoice &v) { return v.started ? v.envelope.guest_height() : 0; });
+ }

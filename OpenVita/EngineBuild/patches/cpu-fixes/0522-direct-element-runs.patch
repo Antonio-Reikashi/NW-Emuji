@@ -1,0 +1,245 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 49295bd8bf..ec6b8780f6 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -108,6 +108,10 @@
+     OPENVITA_CPU_OPT_DIRECT_PRECISE && OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS && OPENVITA_CPU_OPT_RUN_BATCH && !OPENVITA_CPU_OPT_DIRECT_TRACE && \
+     !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE)
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_RUNS
++#define OPENVITA_CPU_OPT_DIRECT_RUNS (OPENVITA_CPU_OPT_DIRECT_VBULK && OPENVITA_CPU_OPT_DIRECT_PRECISE && \
++    OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK && OPENVITA_CPU_OPT_STRICT_MONITOR && OPENVITA_CPU_OPT_HOST_FPCR)
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS
+ #if defined(__aarch64__) && OPENVITA_CPU_OPT_DIRECT_ARM
+ #define OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS 1
+@@ -200,6 +204,7 @@ namespace official_cpu {
+ #define OPENVITA_CPU_OPT_STRICT_MONITOR 0
+ #endif
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
++#pragma GCC visibility push(hidden)
+ struct StoreMonitor {
+     static inline std::atomic<uint32_t> active{0};
+     static inline std::atomic<uint16_t> armed[4096]{};
+@@ -272,6 +277,7 @@ struct StoreMonitor {
+             if(on_store)on_store(address,bytes);
+     }
+ };
++#pragma GCC visibility pop
+ #endif
+ #if OPENVITA_CPU_OPT_CODE_PAGE_INDEX
+ using CodePageLeaf = std::array<uint64_t,1024>;
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index fc9a665c56..b1a8274507 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -623,6 +623,11 @@ bool DirectBuilder::lift(const std::string& f,const std::vector<uint32_t>& a) {
+         const unsigned d=(a[2]<<1)|a[1];
+         emit(TH_D_VCVT_IF,d,0,(a[6]<<1)|a[5],f=="vfp_VCVT_to_s32"?1u:0u,a[4]);ext(d,1);return true;
+     }
++    if(f=="vfp_VCVTB"||f=="vfp_VCVTT") {
++        if(a[0]==15||!a[2]||a[4]||!fp_scalar_ok)return false;
++        const unsigned d=(a[3]<<1)|a[1];
++        emit(TH_D_VCVT_SH,d,0,(a[6]<<1)|a[5],f=="vfp_VCVTT"?1u:0u);ext(d,1);return true;
++    }
+     if(f=="vfp_VMOV_to_i32") {
+         if(a[0]==15||a[3]>=15)return false;
+         emit(TH_D_VMOV_RS,a[3],2*((a[4]<<4)|a[2])+a[1]);return true;
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index f9832632ef..ddc300434b 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -731,16 +731,30 @@
+         uint32_t ad=(dop->x&2)?base-4*count:base;
+         const uint32_t wb=(dop->x&2)?ad:base+4*count;
+ #if OPENVITA_CPU_OPT_DIRECT_VBULK
++#if OPENVITA_CPU_OPT_DIRECT_RUNS
++        if(count>1&&((ad&0xfffu)+4*count)<=0x1000u&&D_PAGE(ad,4)&&!store_may_hit_code_aligned(ad,4*count)) {
++            uint32_t l=list;
++            d_store_words(drc_base,ad,count,[&]{const unsigned r=unsigned(std::countr_zero(l));l&=l-1;return DR[r];});
++            if(dop->x&1)DR[dop->n]=wb;
++            DN();
++        }
++#else
+         if(count>1&&((ad&0xfffu)+4*count)<=0x1000u&&D_PAGE(ad,4)&&!store_may_hit_code(ad,4*count)) {
+             for(uint32_t l=list;l;l&=l-1){const uint64_t v_=uint64_t(uint32_t(DR[unsigned(std::countr_zero(l))]));D_ST(uint32_t,ad,v_);D_LOG('w',ad,4,v_);ad+=4;}
+             if(dop->x&1)DR[dop->n]=wb;
+             DN();
+         }
++#endif
+ #endif
+         for(uint32_t l=list;l;l&=l-1){D_STORE(uint32_t,4,ad,DR[unsigned(std::countr_zero(l))]);ad+=4;}
+         if(dop->x&1)DR[dop->n]=wb;
+         DN();
+     }
++#if OPENVITA_CPU_OPT_DIRECT_RUNS
++#define D_LIST_HITS_CODE(a_,n_) store_may_hit_code_aligned(a_,n_)
++#else
++#define D_LIST_HITS_CODE(a_,n_) store_may_hit_code(a_,n_)
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_VBULK
+ #define D_VSPAN(va_,bytes_) ((((va_)&0xfffu)+(bytes_))<=0x1000u&&D_PAGE((va_),4))
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+@@ -749,12 +763,21 @@
+ #else
+ #define D_VLOOP_LD_WORDS(va_,m_) for(unsigned k=0;k<(m_);k++){DE[dop->d+k]=uint32_t(D_LOAD(uint32_t,4,va_));va_+=4;}
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_RUNS
++#define D_VLOOP_LD(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
++        if(m_>1&&D_VSPAN(va,4u*m_))d_load_run(drc_base+va,&DE[dop->d],m_); \
++        else D_VLOOP_LD_WORDS(va,m_)}
++#define D_VLOOP_ST(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
++        if(m_>1&&D_VSPAN(va,4u*m_)&&!store_may_hit_code_aligned(va,4u*m_))d_store_run(drc_base,va,&DE[dop->d],m_); \
++        else for(unsigned k=0;k<m_;k++){D_STORE(uint32_t,4,va,DE[dop->d+k]);va+=4;}}
++#else
+ #define D_VLOOP_LD(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
+         if(m_>1&&D_VSPAN(va,4u*m_)){for(unsigned k=0;k<m_;k++){const uint64_t v_=D_LD(uint32_t,va);D_LOG('r',va,4,v_);DE[dop->d+k]=uint32_t(v_);va+=4;}} \
+         else D_VLOOP_LD_WORDS(va,m_)}
+ #define D_VLOOP_ST(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
+         if(m_>1&&D_VSPAN(va,4u*m_)&&!store_may_hit_code(va,4u*m_)){for(unsigned k=0;k<m_;k++){const uint64_t v_=uint64_t(uint32_t(DE[dop->d+k]));D_ST(uint32_t,va,v_);D_LOG('w',va,4,v_);va+=4;}} \
+         else for(unsigned k=0;k<m_;k++){D_STORE(uint32_t,4,va,DE[dop->d+k]);va+=4;}}
++#endif
+ #else
+ #define D_VLOOP_LD(ad0) {uint32_t va=(ad0);for(unsigned k=0;k<dop->m;k++){DE[dop->d+k]=uint32_t(D_LOAD(uint32_t,4,va));va+=4;}}
+ #define D_VLOOP_ST(ad0) {uint32_t va=(ad0);for(unsigned k=0;k<dop->m;k++){D_STORE(uint32_t,4,va,DE[dop->d+k]);va+=4;}}
+@@ -834,7 +857,7 @@
+         const uint8_t* bytes=reinterpret_cast<const uint8_t*>(DE.data())+8*dop->d;
+         uint32_t ad=DR[dop->n];
+ #if OPENVITA_CPU_OPT_DIRECT_VBULK
+-        if(total>1&&((ad&0xfffu)+8*regs)<=0x1000u&&D_PAGE(ad,eb)&&!store_may_hit_code(ad,8*regs)) {
++        if(total>1&&((ad&0xfffu)+8*regs)<=0x1000u&&D_PAGE(ad,eb)&&!D_LIST_HITS_CODE(ad,8*regs)) {
+             for(unsigned k=0;k<total;k++,ad+=eb) {
+                 switch(esz) {
+                 case 0:{const uint64_t v_=bytes[k];D_ST(uint8_t,ad,v_);D_LOG('w',ad,1,v_);break;}
+@@ -861,6 +884,15 @@
+ 
+     L_D_VLD1G:{
+         const unsigned regs=(dop->x>>2)&7;uint32_t ad=DR[dop->n];
++#if OPENVITA_CPU_OPT_DIRECT_RUNS
++        if(regs>1&&((ad&0xfffu)+8*regs)<=0x1000u&&D_PAGE(ad,8)) {
++            const uint64_t* p=reinterpret_cast<const uint64_t*>(drc_base+ad);uint8_t* to=reinterpret_cast<uint8_t*>(&DE[2*dop->d]);unsigned k=0;
++            for(;k+2<=regs;k+=2)vst1q_u8(to+8*k,vreinterpretq_u8_u64(vld1q_u64(p+k)));
++            if(k<regs){const uint64_t v=__atomic_load_n(p+k,__ATOMIC_RELAXED);std::memcpy(to+8*k,&v,8);}
++            if((dop->x>>5)==1)DR[dop->n]+=8*regs;else if((dop->x>>5)==2)DR[dop->n]+=DR[dop->m];
++            DN();
++        }
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+         uint64_t w[4];
+         for(unsigned r=0;r<regs;r++,ad+=8)w[r]=D_LOAD(uint64_t,8,ad);
+@@ -873,6 +905,22 @@
+     }
+     L_D_VST1G:{
+         const unsigned regs=(dop->x>>2)&7;uint32_t ad=DR[dop->n];
++#if OPENVITA_CPU_OPT_DIRECT_RUNS
++        if(regs>1&&((ad&0xfffu)+8*regs)<=0x1000u&&D_PAGE(ad,8)&&!D_LIST_HITS_CODE(ad,8*regs)) {
++            const uint64_t* from=reinterpret_cast<const uint64_t*>(&DE[2*dop->d]);
++            for(unsigned left=regs;left;) {
++                const unsigned run=std::min(left,(32u-(ad&31u))>>3);
++                const StoreMonitor::GranuleGuard guard(ad,8);
++                uint64_t* p=reinterpret_cast<uint64_t*>(drc_base+ad);unsigned k=0;
++                for(;k+2<=run;k+=2)vst1q_u64(p+k,vreinterpretq_u64_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(from+k))));
++                if(k<run){uint64_t v;std::memcpy(&v,from+k,8);__atomic_store_n(p+k,v,__ATOMIC_RELAXED);}
++                StoreMonitor::note(ad,8);
++                from+=run;ad+=8*run;left-=run;
++            }
++            if((dop->x>>5)==1)DR[dop->n]+=8*regs;else if((dop->x>>5)==2)DR[dop->n]+=DR[dop->m];
++            DN();
++        }
++#endif
+         for(unsigned r=0;r<regs;r++,ad+=8){const uint64_t v=uint64_t(DE[2*(dop->d+r)])|(uint64_t(DE[2*(dop->d+r)+1])<<32);D_STORE(uint64_t,8,ad,v);}
+         if((dop->x>>5)==1)DR[dop->n]+=8*regs;else if((dop->x>>5)==2)DR[dop->n]+=DR[dop->m];
+         DN();
+@@ -1249,6 +1297,19 @@
+         const uint64_t r_=dop->x?FP::FPToFixed<uint32_t>(32,v,0,false,c_,rm_,s_):scalar_fp_to_unsigned<uint32_t>(32,v,0,c_,rm_,s_);
+         DE[dop->d]=uint32_t(r_);state.fpscr|=s_.Value()&0x9fu;DN();
+     }
++    L_D_VCVT_SH:{
++        const uint32_t v=DE[dop->m];uint32_t half;
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        if(d_hfp&&!(state.fpscr&0x04000000u))half=host_fp::to_half(v);
++        else
++#endif
++        {
++            const FP::FPCR c_{state.fpscr};FP::FPSR s_{state.fpscr};
++            half=uint32_t(FP::FPConvert<uint16_t,uint32_t>(v,c_,FP::RoundingMode((state.fpscr>>22)&3u),s_));
++            state.fpscr|=s_.Value()&0x9fu;
++        }
++        DE[dop->d]=dop->x?(DE[dop->d]&0xffffu)|(half<<16):(DE[dop->d]&0xffff0000u)|half;DN();
++    }
+     L_D_MRC:DR[dop->d]=state.cp15[dop->imm];DN();
+ #endif
+ #undef D_Q
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index f42fa1f311..9e5b0c2f56 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -21,7 +21,7 @@
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define TH_DX_LIFT X(D_VCMPZF) X(D_VCEQI) X(D_VPADDI) X(D_VPADDL) X(D_VCNT) X(D_VMOVN) X(D_NFP_MINMAX) \
+-    X(D_VCVT_FI) X(D_VCVT_IF) X(D_MRC)
++    X(D_VCVT_FI) X(D_VCVT_IF) X(D_VCVT_SH) X(D_MRC)
+ #else
+ #define TH_DX_LIFT
+ #endif
+diff --git a/src/host_fp.h b/src/host_fp.h
+index 453ef842f6..10a54eb658 100644
+--- a/src/host_fp.h
++++ b/src/host_fp.h
+@@ -57,6 +57,12 @@ template <unsigned bits> [[gnu::always_inline]] inline uint64_t arith(unsigned o
+     return std::bit_cast<U>(r);
+ }
+ 
++[[gnu::always_inline]] inline uint32_t to_half(uint32_t v) {
++    float16_t r;
++    __asm__ volatile("fcvt %h0, %s1" : "=w"(r) : "w"(std::bit_cast<float>(v)));
++    return uint32_t(std::bit_cast<uint16_t>(r));
++}
++
+ [[gnu::always_inline]] inline uint32x4_t vec4(unsigned op, uint32x4_t a, uint32x4_t b) {
+     float32x4_t x = vreinterpretq_f32_u32(a), y = vreinterpretq_f32_u32(b), r;
+     switch (op) {
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 56d8b2b1fe..b581f22697 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1302,6 +1302,38 @@ static_assert(sizeof(DirectLinkEntry) <= 4 * sizeof(DirectOp));
+     default:break;
+     }
+ }
++#if OPENVITA_CPU_OPT_DIRECT_RUNS
++template<class T> [[gnu::always_inline]] inline void d_copy_four(T* to,const T* from) {
++    static_assert(sizeof(T)==4);
++    vst1q_u32(to,vld1q_u32(from));
++}
++[[gnu::always_inline]] inline void d_load_run(const uint8_t* from,uint32_t* to,unsigned words) {
++    const uint32_t* p=reinterpret_cast<const uint32_t*>(from);
++    for(;words>=4;words-=4,p+=4,to+=4)d_copy_four(to,p);
++    for(;words;words--)*to++=__atomic_load_n(p++,__ATOMIC_RELAXED);
++}
++template<class Next> [[gnu::always_inline]] inline void d_store_words(uint8_t* ram,uint32_t address,unsigned words,Next&& next) {
++    while(words) {
++        const unsigned run=std::min(words,(32u-(address&31u))>>2);
++        const StoreMonitor::GranuleGuard guard(address,4);
++        for(unsigned i=0;i<run;i++)__atomic_store_n(reinterpret_cast<uint32_t*>(ram+address+4*i),uint32_t(next()),__ATOMIC_RELAXED);
++        StoreMonitor::note(address,4);
++        address+=4*run;words-=run;
++    }
++}
++[[gnu::always_inline]] inline void d_store_run(uint8_t* ram,uint32_t address,const uint32_t* from,unsigned words) {
++    while(words) {
++        unsigned run=std::min(words,(32u-(address&31u))>>2);
++        const StoreMonitor::GranuleGuard guard(address,4);
++        uint32_t* p=reinterpret_cast<uint32_t*>(ram+address);
++        const uint32_t granule=address;
++        address+=4*run;words-=run;
++        for(;run>=4;run-=4,p+=4,from+=4)d_copy_four(p,from);
++        for(;run;run--)__atomic_store_n(p++,*from++,__ATOMIC_RELAXED);
++        StoreMonitor::note(granule,4);
++    }
++}
++#endif
+ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     static const void* const table[]={
+ #define X(n) &&L_##n,

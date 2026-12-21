@@ -1,0 +1,1011 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index aade571192..257494ba93 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -513,6 +513,7 @@ add_library(core
+   PowerPC/BreakPoints.cpp
+   PowerPC/BreakPoints.h
+   PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
++  PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h
+   PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index a344bc81ff..d0cce42acb 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -2,8 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h"
+ 
+ #include <cstddef>
++#include <cstring>
+ 
+ #include <span>
+ #include <sstream>
+@@ -211,25 +213,16 @@ void CachedInterpreter::EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u
+ {
+   const auto& operands =
+       *reinterpret_cast<const EndBlockLinkedOperands*>(self + sizeof(AnyCallback));
+-  ppc_state.pc = ppc_state.npc;
+-  ppc_state.downcount -= operands.downcount;
+-#if NW_CI_ENDBLOCK_FAST && NW_CI_MEM_SPLIT
+-  if ((static_cast<u32>(ppc_state.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
+-#elif NW_CI_ENDBLOCK_FAST
+-  if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
+-#endif
+-    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
+-                                      operands.num_fp_inst, ppc_state);
+-  if (ppc_state.downcount > 0 && *operands.state_ptr == CPU::State::Running &&
+-      static_cast<u32>(ppc_state.feature_flags) == operands.feature_flags)
+-  {
+-    const u32 pc = ppc_state.pc;
+-    const u8* dest = pc == operands.exit_addr[0] ? operands.dest[0] :
+-                     pc == operands.exit_addr[1] ? operands.dest[1] :
+-                                                   nullptr;
+-    if (dest)
+-      [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
+-  }
++  if (const u8* dest = EndBlockLinkedNext(ppc_state, operands))
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
++}
++
++void CachedInterpreter::EndBlockDispatch(PowerPC::PowerPCState& ppc_state, const u8* self)
++{
++  const auto& operands =
++      *reinterpret_cast<const EndBlockDispatchOperands*>(self + sizeof(AnyCallback));
++  if (const u8* dest = EndBlockDispatchNext(ppc_state, operands))
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
+ }
+ #endif
+ 
+@@ -339,6 +332,24 @@ bool CachedInterpreter::HandleFunctionHooking(u32 address)
+   return true;
+ }
+ 
++bool CachedInterpreter::NWCanFuseBranchEnd() const
++{
++  return m_nw_branch_end.start != nullptr && m_nw_branch_end.end == GetCodePtr() &&
++         !HasWriteFailed();
++}
++
++void CachedInterpreter::NWWriteBranchEnd(TCallback fused, const void* end_operands,
++                                         std::size_t end_size)
++{
++  u8 buffer[128];
++  const std::size_t branch_size = m_nw_branch_end.operands_size;
++  DEBUG_ASSERT(branch_size + end_size <= sizeof(buffer));
++  std::memcpy(buffer, m_nw_branch_end.start + sizeof(AnyCallback), branch_size);
++  std::memcpy(buffer + branch_size, end_operands, end_size);
++  RewindTo(m_nw_branch_end.start);
++  WriteRawBytesT(fused, buffer, branch_size + end_size);
++}
++
+ void CachedInterpreter::WriteEndBlock(int num_exits, u32 exit0, u32 exit1)
+ {
+ #if NW_CI_BLOCKLINK
+@@ -354,8 +365,18 @@ void CachedInterpreter::WriteEndBlock(int num_exits, u32 exit0, u32 exit1)
+     operands.exit_addr[1] = num_exits > 1 ? exit1 : exit0;
+     operands.dest[0] = nullptr;
+     operands.dest[1] = nullptr;
+-    u8* const op_base = GetWritableCodePtr() + sizeof(AnyCallback);
+-    WriteRawT(&EndBlockLinked, operands);
++    u8* op_base;
++    if (NWCanFuseBranchEnd())
++    {
++      op_base = m_nw_branch_end.start + sizeof(AnyCallback) + m_nw_branch_end.operands_size;
++      NWWriteBranchEnd(m_nw_branch_end.linked, &operands, sizeof(operands));
++    }
++    else
++    {
++      op_base = GetWritableCodePtr() + sizeof(AnyCallback);
++      WriteRawT(&EndBlockLinked, operands);
++    }
++    m_nw_branch_end = {};
+     if (!HasWriteFailed())
+     {
+       for (int i = 0; i < num_exits; i++)
+@@ -373,6 +394,21 @@ void CachedInterpreter::WriteEndBlock(int num_exits, u32 exit0, u32 exit1)
+     }
+     return;
+   }
++  if (!IsProfilingEnabled())
++  {
++    EndBlockDispatchOperands operands{};
++    operands.downcount = js.downcountAmount;
++    operands.num_load_stores = js.numLoadStoreInst;
++    operands.num_fp_inst = js.numFloatingPointInst;
++    operands.state_ptr = m_system.GetCPU().GetStatePtr();
++    operands.block_cache = &m_block_cache;
++    if (NWCanFuseBranchEnd())
++      NWWriteBranchEnd(m_nw_branch_end.dispatch, &operands, sizeof(operands));
++    else
++      WriteRawT(&EndBlockDispatch, operands);
++    m_nw_branch_end = {};
++    return;
++  }
+ #endif
+   if (IsProfilingEnabled())
+   {
+@@ -473,6 +509,23 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
+   std::exit(-1);
+ }
+ 
++namespace
++{
++const bool s_nw_fpu_fuse = [] {
++  const char* e = getenv("NW_FPU_FUSE");
++  return !(e && e[0] == '0');
++}();
++const bool s_nw_fifo_exc_check = [] {
++  const char* e = getenv("NW_FIFO_EXC_CHECK");
++  return e && e[0] == '1';
++}();
++}
++
++bool CachedInterpreter::UsesExceptionCheckAddresses() const
++{
++  return s_nw_fifo_exc_check;
++}
++
+ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ {
+   js.blockStart = em_address;
+@@ -484,6 +537,8 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   js.curBlock = b;
+   m_nw_pending_cmp.valid = false;
+   m_nw_pending_pair.valid = false;
++  m_nw_branch_end = {};
++  m_nw_fpu_check = {};
+ 
+   auto& interpreter = m_system.GetInterpreter();
+   auto& power_pc = m_system.GetPowerPC();
+@@ -526,7 +581,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+       }
+       if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
+       {
++        u8* const check_start = GetWritableCodePtr();
+         WriteT<CallbackCast(CheckFPU)>({power_pc, js.compilerPC, js.downcountAmount});
++        if (s_nw_fpu_fuse && !HasWriteFailed())
++          m_nw_fpu_check = {check_start, GetWritableCodePtr()};
+         js.firstFPInstructionFound = true;
+       }
+ 
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index 6f8d03832b..7bfde95d05 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <cstring>
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/RangeSizeSet.h"
+@@ -38,6 +39,8 @@ public:
+   bool HandleFault(uintptr_t access_address, SContext* ctx) override { return false; }
+   void ClearCache() override;
+ 
++  bool UsesExceptionCheckAddresses() const override;
++
+   void Run() override;
+   void SingleStep() override;
+ 
+@@ -91,6 +94,44 @@ private:
+   struct NWCountOperands;
+   static s32 NWCount(PowerPC::PowerPCState& ppc_state, const NWCountOperands& operands);
+   static void EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
++  struct EndBlockDispatchOperands;
++  static void EndBlockDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
++  static const u8* EndBlockLinkedNext(PowerPC::PowerPCState& ppc_state,
++                                      const EndBlockLinkedOperands& operands);
++  static const u8* EndBlockDispatchNext(PowerPC::PowerPCState& ppc_state,
++                                        const EndBlockDispatchOperands& operands);
++  template <auto F>
++  static void NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
++  template <auto F>
++  static void NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
++  template <auto F>
++  void NWWriteBranch(const OperandsOf<F>& operands);
++  bool NWCanFuseBranchEnd() const;
++  void NWWriteBranchEnd(TCallback fused, const void* end_operands, std::size_t end_size);
++  template <class O>
++  struct NWFpuCheckedOperands;
++  template <auto F>
++  static s32 NWFpuChecked(PowerPC::PowerPCState& ppc_state,
++                          const NWFpuCheckedOperands<OperandsOf<F>>& operands);
++  struct
++  {
++    u8* start;
++    u8* end;
++  } m_nw_fpu_check{};
++
++public:
++  template <auto F>
++  void WriteT(const OperandsOf<F>& operands);
++
++private:
++  struct
++  {
++    u8* start;
++    u8* end;
++    std::size_t operands_size;
++    TCallback linked;
++    TCallback dispatch;
++  } m_nw_branch_end{};
+ 
+   // Finds a free memory region and sets the code emitter to point at that region.
+   // Returns false if no free memory region can be found.
+@@ -164,6 +205,16 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
+   JitBlock::ProfileData* profile_data;
+ };
+ 
++struct CachedInterpreter::EndBlockDispatchOperands
++{
++  u32 downcount;
++  u32 num_load_stores;
++  u32 num_fp_inst;
++  u32 : 32;
++  const CPU::State* state_ptr;
++  const JitBaseBlockCache* block_cache;
++};
++
+ struct CachedInterpreter::EndBlockLinkedOperands
+ {
+   u32 downcount;
+@@ -214,3 +265,46 @@ struct CachedInterpreter::CheckIdleOperands
+   CoreTiming::CoreTimingManager& core_timing;
+   u32 idle_pc;
+ };
++
++template <class O>
++struct CachedInterpreter::NWFpuCheckedOperands
++{
++  CheckHaltOperands check;
++  O op;
++};
++
++template <auto F>
++s32 CachedInterpreter::NWFpuChecked(PowerPC::PowerPCState& ppc_state,
++                                    const NWFpuCheckedOperands<OperandsOf<F>>& operands)
++{
++  if (!ppc_state.msr.FP) [[unlikely]]
++  {
++    CheckFPU(ppc_state, operands.check);
++    return 0;
++  }
++  s32 distance;
++  [[clang::always_inline]] distance = F(ppc_state, operands.op);
++  return distance == 0 ? 0 : distance + static_cast<s32>(sizeof(CheckHaltOperands));
++}
++
++template <auto F>
++void CachedInterpreter::WriteT(const OperandsOf<F>& operands)
++{
++#if NW_CI_THREADED
++  using Operands = OperandsOf<F>;
++  using Fused = NWFpuCheckedOperands<Operands>;
++  static_assert(sizeof(Fused) == sizeof(CheckHaltOperands) + sizeof(Operands));
++  if (m_nw_fpu_check.start != nullptr && m_nw_fpu_check.end == GetCodePtr() && !HasWriteFailed())
++  {
++    alignas(Fused) u8 buffer[sizeof(Fused)];
++    std::memcpy(buffer, m_nw_fpu_check.start + sizeof(AnyCallback), sizeof(CheckHaltOperands));
++    std::memcpy(buffer + sizeof(CheckHaltOperands), &operands, sizeof(Operands));
++    RewindTo(m_nw_fpu_check.start);
++    m_nw_fpu_check = {};
++    WriteRawBytesT(&ThreadedAdapter<CallbackCast(NWFpuChecked<F>)>, buffer, sizeof(Fused));
++    return;
++  }
++#endif
++  m_nw_fpu_check = {};
++  CachedInterpreterEmitter::WriteT<F>(operands);
++}
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+index 769d4e0870..d1eaedffa2 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+@@ -68,7 +68,8 @@ protected:
+   template <auto F>
+   static void ThreadedAdapter(PowerPC::PowerPCState& ppc_state, const u8* self)
+   {
+-    const s32 distance =
++    s32 distance;
++    [[clang::always_inline]] distance =
+         F(ppc_state, *reinterpret_cast<const OperandsOf<F>*>(self + sizeof(AnyCallback)));
+     if (distance == 0)
+       return;
+@@ -96,6 +97,11 @@ public:
+   {
+     Write(std::bit_cast<AnyCallback>(callback), &operands, sizeof(Operands));
+   }
++  void WriteRawBytesT(TCallback callback, const void* operands, std::size_t size)
++  {
++    Write(std::bit_cast<AnyCallback>(callback), operands, size);
++  }
++  void RewindTo(u8* code) { m_code = code; }
+   void WritePoison()
+   {
+ #if NW_CI_THREADED
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h
+new file mode 100644
+index 0000000000..de3463de62
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Core/HW/CPU.h"
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++#include "Core/PowerPC/PowerPC.h"
++
++#if NW_CI_BLOCKLINK
++[[gnu::always_inline]] inline const u8*
++CachedInterpreter::EndBlockLinkedNext(PowerPC::PowerPCState& ppc_state,
++                                      const EndBlockLinkedOperands& operands)
++{
++  ppc_state.pc = ppc_state.npc;
++  ppc_state.downcount -= operands.downcount;
++#if NW_CI_ENDBLOCK_FAST && NW_CI_MEM_SPLIT
++  if ((static_cast<u32>(ppc_state.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
++#elif NW_CI_ENDBLOCK_FAST
++  if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
++#endif
++    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
++                                      operands.num_fp_inst, ppc_state);
++  if (ppc_state.downcount > 0 && *operands.state_ptr == CPU::State::Running &&
++      static_cast<u32>(ppc_state.feature_flags) == operands.feature_flags)
++  {
++    const u32 pc = ppc_state.pc;
++    return pc == operands.exit_addr[0] ? operands.dest[0] :
++           pc == operands.exit_addr[1] ? operands.dest[1] :
++                                         nullptr;
++  }
++  return nullptr;
++}
++
++[[gnu::always_inline]] inline const u8*
++CachedInterpreter::EndBlockDispatchNext(PowerPC::PowerPCState& ppc_state,
++                                        const EndBlockDispatchOperands& operands)
++{
++  ppc_state.pc = ppc_state.npc;
++  ppc_state.downcount -= operands.downcount;
++#if NW_CI_ENDBLOCK_FAST && NW_CI_MEM_SPLIT
++  if ((static_cast<u32>(ppc_state.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
++#elif NW_CI_ENDBLOCK_FAST
++  if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
++#endif
++    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
++                                      operands.num_fp_inst, ppc_state);
++  if (ppc_state.downcount > 0 && *operands.state_ptr == CPU::State::Running)
++  {
++    return operands.block_cache->LookupFastEntry(ppc_state.pc,
++                                                 static_cast<u32>(ppc_state.feature_flags));
++  }
++  return nullptr;
++}
++#endif
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index d69ea0aa68..65bc45f527 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h"
+ 
+ #if NW_CI_SPECIALIZED || NW_CI_DIRECT
+ 
+@@ -37,6 +38,9 @@ struct NWMemCtx
+   Memory::MemoryManager* memory;
+   const MemChecks* memchecks;
+   const u32* dbat;
++#if NW_CI_HOST_DBAT
++  const uintptr_t* host_dbat;
++#endif
+   GPFifo::GPFifoManager* gpfifo;
+   bool mem2;
+   bool psq;
+@@ -62,6 +66,18 @@ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32
+     return false;
+   if (ps.m_enable_dcache)
+     return false;
++#if NW_CI_HOST_DBAT
++  if (ps.msr.DR) [[likely]]
++  {
++    const uintptr_t e = c.host_dbat[address >> PowerPC::BAT_INDEX_SHIFT];
++    if (e == 0)
++      return false;
++    *phys = address;
++    *wi = (e & 1) != 0;
++    *host_out = reinterpret_cast<u8*>(e & ~uintptr_t{1}) + (address & (PowerPC::BAT_PAGE_SIZE - 1));
++    return true;
++  }
++#endif
+   u32 pa = address;
+   bool w = false;
+   if (ps.msr.DR)
+@@ -120,18 +136,6 @@ template <typename T>
+ {
+   return c.mmu->Read<T>(address);
+ }
+-template <typename T>
+-[[gnu::noinline, gnu::cold]] void WriteMemSlow(const NWMemCtx& c, u64 value, u32 address)
+-{
+-#if NW_CI_MEM_SPLIT
+-  WriteMemSlow<T>(c, value, address);
+-#else
+-  if constexpr (sizeof(T) == 8)
+-    c.mmu->Write<u64>(value, address);
+-  else
+-    c.mmu->Write<T>(static_cast<u32>(value), address);
+-#endif
+-}
+ #endif
+ 
+ template <typename T>
+@@ -179,17 +183,11 @@ inline void NWGatherPipeWrite(const NWMemCtx& c, const PowerPCState& cps, T valu
+ #endif
+ 
+ template <typename T>
+-inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 address)
++#if NW_CI_MEM_SPLIT
++[[gnu::noinline]]
++#endif
++void WriteMemSlow(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 address)
+ {
+-  u32 pa;
+-  bool wi;
+-  u8* host;
+-  if (FastPhys<T>(c, ps, address, &pa, &wi, &host) && !(wi && (sizeof(T) < 4 || (pa & 3)))) [[likely]]
+-  {
+-    const T v = Common::FromBigEndian(static_cast<T>(value));
+-    std::memcpy(host, &v, sizeof(T));
+-    return;
+-  }
+ #if NW_CI_GP_STORE
+   if constexpr (sizeof(T) <= 4)
+   {
+@@ -253,6 +251,21 @@ inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 a
+     c.mmu->Write<T>(static_cast<u32>(value), address);
+ }
+ 
++template <typename T>
++inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 address)
++{
++  u32 pa;
++  bool wi;
++  u8* host;
++  if (FastPhys<T>(c, ps, address, &pa, &wi, &host) && !(wi && (sizeof(T) < 4 || (pa & 3)))) [[likely]]
++  {
++    const T v = Common::FromBigEndian(static_cast<T>(value));
++    std::memcpy(host, &v, sizeof(T));
++    return;
++  }
++  WriteMemSlow<T>(c, ps, value, address);
++}
++
+ constexpr s32 kSlot = sizeof(void*);
+ 
+ struct RegImm
+@@ -477,6 +490,165 @@ s32 Stfd(PowerPCState& ps, const MemOp& o)
+   return kSlot + sizeof(o);
+ }
+ 
++#if NW_CI_MEM_FORMS
++struct MemOpN
++{
++  const NWMemCtx* ctx;
++  u8 r, a, b, pad;
++  u32 imm;
++};
++enum : int
++{
++  kEAD = 0,
++  kEAU = 1,
++  kEAX = 2,
++  kEAUX = 3,
++};
++template <int ea>
++inline u32 EAN(const PowerPCState& ps, const MemOpN& o)
++{
++  if constexpr (ea == kEAD)
++    return (o.a ? ps.gpr[o.a] : 0) + o.imm;
++  else if constexpr (ea == kEAU)
++    return ps.gpr[o.a] + o.imm;
++  else if constexpr (ea == kEAX)
++    return (o.a ? ps.gpr[o.a] : 0) + ps.gpr[o.b];
++  else
++    return ps.gpr[o.a] + ps.gpr[o.b];
++}
++template <int ea>
++constexpr bool kUpdates = ea == kEAU || ea == kEAUX;
++
++template <typename T, bool sign_extend, int ea>
++s32 LoadIntN(PowerPCState& ps, const MemOpN& o)
++{
++  const u32 address = EAN<ea>(ps, o);
++  u32 temp = ReadMem<T>(*o.ctx, ps, address);
++  if constexpr (sign_extend)
++    temp = u32(s32(s16(temp)));
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++  {
++    ps.gpr[o.r] = temp;
++    if constexpr (kUpdates<ea>)
++      ps.gpr[o.a] = address;
++  }
++  return kSlot + sizeof(o);
++}
++template <typename T, int ea>
++s32 StoreIntN(PowerPCState& ps, const MemOpN& o)
++{
++  const u32 address = EAN<ea>(ps, o);
++  WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], address);
++  if constexpr (kUpdates<ea>)
++  {
++    if (!(ps.Exceptions & EXCEPTION_DSI))
++      ps.gpr[o.a] = address;
++  }
++  return kSlot + sizeof(o);
++}
++template <bool dbl, int ea>
++s32 LoadFloatN(PowerPCState& ps, const MemOpN& o)
++{
++  const u32 address = EAN<ea>(ps, o);
++  if ((address & 0b11) != 0)
++  {
++    GenerateAlignmentException(ps, address);
++    return kSlot + sizeof(o);
++  }
++  if constexpr (dbl)
++  {
++    const u64 temp = ReadMem<u64>(*o.ctx, ps, address);
++    if (!(ps.Exceptions & EXCEPTION_DSI))
++    {
++      ps.ps[o.r].SetPS0(temp);
++      if constexpr (kUpdates<ea>)
++        ps.gpr[o.a] = address;
++    }
++  }
++  else
++  {
++    const u32 temp = ReadMem<u32>(*o.ctx, ps, address);
++    if (!(ps.Exceptions & EXCEPTION_DSI))
++    {
++      ps.ps[o.r].Fill(ConvertToDouble(temp));
++      if constexpr (kUpdates<ea>)
++        ps.gpr[o.a] = address;
++    }
++  }
++  return kSlot + sizeof(o);
++}
++template <bool dbl, int ea>
++s32 StoreFloatN(PowerPCState& ps, const MemOpN& o)
++{
++  const u32 address = EAN<ea>(ps, o);
++  if ((address & 0b11) != 0)
++  {
++    GenerateAlignmentException(ps, address);
++    return kSlot + sizeof(o);
++  }
++  if constexpr (dbl)
++    WriteMem<u64>(*o.ctx, ps, ps.ps[o.r].PS0AsU64(), address);
++  else
++    WriteMem<u32>(*o.ctx, ps, ConvertToSingle(ps.ps[o.r].PS0AsU64()), address);
++  if constexpr (kUpdates<ea>)
++  {
++    if (!(ps.Exceptions & EXCEPTION_DSI))
++      ps.gpr[o.a] = address;
++  }
++  return kSlot + sizeof(o);
++}
++
++struct SprOp
++{
++  Interpreter* interpreter;
++  void (*generic)(Interpreter&, UGeckoInstruction);
++  UGeckoInstruction inst;
++  u16 index;
++  u8 r, user_ok;
++};
++s32 Mtspr(PowerPCState& ps, const SprOp& o)
++{
++  if (ps.msr.PR && !o.user_ok) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  ps.spr[o.index] = ps.gpr[o.r];
++  return kSlot + sizeof(o);
++}
++s32 Mfspr(PowerPCState& ps, const SprOp& o)
++{
++  if (ps.msr.PR && !o.user_ok) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  ps.gpr[o.r] = ps.spr[o.index];
++  return kSlot + sizeof(o);
++}
++
++struct DcbOp
++{
++  const NWMemCtx* ctx;
++  Interpreter* interpreter;
++  void (*generic)(Interpreter&, UGeckoInstruction);
++  UGeckoInstruction inst;
++  u8 a, b, pad0, pad1;
++};
++s32 Dcbi(PowerPCState& ps, const DcbOp& o)
++{
++  const u32 address = ((o.a ? ps.gpr[o.a] : 0) + ps.gpr[o.b]) & ~0x1Fu;
++  if (!ps.msr.PR && !ps.m_enable_dcache &&
++      (!ps.msr.DR ||
++       (o.ctx->dbat[address >> PowerPC::BAT_INDEX_SHIFT] & PowerPC::BAT_MAPPED_BIT) != 0))
++  {
++    return kSlot + sizeof(o);
++  }
++  o.generic(*o.interpreter, o.inst);
++  return kSlot + sizeof(o);
++}
++#endif
++
+ struct BranchOp
+ {
+   Interpreter* interpreter;
+@@ -669,6 +841,52 @@ s32 Direct(PowerPCState& ps, const DirectOps& o)
+ 
+ }
+ 
++#if NW_CI_THREADED && NW_CI_BLOCKLINK
++template <auto F>
++void CachedInterpreter::NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self)
++{
++  using BranchOperands = OperandsOf<F>;
++  const u8* const ops = self + sizeof(AnyCallback);
++  [[clang::always_inline]] F(ppc_state, *reinterpret_cast<const BranchOperands*>(ops));
++  const auto& end = *reinterpret_cast<const EndBlockLinkedOperands*>(ops + sizeof(BranchOperands));
++  if (const u8* dest = EndBlockLinkedNext(ppc_state, end))
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
++}
++
++template <auto F>
++void CachedInterpreter::NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self)
++{
++  using BranchOperands = OperandsOf<F>;
++  const u8* const ops = self + sizeof(AnyCallback);
++  [[clang::always_inline]] F(ppc_state, *reinterpret_cast<const BranchOperands*>(ops));
++  const auto& end =
++      *reinterpret_cast<const EndBlockDispatchOperands*>(ops + sizeof(BranchOperands));
++  if (const u8* dest = EndBlockDispatchNext(ppc_state, end))
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
++}
++#endif
++
++template <auto F>
++void CachedInterpreter::NWWriteBranch(const OperandsOf<F>& operands)
++{
++#if NW_CI_THREADED && NW_CI_BLOCKLINK
++  static const bool enabled = [] {
++    const char* e = getenv("NW_BRANCH_END");
++    return !(e && e[0] == '0');
++  }();
++  m_nw_fpu_check = {};
++  u8* const start = GetWritableCodePtr();
++  WriteT<F>(operands);
++  if (enabled && !HasWriteFailed())
++  {
++    m_nw_branch_end = {start, GetWritableCodePtr(), sizeof(operands), &NWBranchEndLinked<F>,
++                       &NWBranchEndDispatch<F>};
++  }
++#else
++  WriteT<F>(operands);
++#endif
++}
++
+ bool CachedInterpreter::NWWriteSpecialized(const PPCAnalyst::CodeOp& op)
+ {
+ #if NW_CI_FP
+@@ -715,6 +933,10 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   s_ctx.memory = &m_system.GetMemory();
+   s_ctx.memchecks = &m_system.GetPowerPC().GetMemChecks();
+   s_ctx.dbat = m_system.GetMMU().GetDBATTable().data();
++#if NW_CI_HOST_DBAT
++  m_system.GetMMU().RefreshHostDBATTable();
++  s_ctx.host_dbat = m_system.GetMMU().GetHostDBATTable();
++#endif
+   s_ctx.gpfifo = &m_system.GetGPFifo();
+ #if NW_CI_CTX_CACHE
+   {
+@@ -796,6 +1018,83 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+ #undef NW_PSQ_CASE
+     }
+   }
++#endif
++#if NW_CI_MEM_FORMS
++  if (!op.canEndBlock)
++  {
++    using OpFn = void (*)(Interpreter&, UGeckoInstruction);
++#if NW_CI_THREADED
++#define NW_CB(F) std::bit_cast<TCallback>(&ThreadedAdapter<CallbackCast(F)>)
++#else
++#define NW_CB(F) std::bit_cast<TCallback>(AnyCallbackCast(CallbackCast(F)))
++#endif
++    static const std::unordered_map<OpFn, TCallback> s_forms = [] {
++      std::unordered_map<OpFn, TCallback> m;
++      m[&Interpreter::lwzu] = NW_CB((LoadIntN<u32, false, kEAU>));
++      m[&Interpreter::lbzu] = NW_CB((LoadIntN<u8, false, kEAU>));
++      m[&Interpreter::lhzu] = NW_CB((LoadIntN<u16, false, kEAU>));
++      m[&Interpreter::lha] = NW_CB((LoadIntN<u16, true, kEAD>));
++      m[&Interpreter::lhau] = NW_CB((LoadIntN<u16, true, kEAU>));
++      m[&Interpreter::lwzx] = NW_CB((LoadIntN<u32, false, kEAX>));
++      m[&Interpreter::lwzux] = NW_CB((LoadIntN<u32, false, kEAUX>));
++      m[&Interpreter::lbzx] = NW_CB((LoadIntN<u8, false, kEAX>));
++      m[&Interpreter::lbzux] = NW_CB((LoadIntN<u8, false, kEAUX>));
++      m[&Interpreter::lhzx] = NW_CB((LoadIntN<u16, false, kEAX>));
++      m[&Interpreter::lhzux] = NW_CB((LoadIntN<u16, false, kEAUX>));
++      m[&Interpreter::lhax] = NW_CB((LoadIntN<u16, true, kEAX>));
++      m[&Interpreter::lhaux] = NW_CB((LoadIntN<u16, true, kEAUX>));
++      m[&Interpreter::stbu] = NW_CB((StoreIntN<u8, kEAU>));
++      m[&Interpreter::sthu] = NW_CB((StoreIntN<u16, kEAU>));
++      m[&Interpreter::stwx] = NW_CB((StoreIntN<u32, kEAX>));
++      m[&Interpreter::stwux] = NW_CB((StoreIntN<u32, kEAUX>));
++      m[&Interpreter::stbx] = NW_CB((StoreIntN<u8, kEAX>));
++      m[&Interpreter::stbux] = NW_CB((StoreIntN<u8, kEAUX>));
++      m[&Interpreter::sthx] = NW_CB((StoreIntN<u16, kEAX>));
++      m[&Interpreter::sthux] = NW_CB((StoreIntN<u16, kEAUX>));
++      m[&Interpreter::lfsu] = NW_CB((LoadFloatN<false, kEAU>));
++      m[&Interpreter::lfsx] = NW_CB((LoadFloatN<false, kEAX>));
++      m[&Interpreter::lfsux] = NW_CB((LoadFloatN<false, kEAUX>));
++      m[&Interpreter::lfdu] = NW_CB((LoadFloatN<true, kEAU>));
++      m[&Interpreter::lfdx] = NW_CB((LoadFloatN<true, kEAX>));
++      m[&Interpreter::lfdux] = NW_CB((LoadFloatN<true, kEAUX>));
++      m[&Interpreter::stfsu] = NW_CB((StoreFloatN<false, kEAU>));
++      m[&Interpreter::stfsx] = NW_CB((StoreFloatN<false, kEAX>));
++      m[&Interpreter::stfsux] = NW_CB((StoreFloatN<false, kEAUX>));
++      m[&Interpreter::stfdu] = NW_CB((StoreFloatN<true, kEAU>));
++      m[&Interpreter::stfdx] = NW_CB((StoreFloatN<true, kEAX>));
++      m[&Interpreter::stfdux] = NW_CB((StoreFloatN<true, kEAUX>));
++      return m;
++    }();
++    const OpFn fn = Interpreter::GetInterpreterOp(inst);
++    if (const auto it = s_forms.find(fn); it != s_forms.end())
++    {
++      const MemOpN n{&s_ctx, u8(inst.RD), u8(inst.RA), u8(inst.RB), 0, u32(s32(inst.SIMM_16))};
++      WriteRawT(it->second, n);
++      return true;
++    }
++    if (fn == &Interpreter::mtspr || fn == &Interpreter::mfspr)
++    {
++      const u32 index = fn == &Interpreter::mtspr ? (inst.SPRU << 5) | (inst.SPRL & 0x1F) :
++                                                    ((inst.SPR & 0x1F) << 5) + ((inst.SPR >> 5) & 0x1F);
++      const bool user_ok = index == SPR_LR || index == SPR_CTR;
++      if (user_ok || (index >= SPR_GQR0 && index < SPR_GQR0 + 8))
++      {
++        const SprOp o{&m_system.GetInterpreter(), fn, inst, u16(index), u8(inst.RD), u8(user_ok)};
++        if (fn == &Interpreter::mtspr)
++          WriteT<CallbackCast(Mtspr)>(o);
++        else
++          WriteT<CallbackCast(Mfspr)>(o);
++        return true;
++      }
++    }
++    if (fn == &Interpreter::dcbi)
++    {
++      WriteT<CallbackCast(Dcbi)>(
++          {&s_ctx, &m_system.GetInterpreter(), fn, inst, u8(inst.RA), u8(inst.RB), 0, 0});
++      return true;
++    }
++#undef NW_CB
++  }
+ #endif
+   switch (inst.OPCD)
+   {
+@@ -991,7 +1290,7 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     if (!op.canEndBlock)
+       return false;
+     const u32 target = u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : pc);
+-    WriteT<CallbackCast(B)>(branch(target, 0, 0, u8(inst.LK)));
++    NWWriteBranch<CallbackCast(B)>(branch(target, 0, 0, u8(inst.LK)));
+     return true;
+   }
+   case 16:
+@@ -1022,15 +1321,15 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+       const auto br = branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK));
+       switch (inst.BI & 3)
+       {
+-      case 0: WriteT<CallbackCast(BcCond<0>)>(br); break;
+-      case 1: WriteT<CallbackCast(BcCond<1>)>(br); break;
+-      case 2: WriteT<CallbackCast(BcCond<2>)>(br); break;
+-      default: WriteT<CallbackCast(BcCond<3>)>(br); break;
++      case 0: NWWriteBranch<CallbackCast(BcCond<0>)>(br); break;
++      case 1: NWWriteBranch<CallbackCast(BcCond<1>)>(br); break;
++      case 2: NWWriteBranch<CallbackCast(BcCond<2>)>(br); break;
++      default: NWWriteBranch<CallbackCast(BcCond<3>)>(br); break;
+       }
+       return true;
+     }
+ #endif
+-    WriteT<CallbackCast(Bc)>(branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)));
++    NWWriteBranch<CallbackCast(Bc)>(branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)));
+     return true;
+   }
+   case 19:
+@@ -1039,11 +1338,11 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+ #if NW_CI_BC_SPEC
+       if (s_ctx.bcspec && (inst.BO_2 & 0x14) == 0x14)
+       {
+-        WriteT<CallbackCast(BclrAlways)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++        NWWriteBranch<CallbackCast(BclrAlways)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
+         return true;
+       }
+ #endif
+-      WriteT<CallbackCast(Bclr)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++      NWWriteBranch<CallbackCast(Bclr)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
+       return true;
+     }
+     return false;
+@@ -1120,7 +1419,11 @@ int NWPsqSelfTest(u64 iterations, u64 seed)
+   Interpreter& interp = system.GetInterpreter();
+   PowerPCState& ps = system.GetPPCState();
+   NWMemCtx ctx{&system.GetMMU(), &memory, &system.GetPowerPC().GetMemChecks(),
+-               system.GetMMU().GetDBATTable().data(), &system.GetGPFifo(), true, true};
++               system.GetMMU().GetDBATTable().data(),
++#if NW_CI_HOST_DBAT
++               system.GetMMU().GetHostDBATTable(),
++#endif
++               &system.GetGPFifo(), true, true};
+ #if NW_CI_CTX_CACHE
+   ctx.ram = memory.GetRAM();
+   ctx.exram = memory.GetEXRAM();
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitBase.h b/Source/Core/Core/PowerPC/JitCommon/JitBase.h
+index 7cee1a2966..51d5fcea71 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitBase.h
++++ b/Source/Core/Core/PowerPC/JitCommon/JitBase.h
+@@ -230,6 +230,8 @@ public:
+ 
+   virtual bool WantsPageTableMappings() const;
+ 
++  virtual bool UsesExceptionCheckAddresses() const { return true; }
++
+   virtual bool HandleFault(uintptr_t access_address, SContext* ctx) = 0;
+   bool HandleStackFault();
+ 
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.h b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+index 12977813a4..9dc8f92ee0 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.h
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+@@ -153,6 +153,16 @@ public:
+   // assembly version.)
+   const u8* Dispatch();
+ 
++  const u8* LookupFastEntry(u32 pc, u32 feature_flags) const
++  {
++    if (m_entry_points_ptr)
++      return m_entry_points_ptr[(static_cast<size_t>(feature_flags) << 30) | (pc >> 2)];
++    const JitBlock* block = m_fast_block_map_fallback[(pc >> 2) & FAST_BLOCK_MAP_FALLBACK_MASK];
++    if (block && block->effectiveAddress == pc && block->feature_flags == feature_flags)
++      return block->normalEntry;
++    return nullptr;
++  }
++
+   void InvalidateICache(u32 address, u32 length, bool forced);
+   void InvalidateICacheLine(u32 address);
+   void ErasePhysicalRange(u32 address, u32 length);
+diff --git a/Source/Core/Core/PowerPC/JitInterface.cpp b/Source/Core/Core/PowerPC/JitInterface.cpp
+index ea6741502e..3bbddac26e 100644
+--- a/Source/Core/Core/PowerPC/JitInterface.cpp
++++ b/Source/Core/Core/PowerPC/JitInterface.cpp
+@@ -310,7 +310,7 @@ void JitInterface::InvalidateICacheLinesFromJIT(JitInterface& jit_interface, u32
+ 
+ void JitInterface::CompileExceptionCheck(ExceptionType type)
+ {
+-  if (!m_jit)
++  if (!m_jit || !m_jit->UsesExceptionCheckAddresses())
+     return;
+ 
+   Common::LazyMemoryRegionBitSet* exception_addresses = nullptr;
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+index af439111d8..e6019afc7a 100644
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -2125,10 +2125,51 @@ void MMU::DBATUpdated()
+     ReloadPageTable();
+ #endif
+ 
++  UpdateHostDBATTable();
++
+   // IsOptimizable*Address and dcbz depends on the BAT mapping, so we need a flush here.
+   m_system.GetJitInterface().ClearSafe();
+ }
+ 
++void MMU::UpdateHostDBATTable()
++{
++  static const bool mem2 = [] {
++    const char* e = getenv("NW_MEM2");
++    return !(e && e[0] == '0');
++  }();
++  u8* const ram = m_memory.GetRAM();
++  u8* const exram = m_memory.GetEXRAM();
++  m_host_dbat_ram = ram;
++  m_host_dbat_exram = exram;
++  m_host_dbat_table = {};
++  if (ram == nullptr || m_power_pc.GetMemChecks().HasAny())
++    return;
++  const u32 ram_mask = m_memory.GetRamMask();
++  const u32 exram_size = m_memory.GetExRamSizeReal();
++  for (u32 i = 0; i < BAT_PAGE_COUNT; ++i)
++  {
++    const u32 bat = m_dbat_table[i];
++    if ((bat & BAT_MAPPED_BIT) == 0)
++      continue;
++    const u32 base = bat & BAT_RESULT_MASK & ~(BAT_PAGE_SIZE - 1);
++    u8* host = nullptr;
++    if ((base & 0xF8000000) == 0)
++      host = ram + (base & ram_mask);
++    else if (mem2 && exram != nullptr && (base >> 28) == 0x1 &&
++             (base & 0x0FFFFFFF) + BAT_PAGE_SIZE <= exram_size)
++      host = exram + (base & 0x0FFFFFFF);
++    if (host == nullptr || (reinterpret_cast<uintptr_t>(host) & 1) != 0)
++      continue;
++    m_host_dbat_table[i] = reinterpret_cast<uintptr_t>(host) | ((bat & BAT_WI_BIT) != 0 ? 1 : 0);
++  }
++}
++
++void MMU::RefreshHostDBATTable()
++{
++  if (m_host_dbat_ram != m_memory.GetRAM() || m_host_dbat_exram != m_memory.GetEXRAM())
++    UpdateHostDBATTable();
++}
++
+ void MMU::IBATUpdated()
+ {
+   m_ibat_table = {};
+diff --git a/Source/Core/Core/PowerPC/MMU.h b/Source/Core/Core/PowerPC/MMU.h
+index 6edae6ffe9..794d393e81 100644
+--- a/Source/Core/Core/PowerPC/MMU.h
++++ b/Source/Core/Core/PowerPC/MMU.h
+@@ -269,6 +269,9 @@ public:
+   BatTable& GetIBATTable() { return m_ibat_table; }
+   BatTable& GetDBATTable() { return m_dbat_table; }
+ 
++  const uintptr_t* GetHostDBATTable() const { return m_host_dbat_table.data(); }
++  void RefreshHostDBATTable();
++
+ private:
+   enum class TranslateAddressResultEnum : u8
+   {
+@@ -371,6 +374,10 @@ private:
+ 
+   BatTable m_ibat_table;
+   BatTable m_dbat_table;
++  std::array<uintptr_t, BAT_PAGE_COUNT> m_host_dbat_table{};
++  const u8* m_host_dbat_ram = nullptr;
++  const u8* m_host_dbat_exram = nullptr;
++  void UpdateHostDBATTable();
+ 
+   template <typename T>
+   bool NWFastMem1Phys(u32 address, u32* phys, bool* wi, u8** host) const;
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index d74406f0d3..451780f169 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -78,3 +78,11 @@
+ #ifndef NW_CI_CTX_CACHE
+ #define NW_CI_CTX_CACHE 1
+ #endif
++
++#ifndef NW_CI_MEM_FORMS
++#define NW_CI_MEM_FORMS 1
++#endif
++
++#ifndef NW_CI_HOST_DBAT
++#define NW_CI_HOST_DBAT 1
++#endif

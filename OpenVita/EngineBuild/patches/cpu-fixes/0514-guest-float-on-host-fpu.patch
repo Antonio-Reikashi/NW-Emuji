@@ -1,0 +1,670 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 979b4dd2a5..169ca21661 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -25,6 +25,16 @@
+ #ifndef OPENVITA_CPU_OPT_NATIVE_FP
+ #define OPENVITA_CPU_OPT_NATIVE_FP 0
+ #endif
++#ifndef OPENVITA_CPU_OPT_HOST_FPCR
++#if defined(__aarch64__) && OPENVITA_CPU_OPT_NATIVE_FP
++#define OPENVITA_CPU_OPT_HOST_FPCR 1
++#else
++#define OPENVITA_CPU_OPT_HOST_FPCR 0
++#endif
++#endif
++#if OPENVITA_CPU_OPT_HOST_FPCR && !(defined(__aarch64__) && OPENVITA_CPU_OPT_NATIVE_FP)
++#error Host FPCR mode needs an AArch64 host and the native FP paths
++#endif
+ #ifndef OPENVITA_CPU_FIX_BX_UPPER
+ #define OPENVITA_CPU_FIX_BX_UPPER 0
+ #endif
+@@ -443,6 +453,18 @@ public:
+         return executed_ir;
+ #endif
+     }
++#if OPENVITA_CPU_OPT_HOST_FPCR
++    bool host_fp_enabled = true;
++    bool host_fp_active = false;
++    uint64_t host_fp_saved_fpcr = 0, host_fp_saved_fpsr = 0;
++    void host_fp_enter() noexcept;
++    void host_fp_leave() noexcept;
++    void host_fp_collect() noexcept;
++    bool host_fp_on() noexcept {
++        if(!host_fp_active&&host_fp_enabled&&(state.fpscr&0x03f79f00u)==0x03000000u)host_fp_enter();
++        return host_fp_active;
++    }
++#endif
+ #if OPENVITA_CPU_OPT_RUN_BATCH
+     struct StopAt { uint32_t pc; bool thumb; };
+     std::optional<StopAt> stop_at;
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 0eb7263a09..8b549837cd 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include <official_cpu/cached_ir.h>
+ #include "arm_fp.h"
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#include "host_fp.h"
++#endif
+ #include <dynarmic/frontend/A32/a32_ir_emitter.h>
+ #include <dynarmic/interface/A32/config.h>
+ #include <dynarmic/frontend/A32/a32_types.h>
+@@ -1409,10 +1412,31 @@ size_t Engine::run_private_linked(size_t budget,bool single_step) {
+     return count;
+ }
+ #endif
++#if OPENVITA_CPU_OPT_HOST_FPCR
++void Engine::host_fp_enter() noexcept {
++    if(host_fp_active||!host_fp_enabled||!host_fp::guest(state.fpscr))return;
++    host_fp_saved_fpcr=host_fp::get_fpcr();host_fp_saved_fpsr=host_fp::get_fpsr();
++    host_fp::set_fpsr(host_fp_saved_fpsr&~uint64_t(host_fp::flag_mask));
++    host_fp::set_fpcr((host_fp_saved_fpcr&~host_fp::fpcr_mask)|host_fp::fpcr_guest);
++    host_fp_active=true;
++}
++void Engine::host_fp_collect() noexcept {
++    if(host_fp_active)host_fp::collect(state.fpscr);
++}
++void Engine::host_fp_leave() noexcept {
++    if(!host_fp_active)return;
++    host_fp::collect(state.fpscr);
++    host_fp::set_fpcr(host_fp_saved_fpcr);host_fp::set_fpsr(host_fp_saved_fpsr);
++    host_fp_active=false;
++}
++#endif
+ size_t Engine::run(size_t budget,bool single_step) {
+ #if defined(OPENVITA_CPU_DIAGNOSTIC_IR_PROFILE) && OPENVITA_CPU_DIAGNOSTIC_IR_PROFILE
+     maybe_dump_scene_sample();
+ #endif
++#if OPENVITA_CPU_OPT_HOST_FPCR
++    struct HostFP{Engine& e;explicit HostFP(Engine& engine):e(engine){}~HostFP(){e.host_fp_leave();}} host_fp_scope(*this);
++#endif
+ #if OPENVITA_CPU_OPT_BLOCK_LINK
+ #if OPENVITA_CPU_OPT_THREADED_IR
+     if(execution_policy==ExecutionPolicy::PRIVATE_CERTIFIED)return run_threaded(budget,single_step);
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index b8cbbbab20..7ec4a43060 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -739,10 +739,20 @@
+ #define D_G64(i) (uint64_t(DE[i])|(uint64_t(DE[(i)+1])<<32))
+ #define D_S32(i,v) DE[i]=uint32_t(v)
+ #define D_S64(i,v) do{const uint64_t s_=(v);DE[i]=uint32_t(s_);DE[(i)+1]=uint32_t(s_>>32);}while(0)
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define D_FP(W_,kind,a_,b_) ({uint64_t hr_;if(d_hfp)hr_=host_fp::arith<W_>(unsigned(FPArithmetic::kind),a_,b_); \
++        else{const auto r_=TH_ARM_FP(W_,FPArithmetic::kind,a_,b_,state.fpscr,false);state.fpscr|=r_.exceptions;hr_=r_.bits;}hr_;})
++#else
+ #define D_FP(W_,kind,a_,b_) ({const auto r_=TH_ARM_FP(W_,FPArithmetic::kind,a_,b_,state.fpscr,false);state.fpscr|=r_.exceptions;r_.bits;})
++#endif
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define D_HFP_OFF (!d_hfp)
++#else
++#define D_HFP_OFF true
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_FP_STICKY && OPENVITA_CPU_OPT_NATIVE_FP
+ #define D_FPS(W_,kind,a_,b_) ({uint64_t rs_;uint32_t o_; \
+-        if(W_==32&&(state.fpscr&0x00c09f10u)==0x10u&&D_HOST_FP_DEFAULT()&&d_sfp32(FPArithmetic::kind,uint32_t(a_),uint32_t(b_),o_))rs_=o_; \
++        if(W_==32&&D_HFP_OFF&&(state.fpscr&0x00c09f10u)==0x10u&&D_HOST_FP_DEFAULT()&&d_sfp32(FPArithmetic::kind,uint32_t(a_),uint32_t(b_),o_))rs_=o_; \
+         else rs_=D_FP(W_,kind,a_,b_);rs_;})
+ #else
+ #define D_FPS(W_,kind,a_,b_) D_FP(W_,kind,a_,b_)
+@@ -759,7 +769,8 @@
+     L_D_VFP_NMUL##W_:{const uint64_t t=D_FPS(W_,mul,D_G##W_(dop->n),D_G##W_(dop->m));D_S##W_(dop->d,t^SIGN);DN();} \
+     L_D_VFP_NEG##W_:D_S##W_(dop->d,D_G##W_(dop->m)^SIGN);DN(); \
+     L_D_VFP_ABS##W_:D_S##W_(dop->d,D_G##W_(dop->m)&~SIGN);DN(); \
+-    L_D_VFP_SQRT##W_:{const auto r_=arm_fp(W_,FPArithmetic::sqrt,D_G##W_(dop->m),0,state.fpscr,false);state.fpscr|=r_.exceptions;D_S##W_(dop->d,r_.bits);DN();} \
++    L_D_VFP_SQRT##W_:{if(D_HFP_OFF){const auto r_=arm_fp(W_,FPArithmetic::sqrt,D_G##W_(dop->m),0,state.fpscr,false);state.fpscr|=r_.exceptions;D_S##W_(dop->d,r_.bits);} \
++        else D_S##W_(dop->d,D_FP(W_,sqrt,D_G##W_(dop->m),0));DN();} \
+     L_D_VFP_MOV##W_:D_S##W_(dop->d,D_G##W_(dop->m));DN(); \
+     L_D_VFP_MOVI##W_:D_S##W_(dop->d,W_==64?uint64_t(dop->imm)<<32:uint64_t(dop->imm));DN(); \
+     L_D_VFP_CMP##W_:{ \
+@@ -768,11 +779,25 @@
+     D_VFP_W(32,uint64_t(0x80000000u)) D_VFP_W(64,(uint64_t(1)<<63))
+ #undef D_VFP_W
+ #undef D_FPS
++#undef D_HFP_OFF
+     L_D_VMRS_APSR:DCP=(DCP&0x0fffffffu)|(state.fpscr&0xf0000000u);DN();
+     L_D_VMOV_RS:DR[dop->d]=DE[dop->n];DN();
+     L_D_VMOV_SR:DE[dop->d]=DR[dop->n];DN();
+ 
+ #define D_NCTL const uint32_t ctl=FP::FPCR{state.fpscr}.ASIMDStandardValue().Value()
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define D_NHOST_NFP_ADD 0u
++#define D_NHOST_NFP_SUB 1u
++#define D_NHOST_NFP_MUL 2u
++#define D_NHOST_NFP_MLA 3u
++#define D_NHOST_NFP_MLS 4u
++#define D_NHOST_NFPS_MUL 7u
++#define D_NHOST_NFPS_MLA 8u
++#define D_NHOST_NFPS_MLS 9u
++#define D_NHOST(OP) if(d_hfp&&(dop->x==2||dop->x==4)){d_neon_host(D_NHOST_##OP,dop->x,DE.data(),dop->d,dop->n,dop->m);DN();}
++#else
++#define D_NHOST(OP)
++#endif
+ #define D_NF(kind,a_,b_) ({const auto r_=TH_ARM_FP(32,FPArithmetic::kind,a_,b_,ctl,false);state.fpscr|=r_.exceptions;uint32_t(r_.bits);})
+ #if OPENVITA_CPU_OPT_NATIVE_FP
+ #if OPENVITA_CPU_OPT_DIRECT_FP_STICKY
+@@ -788,14 +813,14 @@
+ #else
+ #define D_NEON_V(VEXPR)
+ #endif
+-#define D_NEON3V(OP,BODY,NATIVE,VEXPR) L_D_##OP:{D_NCTL;uint32_t out[4];const unsigned lanes=dop->x; \
++#define D_NEON3V(OP,BODY,NATIVE,VEXPR) L_D_##OP:{D_NHOST(OP) D_NCTL;uint32_t out[4];const unsigned lanes=dop->x; \
+         if(D_HOST_FP_DEFAULT()){uint32_t ix=0;bool ok=true;const bool sticky_=D_NEON_STICKY;(void)sticky_;D_NEON_V(VEXPR) \
+             for(unsigned j=0;j<lanes&&ok;j++){NATIVE;} \
+             if(ok){state.fpscr|=ix;for(unsigned j=0;j<lanes;j++)DE[dop->d+j]=out[j];DN();}} \
+         for(unsigned j=0;j<lanes;j++){BODY;}for(unsigned j=0;j<lanes;j++)DE[dop->d+j]=out[j];DN();}
+ #define D_NEON3(OP,BODY,NATIVE) D_NEON3V(OP,BODY,NATIVE,vok_=false;(void)vo_)
+ #else
+-#define D_NEON3(OP,BODY,NATIVE) L_D_##OP:{D_NCTL;uint32_t out[4];const unsigned lanes=dop->x; \
++#define D_NEON3(OP,BODY,NATIVE) L_D_##OP:{D_NHOST(OP) D_NCTL;uint32_t out[4];const unsigned lanes=dop->x; \
+         for(unsigned j=0;j<lanes;j++){BODY;}for(unsigned j=0;j<lanes;j++)DE[dop->d+j]=out[j];DN();}
+ #define D_NEON3V(OP,BODY,NATIVE,VEXPR) D_NEON3(OP,BODY,NATIVE)
+ #define D_NEON_V(VEXPR)
+@@ -839,6 +864,9 @@
+ #undef D_F25OK
+     L_D_NFP_PADD:{
+         D_NCTL;const uint32_t pa[2]={DE[dop->n],DE[dop->m]},pb[2]={DE[dop->n+1],DE[dop->m+1]};uint32_t out[2];
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        if(d_hfp){host_fp::lanes(0,2,pa,pb,out);DE[dop->d]=out[0];DE[dop->d+1]=out[1];DN();}
++#endif
+ #if OPENVITA_CPU_OPT_NATIVE_FP
+         if(D_HOST_FP_DEFAULT()){uint32_t ix=0;bool ok=true;const bool sticky_=D_NEON_STICKY;(void)sticky_;
+             for(unsigned j=0;j<2&&ok;j++){D_NN(add,pa[j],pb[j],out[j]);}
+@@ -881,6 +909,7 @@
+ #undef D_NN
+ #undef D_NF
+ #undef D_NCTL
++#undef D_NHOST
+ #define D_NBIT(OP,expr) L_D_##OP:{uint64_t out[2]; \
+         for(unsigned j=0;j<dop->x;j++){uint64_t n_,m_,d_;std::memcpy(&n_,&DE[dop->n+2*j],8);std::memcpy(&m_,&DE[dop->m+2*j],8); \
+             std::memcpy(&d_,&DE[dop->d+2*j],8);(void)d_;(void)n_;out[j]=(expr);} \
+@@ -1012,6 +1041,10 @@
+         D_SETQ(dop->d,r);DN();
+     }
+     L_D_NFP_MINMAX:{
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        if(d_hfp&&(dop->x==2||dop->x==4)){uint32_t h_[4];host_fp::lanes(dop->imm?4u:3u,dop->x,&DE[dop->n],&DE[dop->m],h_);
++            for(unsigned j=0;j<dop->x;j++)DE[dop->d+j]=h_[j];DN();}
++#endif
+         const FP::FPCR ctl_=FP::FPCR{state.fpscr}.ASIMDStandardValue();FP::FPSR fpsr_{state.fpscr};uint32_t out[4];
+         for(unsigned j=0;j<dop->x;j++)out[j]=vector_minmax32(DE[dop->n+j],DE[dop->m+j],dop->imm!=0,ctl_,fpsr_);
+         for(unsigned j=0;j<dop->x;j++)DE[dop->d+j]=out[j];
+@@ -1019,6 +1052,9 @@
+     }
+     L_D_VCVT_FI:{
+         const uint32_t v=DE[dop->m];const bool u=dop->x!=0;
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        if(d_hfp){DE[dop->d]=uint32_t(host_fp::from_fixed32<float>(v,u,0));DN();}
++#endif
+         if(u?v<=0x1000000u:(int32_t(v)>=-0x1000000&&int32_t(v)<=0x1000000)) {
+             DE[dop->d]=std::bit_cast<uint32_t>(u?float(v):float(int32_t(v)));DN();
+         }
+@@ -1027,6 +1063,10 @@
+     }
+     L_D_VCVT_IF:{
+         const uint32_t v=DE[dop->m];
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        if(d_hfp){uint32_t h_;const float f_=std::bit_cast<float>(v);
++            if(dop->x?host_fp::to_fixed32<float,false>(f_,0,dop->imm?3u:0u,h_):host_fp::to_fixed32<float,true>(f_,0,dop->imm?3u:0u,h_)){DE[dop->d]=h_;DN();}}
++#endif
+         if(dop->imm) {
+             const uint32_t e_=(v>>23)&0xffu;
+             if(e_>=127&&(dop->x?e_<=157:(e_<=158&&!(v>>31)))) {
+diff --git a/src/execute_op.inc b/src/execute_op.inc
+index 24b9dc1cf5..5271beee82 100644
+--- a/src/execute_op.inc
++++ b/src/execute_op.inc
+@@ -143,8 +143,16 @@
+                 state.cpsr=(state.cpsr&~A32::LocationDescriptor::CPSR_MODE_MASK)|loc.CPSR().Value();
+             }
+             break;
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        case O::A32GetFpscr:host_fp_collect();out.lo=state.fpscr;break;
++        case O::A32SetFpscr:
++            host_fp_collect();state.fpscr=uint32_t(x);
++            if(host_fp_active&&!host_fp::guest(state.fpscr))host_fp_leave();
++            break;
++#else
+         case O::A32GetFpscr:out.lo=state.fpscr;break;
+         case O::A32SetFpscr:state.fpscr=uint32_t(x);break;
++#endif
+         case O::A32GetFpscrNZCV:out.lo=state.fpscr&0xf0000000;break;
+         case O::A32SetFpscrNZCV:state.fpscr=(state.fpscr&0x0fffffff)|a.flags;break;
+         case O::A32DataSynchronizationBarrier: case O::A32DataMemoryBarrier: case O::A32InstructionSynchronizationBarrier:std::atomic_thread_fence(std::memory_order_seq_cst);break;
+@@ -456,40 +464,85 @@
+         case O::FPNeg16:out.lo=x^0x8000;break;
+         case O::FPNeg32:out.lo=x^0x80000000;break;
+         case O::FPNeg64:out.lo=x^0x8000000000000000;break;
+-#define FP_ARITH(name,kind,width) case O::FP##name##width:{const auto result=arm_fp(width,FPArithmetic::kind,x,y,state.fpscr,bool(z));out.lo=result.bits;out.flags=result.nzcv;state.fpscr|=result.exceptions;break;}
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define FP_ARITH_HOST(kind,width) if(host_fp_on()&&host_fp::guest(state.fpscr)){ \
++            if constexpr(FPArithmetic::kind==FPArithmetic::compare)out.flags=width==32?host_fp::compare(std::bit_cast<float>(uint32_t(x)),std::bit_cast<float>(uint32_t(y)),bool(z)):host_fp::compare(std::bit_cast<double>(x),std::bit_cast<double>(y),bool(z)); \
++            else out.lo=host_fp::arith<width>(unsigned(FPArithmetic::kind),x,y); \
++            break;}
++#else
++#define FP_ARITH_HOST(kind,width)
++#endif
++#define FP_ARITH(name,kind,width) case O::FP##name##width:{FP_ARITH_HOST(kind,width) const auto result=arm_fp(width,FPArithmetic::kind,x,y,state.fpscr,bool(z));out.lo=result.bits;out.flags=result.nzcv;state.fpscr|=result.exceptions;break;}
+ #define FP_ARITH_WIDTHS(name,kind) FP_ARITH(name,kind,32);FP_ARITH(name,kind,64)
+         FP_ARITH_WIDTHS(Add,add);FP_ARITH_WIDTHS(Sub,sub);FP_ARITH_WIDTHS(Mul,mul);FP_ARITH_WIDTHS(Div,div);FP_ARITH_WIDTHS(Sqrt,sqrt);FP_ARITH_WIDTHS(Compare,compare);
+ #undef FP_ARITH_WIDTHS
+ #undef FP_ARITH
+-#define FP_VECTOR_TO_FIXED(width,type,unsigned_,name) case O::FPVectorTo##name##Fixed##width:{out.active_bits=a.active_bits;const auto control=get(3).lo?fpcr:fpcr.ASIMDStandardValue();for(unsigned j=0;j<out.active_bits/width;j++)set_lane<width>(out,j,FP::FPToFixed<type>(width,type(lane<width>(a,j)),size_t(y),unsigned_,control,FP::RoundingMode(z),fpsr));break;}
+-#define FP_VECTOR_FROM_FIXED(width,unsigned_,name) case O::FPVectorFrom##name##Fixed##width:{out.active_bits=a.active_bits;for(unsigned j=0;j<out.active_bits/width;j++){const auto result=arm_fixed_to_float(width,width,unsigned_,lane<width>(a,j),unsigned(y),unsigned(z));set_lane<width>(out,j,result.bits);fpsr=fpsr.Value()|result.exceptions;}break;}
++#undef FP_ARITH_HOST
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define FP_VECTOR_FIXED_HOST(width,unsigned_,ctl,call) if(width==32&&host_fp_on()&&host_fp::guest((ctl).Value())&&(a.active_bits==64||a.active_bits==128)){ \
++            uint32_t in_[4],o_[4];for(unsigned j=0;j<4;j++)in_[j]=uint32_t(lane<32>(a,j)); \
++            if(call){for(unsigned j=0;j<a.active_bits/32;j++)set_lane<32>(out,j,o_[j]);break;}}
++#else
++#define FP_VECTOR_FIXED_HOST(width,unsigned_,ctl,call)
++#endif
++#define FP_VECTOR_TO_FIXED(width,type,unsigned_,name) case O::FPVectorTo##name##Fixed##width:{out.active_bits=a.active_bits;const auto control=get(3).lo?fpcr:fpcr.ASIMDStandardValue(); \
++            FP_VECTOR_FIXED_HOST(width,unsigned_,control,(host_fp::vec_to_fixed<unsigned_>(a.active_bits/32,unsigned(y),unsigned(z),in_,o_))) for(unsigned j=0;j<out.active_bits/width;j++)set_lane<width>(out,j,FP::FPToFixed<type>(width,type(lane<width>(a,j)),size_t(y),unsigned_,control,FP::RoundingMode(z),fpsr));break;}
++#define FP_VECTOR_FROM_FIXED(width,unsigned_,name) case O::FPVectorFrom##name##Fixed##width:{out.active_bits=a.active_bits; \
++            FP_VECTOR_FIXED_HOST(width,unsigned_,fpcr.ASIMDStandardValue(),(z==0&&(host_fp::vec_from_fixed(a.active_bits/32,unsigned_,unsigned(y),in_,o_),true))) for(unsigned j=0;j<out.active_bits/width;j++){const auto result=arm_fixed_to_float(width,width,unsigned_,lane<width>(a,j),unsigned(y),unsigned(z));set_lane<width>(out,j,result.bits);fpsr=fpsr.Value()|result.exceptions;}break;}
+ #define FP_VECTOR_FIXED_WIDTH(width,type) FP_VECTOR_TO_FIXED(width,type,false,Signed);FP_VECTOR_FROM_FIXED(width,false,Signed)
+         FP_VECTOR_FIXED_WIDTH(32,uint32_t);FP_VECTOR_FIXED_WIDTH(64,uint64_t);
+-#define FP_VECTOR_UNSIGNED_TO_FIXED(width,type) case O::FPVectorToUnsignedFixed##width:{out.active_bits=a.active_bits;const auto control=get(3).lo?fpcr:fpcr.ASIMDStandardValue();for(unsigned j=0;j<out.active_bits/width;j++)set_lane<width>(out,j,vector_fp_to_unsigned<width,type>(type(lane<width>(a,j)),unsigned(y),control,FP::RoundingMode(z),fpsr));break;}
++#define FP_VECTOR_UNSIGNED_TO_FIXED(width,type) case O::FPVectorToUnsignedFixed##width:{out.active_bits=a.active_bits;const auto control=get(3).lo?fpcr:fpcr.ASIMDStandardValue(); \
++            FP_VECTOR_FIXED_HOST(width,true,control,(host_fp::vec_to_fixed<true>(a.active_bits/32,unsigned(y),unsigned(z),in_,o_))) for(unsigned j=0;j<out.active_bits/width;j++)set_lane<width>(out,j,vector_fp_to_unsigned<width,type>(type(lane<width>(a,j)),unsigned(y),control,FP::RoundingMode(z),fpsr));break;}
+         FP_VECTOR_UNSIGNED_TO_FIXED(32,uint32_t);FP_VECTOR_UNSIGNED_TO_FIXED(64,uint64_t);
+         FP_VECTOR_FROM_FIXED(32,true,Unsigned);FP_VECTOR_FROM_FIXED(64,true,Unsigned);
+ #undef FP_VECTOR_UNSIGNED_TO_FIXED
+ #undef FP_VECTOR_FIXED_WIDTH
+ #undef FP_VECTOR_FROM_FIXED
+ #undef FP_VECTOR_TO_FIXED
++#undef FP_VECTOR_FIXED_HOST
+         case O::FPVectorPairedAddLower32:{
+             out.active_bits=64;
+             const uint32_t control=z?state.fpscr:fpcr.ASIMDStandardValue().Value();
++#if OPENVITA_CPU_OPT_HOST_FPCR
++            if(host_fp_on()&&host_fp::guest(control)) {
++                const uint32_t l[2]={uint32_t(lane<32>(a,0)),uint32_t(lane<32>(b,0))},r[2]={uint32_t(lane<32>(a,1)),uint32_t(lane<32>(b,1))};uint32_t o[2];
++                host_fp::lanes(0,2,l,r,o);set_lane<32>(out,0,o[0]);set_lane<32>(out,1,o[1]);break;
++            }
++#endif
+             const auto first=arm_fp(32,FPArithmetic::add,lane<32>(a,0),lane<32>(a,1),control);
+             const auto second=arm_fp(32,FPArithmetic::add,lane<32>(b,0),lane<32>(b,1),control);
+             set_lane<32>(out,0,first.bits);set_lane<32>(out,1,second.bits);
+             state.fpscr|=first.exceptions|second.exceptions;
+             break;
+         }
+-#define FP_VECTOR_ARITH(name,kind,width) case O::FPVector##name##width:{out.active_bits=std::min(a.active_bits,b.active_bits);const uint32_t control=z?state.fpscr:fpcr.ASIMDStandardValue().Value();for(unsigned j=0;j<out.active_bits/width;j++){const auto r=arm_fp(width,FPArithmetic::kind,lane<width>(a,j),lane<width>(b,j),control);set_lane<width>(out,j,r.bits);state.fpscr|=r.exceptions;}break;}
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define FP_VECTOR_ARITH_HOST(kind,width) if(host_fp_on()&&host_fp::guest(control)){ \
++            if(width==32&&FPArithmetic::kind!=FPArithmetic::div&&(out.active_bits==64||out.active_bits==128)){ \
++                uint32_t l_[4],r_[4],o_[4];for(unsigned j=0;j<4;j++){l_[j]=uint32_t(lane<32>(a,j));r_[j]=uint32_t(lane<32>(b,j));} \
++                host_fp::lanes(unsigned(FPArithmetic::kind),out.active_bits/32,l_,r_,o_);for(unsigned j=0;j<out.active_bits/32;j++)set_lane<32>(out,j,o_[j]); \
++            } else for(unsigned j=0;j<out.active_bits/width;j++)set_lane<width>(out,j,host_fp::arith<width>(unsigned(FPArithmetic::kind),lane<width>(a,j),lane<width>(b,j))); \
++            break;}
++#else
++#define FP_VECTOR_ARITH_HOST(kind,width)
++#endif
++#define FP_VECTOR_ARITH(name,kind,width) case O::FPVector##name##width:{out.active_bits=std::min(a.active_bits,b.active_bits);const uint32_t control=z?state.fpscr:fpcr.ASIMDStandardValue().Value();FP_VECTOR_ARITH_HOST(kind,width) for(unsigned j=0;j<out.active_bits/width;j++){const auto r=arm_fp(width,FPArithmetic::kind,lane<width>(a,j),lane<width>(b,j),control);set_lane<width>(out,j,r.bits);state.fpscr|=r.exceptions;}break;}
+ #define FP_VECTOR_ARITH_WIDTHS(name,kind) FP_VECTOR_ARITH(name,kind,32);FP_VECTOR_ARITH(name,kind,64)
+         FP_VECTOR_ARITH_WIDTHS(Add,add);FP_VECTOR_ARITH_WIDTHS(Sub,sub);FP_VECTOR_ARITH_WIDTHS(Mul,mul);FP_VECTOR_ARITH_WIDTHS(Div,div);
+ #undef FP_VECTOR_ARITH_WIDTHS
+ #undef FP_VECTOR_ARITH
++#undef FP_VECTOR_ARITH_HOST
+         case O::FPVectorMin32:case O::FPVectorMax32:{
+             out.active_bits=std::min(a.active_bits,b.active_bits);
+             const auto control=z?fpcr:fpcr.ASIMDStandardValue();
+             if(control.Value()&0x00009f00u)throw Unsupported(p.start,index,"FPSCR enabled exception traps");
++#if OPENVITA_CPU_OPT_HOST_FPCR
++            if(host_fp_on()&&host_fp::guest(control.Value())&&(out.active_bits==64||out.active_bits==128)) {
++                uint32_t l[4],r[4],o[4];for(unsigned j=0;j<4;j++){l[j]=uint32_t(lane<32>(a,j));r[j]=uint32_t(lane<32>(b,j));}
++                host_fp::lanes(op.opcode==O::FPVectorMax32?4u:3u,out.active_bits/32,l,r,o);
++                for(unsigned j=0;j<out.active_bits/32;j++)set_lane<32>(out,j,o[j]);
++                break;
++            }
++#endif
+             for(unsigned j=0;j<out.active_bits/32;j++)set_lane<32>(out,j,
+                 vector_minmax32(uint32_t(lane<32>(a,j)),uint32_t(lane<32>(b,j)),op.opcode==O::FPVectorMax32,control,fpsr));
+             break;
+@@ -539,16 +592,30 @@
+         FP_CONVERT(FPSingleToDouble,uint64_t,uint32_t);FP_CONVERT(FPSingleToHalf,uint16_t,uint32_t);
+         FP_CONVERT(FPDoubleToHalf,uint16_t,uint64_t);FP_CONVERT(FPDoubleToSingle,uint32_t,uint64_t);
+ #undef FP_CONVERT
+-#define FIXED_TO_FLOAT(kind,width,unsigned_,name,destination) case O::FPFixed##kind##width##To##name:{const auto result=arm_fixed_to_float(destination,width,unsigned_,x,unsigned(y),unsigned(z));out.lo=result.bits;fpsr=fpsr.Value()|result.exceptions;break;}
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define FIXED_TO_FLOAT_HOST(width,unsigned_,destination) if(width<=32&&z==0&&host_fp_on()&&host_fp::guest(state.fpscr)){ \
++            const uint32_t v_=width==16?(unsigned_?uint32_t(uint16_t(x)):uint32_t(int32_t(int16_t(x)))):uint32_t(x); \
++            out.lo=destination==32?host_fp::from_fixed32<float>(v_,unsigned_,unsigned(y)):host_fp::from_fixed32<double>(v_,unsigned_,unsigned(y));break;}
++#else
++#define FIXED_TO_FLOAT_HOST(width,unsigned_,destination)
++#endif
++#define FIXED_TO_FLOAT(kind,width,unsigned_,name,destination) case O::FPFixed##kind##width##To##name:{FIXED_TO_FLOAT_HOST(width,unsigned_,destination) const auto result=arm_fixed_to_float(destination,width,unsigned_,x,unsigned(y),unsigned(z));out.lo=result.bits;fpsr=fpsr.Value()|result.exceptions;break;}
+ #define FIXED_TO_FLOAT_WIDTH(width) FIXED_TO_FLOAT(U,width,true,Single,32);FIXED_TO_FLOAT(S,width,false,Single,32);FIXED_TO_FLOAT(U,width,true,Double,64);FIXED_TO_FLOAT(S,width,false,Double,64)
+         FIXED_TO_FLOAT_WIDTH(16);FIXED_TO_FLOAT_WIDTH(32);FIXED_TO_FLOAT_WIDTH(64);
+ #undef FIXED_TO_FLOAT_WIDTH
+ #undef FIXED_TO_FLOAT
+-#define FP_FIXED(name,type,bits,kind,unsigned_) case O::FP##name##ToFixed##kind##bits:if constexpr(unsigned_&&sizeof(type)>=4)out.lo=scalar_fp_to_unsigned<type>(bits,type(x),unsigned(y),fpcr,FP::RoundingMode(z),fpsr);else out.lo=FP::FPToFixed<type>(bits,type(x),size_t(y),unsigned_,fpcr,FP::RoundingMode(z),fpsr);break
++#undef FIXED_TO_FLOAT_HOST
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define FP_FIXED_HOST(type,bits,unsigned_) if(host_fp_on()&&host_fp::guest(state.fpscr)&&host_fp::to_fixed_bits<type,bits,unsigned_>(x,unsigned(y),unsigned(z),out.lo))break;
++#else
++#define FP_FIXED_HOST(type,bits,unsigned_)
++#endif
++#define FP_FIXED(name,type,bits,kind,unsigned_) case O::FP##name##ToFixed##kind##bits:FP_FIXED_HOST(type,bits,unsigned_) if constexpr(unsigned_&&sizeof(type)>=4)out.lo=scalar_fp_to_unsigned<type>(bits,type(x),unsigned(y),fpcr,FP::RoundingMode(z),fpsr);else out.lo=FP::FPToFixed<type>(bits,type(x),size_t(y),unsigned_,fpcr,FP::RoundingMode(z),fpsr);break
+ #define FP_FIXED_WIDTHS(name,type) FP_FIXED(name,type,16,S,false);FP_FIXED(name,type,32,S,false);FP_FIXED(name,type,64,S,false);FP_FIXED(name,type,16,U,true);FP_FIXED(name,type,32,U,true);FP_FIXED(name,type,64,U,true)
+         FP_FIXED_WIDTHS(Half,uint16_t);FP_FIXED_WIDTHS(Single,uint32_t);FP_FIXED_WIDTHS(Double,uint64_t);
+ #undef FP_FIXED_WIDTHS
+ #undef FP_FIXED
++#undef FP_FIXED_HOST
+ #define FP_ROUND(bits,type) case O::FPRoundInt##bits:out.lo=FP::FPRoundInt<type>(type(x),fpcr,FP::RoundingMode(y),bool(z),fpsr);break
+         FP_ROUND(16,uint16_t);FP_ROUND(32,uint32_t);FP_ROUND(64,uint64_t);
+ #undef FP_ROUND
+diff --git a/src/host_fp.h b/src/host_fp.h
+new file mode 100644
+index 0000000000..453ef842f6
+--- /dev/null
++++ b/src/host_fp.h
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <arm_neon.h>
++#include <bit>
++#include <cstdint>
++#include <type_traits>
++
++namespace official_cpu::host_fp {
++constexpr uint32_t mode_mask = 0x03f79f00u;
++constexpr uint32_t guest_mode = 0x03000000u;
++constexpr uint32_t flag_mask = 0x9fu;
++constexpr uint64_t fpcr_mask = 0x03c00003u;
++constexpr uint64_t fpcr_guest = 0x03000000u;
++
++[[gnu::always_inline]] inline bool guest(uint32_t control) { return (control & mode_mask) == guest_mode; }
++[[gnu::always_inline]] inline uint64_t get_fpcr() { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)::"memory"); return v; }
++[[gnu::always_inline]] inline void set_fpcr(uint64_t v) { __asm__ volatile("msr fpcr, %0" ::"r"(v) : "memory"); }
++[[gnu::always_inline]] inline uint64_t get_fpsr() { uint64_t v; __asm__ volatile("mrs %0, fpsr" : "=r"(v)::"memory"); return v; }
++[[gnu::always_inline]] inline void set_fpsr(uint64_t v) { __asm__ volatile("msr fpsr, %0" ::"r"(v) : "memory"); }
++[[gnu::always_inline]] inline bool host_in_guest_mode() { return (get_fpcr() & fpcr_mask) == fpcr_guest; }
++[[gnu::always_inline]] inline void collect(uint32_t &fpscr) {
++    const uint64_t s = get_fpsr();
++    if (s & flag_mask) {
++        fpscr |= uint32_t(s) & flag_mask;
++        set_fpsr(s & ~uint64_t(flag_mask));
++    }
++}
++
++template <typename T> [[gnu::always_inline]] inline T add(T a, T b) { T r; if constexpr (sizeof(T) == 4) __asm__ volatile("fadd %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); else __asm__ volatile("fadd %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b)); return r; }
++template <typename T> [[gnu::always_inline]] inline T sub(T a, T b) { T r; if constexpr (sizeof(T) == 4) __asm__ volatile("fsub %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); else __asm__ volatile("fsub %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b)); return r; }
++template <typename T> [[gnu::always_inline]] inline T mul(T a, T b) { T r; if constexpr (sizeof(T) == 4) __asm__ volatile("fmul %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); else __asm__ volatile("fmul %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b)); return r; }
++template <typename T> [[gnu::always_inline]] inline T div(T a, T b) { T r; if constexpr (sizeof(T) == 4) __asm__ volatile("fdiv %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); else __asm__ volatile("fdiv %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b)); return r; }
++template <typename T> [[gnu::always_inline]] inline T sqrt(T a) { T r; if constexpr (sizeof(T) == 4) __asm__ volatile("fsqrt %s0, %s1" : "=w"(r) : "w"(a)); else __asm__ volatile("fsqrt %d0, %d1" : "=w"(r) : "w"(a)); return r; }
++template <typename T> [[gnu::always_inline]] inline uint32_t compare(T a, T b, bool signal_quiet) {
++    uint64_t nzcv;
++    if constexpr (sizeof(T) == 4) {
++        if (signal_quiet) __asm__ volatile("fcmpe %s1, %s2\n\tmrs %0, nzcv" : "=r"(nzcv) : "w"(a), "w"(b) : "cc");
++        else __asm__ volatile("fcmp %s1, %s2\n\tmrs %0, nzcv" : "=r"(nzcv) : "w"(a), "w"(b) : "cc");
++    } else {
++        if (signal_quiet) __asm__ volatile("fcmpe %d1, %d2\n\tmrs %0, nzcv" : "=r"(nzcv) : "w"(a), "w"(b) : "cc");
++        else __asm__ volatile("fcmp %d1, %d2\n\tmrs %0, nzcv" : "=r"(nzcv) : "w"(a), "w"(b) : "cc");
++    }
++    return uint32_t(nzcv);
++}
++template <unsigned bits> [[gnu::always_inline]] inline uint64_t arith(unsigned op, uint64_t a, uint64_t b) {
++    using T = std::conditional_t<bits == 32, float, double>;
++    using U = std::conditional_t<bits == 32, uint32_t, uint64_t>;
++    const T x = std::bit_cast<T>(U(a)), y = std::bit_cast<T>(U(b));
++    T r;
++    switch (op) {
++    case 0: r = add(x, y); break;
++    case 1: r = sub(x, y); break;
++    case 2: r = mul(x, y); break;
++    case 3: r = div(x, y); break;
++    default: r = sqrt(x); break;
++    }
++    return std::bit_cast<U>(r);
++}
++
++[[gnu::always_inline]] inline uint32x4_t vec4(unsigned op, uint32x4_t a, uint32x4_t b) {
++    float32x4_t x = vreinterpretq_f32_u32(a), y = vreinterpretq_f32_u32(b), r;
++    switch (op) {
++    case 0: __asm__ volatile("fadd %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(x), "w"(y)); break;
++    case 1: __asm__ volatile("fsub %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(x), "w"(y)); break;
++    case 2: __asm__ volatile("fmul %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(x), "w"(y)); break;
++    case 3: __asm__ volatile("fmin %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(x), "w"(y)); break;
++    default: __asm__ volatile("fmax %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(x), "w"(y)); break;
++    }
++    return vreinterpretq_u32_f32(r);
++}
++[[gnu::always_inline]] inline uint32x2_t vec2(unsigned op, uint32x2_t a, uint32x2_t b) {
++    float32x2_t x = vreinterpret_f32_u32(a), y = vreinterpret_f32_u32(b), r;
++    switch (op) {
++    case 0: __asm__ volatile("fadd %0.2s, %1.2s, %2.2s" : "=w"(r) : "w"(x), "w"(y)); break;
++    case 1: __asm__ volatile("fsub %0.2s, %1.2s, %2.2s" : "=w"(r) : "w"(x), "w"(y)); break;
++    case 2: __asm__ volatile("fmul %0.2s, %1.2s, %2.2s" : "=w"(r) : "w"(x), "w"(y)); break;
++    case 3: __asm__ volatile("fmin %0.2s, %1.2s, %2.2s" : "=w"(r) : "w"(x), "w"(y)); break;
++    default: __asm__ volatile("fmax %0.2s, %1.2s, %2.2s" : "=w"(r) : "w"(x), "w"(y)); break;
++    }
++    return vreinterpret_u32_f32(r);
++}
++[[gnu::always_inline]] inline void lanes(unsigned op, unsigned count, const uint32_t *a, const uint32_t *b, uint32_t *out) {
++    if (count == 4) vst1q_u32(out, vec4(op, vld1q_u32(a), vld1q_u32(b)));
++    else vst1_u32(out, vec2(op, vld1_u32(a), vld1_u32(b)));
++}
++
++template <typename T, bool is_unsigned, unsigned f> [[gnu::always_inline]] inline uint32_t to_fixed_zero(T v) {
++    uint32_t r;
++    if constexpr (sizeof(T) == 4) {
++        if constexpr (is_unsigned) __asm__ volatile("fcvtzu %w0, %s1, %2" : "=r"(r) : "w"(v), "i"(f));
++        else __asm__ volatile("fcvtzs %w0, %s1, %2" : "=r"(r) : "w"(v), "i"(f));
++    } else {
++        if constexpr (is_unsigned) __asm__ volatile("fcvtzu %w0, %d1, %2" : "=r"(r) : "w"(v), "i"(f));
++        else __asm__ volatile("fcvtzs %w0, %d1, %2" : "=r"(r) : "w"(v), "i"(f));
++    }
++    return r;
++}
++template <typename T, bool is_unsigned> [[gnu::always_inline]] inline uint32_t to_int_nearest(T v) {
++    uint32_t r;
++    if constexpr (sizeof(T) == 4) {
++        if constexpr (is_unsigned) __asm__ volatile("fcvtnu %w0, %s1" : "=r"(r) : "w"(v));
++        else __asm__ volatile("fcvtns %w0, %s1" : "=r"(r) : "w"(v));
++    } else {
++        if constexpr (is_unsigned) __asm__ volatile("fcvtnu %w0, %d1" : "=r"(r) : "w"(v));
++        else __asm__ volatile("fcvtns %w0, %d1" : "=r"(r) : "w"(v));
++    }
++    return r;
++}
++#define OFFICIAL_HOST_FP_FBITS(X) \
++    X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) \
++    X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31) X(32)
++template <typename T, bool is_unsigned> inline bool to_fixed32(T v, unsigned fbits, unsigned rounding, uint32_t &out) {
++    if (rounding == 0 && fbits == 0) { out = to_int_nearest<T, is_unsigned>(v); return true; }
++    if (rounding != 3) return false;
++    switch (fbits) {
++    case 0: {
++        uint32_t r;
++        if constexpr (sizeof(T) == 4) {
++            if constexpr (is_unsigned) __asm__ volatile("fcvtzu %w0, %s1" : "=r"(r) : "w"(v));
++            else __asm__ volatile("fcvtzs %w0, %s1" : "=r"(r) : "w"(v));
++        } else {
++            if constexpr (is_unsigned) __asm__ volatile("fcvtzu %w0, %d1" : "=r"(r) : "w"(v));
++            else __asm__ volatile("fcvtzs %w0, %d1" : "=r"(r) : "w"(v));
++        }
++        out = r;
++        return true;
++    }
++#define X(n) case n: out = to_fixed_zero<T, is_unsigned, n>(v); return true;
++        OFFICIAL_HOST_FP_FBITS(X)
++#undef X
++    default: return false;
++    }
++}
++template <typename type, unsigned bits, bool is_unsigned> inline bool to_fixed_bits(uint64_t x, unsigned fbits, unsigned rounding, uint64_t &out) {
++    if constexpr (bits != 32 || sizeof(type) < 4) {
++        return false;
++    } else {
++        using F = std::conditional_t<sizeof(type) == 4, float, double>;
++        uint32_t r;
++        if (!to_fixed32<F, is_unsigned>(std::bit_cast<F>(type(x)), fbits, rounding, r)) return false;
++        out = r;
++        return true;
++    }
++}
++template <bool is_unsigned, unsigned f> [[gnu::always_inline]] inline void vec_to_fixed_n(unsigned count, const uint32_t *in, uint32_t *out) {
++    if (count == 4) {
++        uint32x4_t r; const uint32x4_t v = vld1q_u32(in);
++        if constexpr (f == 0) { if constexpr (is_unsigned) __asm__ volatile("fcvtzu %0.4s, %1.4s" : "=w"(r) : "w"(v)); else __asm__ volatile("fcvtzs %0.4s, %1.4s" : "=w"(r) : "w"(v)); }
++        else { if constexpr (is_unsigned) __asm__ volatile("fcvtzu %0.4s, %1.4s, %2" : "=w"(r) : "w"(v), "i"(f)); else __asm__ volatile("fcvtzs %0.4s, %1.4s, %2" : "=w"(r) : "w"(v), "i"(f)); }
++        vst1q_u32(out, r);
++    } else {
++        uint32x2_t r; const uint32x2_t v = vld1_u32(in);
++        if constexpr (f == 0) { if constexpr (is_unsigned) __asm__ volatile("fcvtzu %0.2s, %1.2s" : "=w"(r) : "w"(v)); else __asm__ volatile("fcvtzs %0.2s, %1.2s" : "=w"(r) : "w"(v)); }
++        else { if constexpr (is_unsigned) __asm__ volatile("fcvtzu %0.2s, %1.2s, %2" : "=w"(r) : "w"(v), "i"(f)); else __asm__ volatile("fcvtzs %0.2s, %1.2s, %2" : "=w"(r) : "w"(v), "i"(f)); }
++        vst1_u32(out, r);
++    }
++}
++template <bool is_unsigned> inline bool vec_to_fixed(unsigned count, unsigned fbits, unsigned rounding, const uint32_t *in, uint32_t *out) {
++    if (rounding != 3 || (count != 2 && count != 4)) return false;
++    switch (fbits) {
++    case 0: vec_to_fixed_n<is_unsigned, 0>(count, in, out); return true;
++#define X(n) case n: vec_to_fixed_n<is_unsigned, n>(count, in, out); return true;
++        OFFICIAL_HOST_FP_FBITS(X)
++#undef X
++    default: return false;
++    }
++}
++template <typename T> [[gnu::always_inline]] inline T pow2_neg(unsigned fbits) {
++    if constexpr (sizeof(T) == 4) return std::bit_cast<float>(uint32_t(127 - fbits) << 23);
++    else return std::bit_cast<double>(uint64_t(1023 - fbits) << 52);
++}
++template <typename T> inline uint64_t from_fixed32(uint32_t v, bool is_unsigned, unsigned fbits) {
++    T r;
++    if constexpr (sizeof(T) == 4) {
++        if (is_unsigned) __asm__ volatile("ucvtf %s0, %w1" : "=w"(r) : "r"(v));
++        else __asm__ volatile("scvtf %s0, %w1" : "=w"(r) : "r"(v));
++    } else {
++        if (is_unsigned) __asm__ volatile("ucvtf %d0, %w1" : "=w"(r) : "r"(v));
++        else __asm__ volatile("scvtf %d0, %w1" : "=w"(r) : "r"(v));
++    }
++    if (fbits) r = mul(r, pow2_neg<T>(fbits));
++    using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
++    return std::bit_cast<U>(r);
++}
++inline void vec_from_fixed(unsigned count, bool is_unsigned, unsigned fbits, const uint32_t *in, uint32_t *out) {
++    for (unsigned j = 0; j < count; j++) out[j] = uint32_t(from_fixed32<float>(in[j], is_unsigned, fbits));
++}
++}
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 00a676bcb3..41eb8faff1 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -150,6 +150,13 @@ inline bool th_host_fp_default() noexcept {
+ }
+ [[gnu::noinline]] FPResult th_arm_fp(unsigned bits,FPArithmetic op,uint64_t a,uint64_t b,uint32_t fpscr,bool q) {
+     FPResult out;
++#if OPENVITA_CPU_OPT_HOST_FPCR
++    if(host_fp::guest(fpscr)&&host_fp::host_in_guest_mode()) {
++        if(op==FPArithmetic::compare)
++            return {0,0,bits==32?host_fp::compare(std::bit_cast<float>(uint32_t(a)),std::bit_cast<float>(uint32_t(b)),q):host_fp::compare(std::bit_cast<double>(a),std::bit_cast<double>(b),q)};
++        return {bits==32?host_fp::arith<32>(unsigned(op),a,b):host_fp::arith<64>(unsigned(op),a,b),0,0};
++    }
++#endif
+     const bool native=th_host_fp_default();
+     if(native&&!q) {
+         if(bits==32?th_native_fp<32>(op,a,b,fpscr,out):th_native_fp<64>(op,a,b,fpscr,out))return out;
+@@ -1043,7 +1050,9 @@ size_t Engine::run_threaded(size_t budget,bool single_step,const void* const** t
+         TH_LO(state.fpscr&0xf0000000);TH_NEXT();
+     L_SETFPSCRNZCV_S:
+         state.fpscr=(state.fpscr&0x0fffffff)|TH_VALUE(op->a).flags;TH_OUT((void)0);TH_NEXT();
+-#if OPENVITA_CPU_OPT_NATIVE_FP
++#if OPENVITA_CPU_OPT_NATIVE_FP && OPENVITA_CPU_OPT_HOST_FPCR
++#define TH_ARM_FP(...) (host_fp_on(),th_arm_fp(__VA_ARGS__))
++#elif OPENVITA_CPU_OPT_NATIVE_FP
+ #define TH_ARM_FP(...) th_arm_fp(__VA_ARGS__)
+ #else
+ #define TH_ARM_FP(...) arm_fp(__VA_ARGS__)
+@@ -1063,20 +1072,37 @@ size_t Engine::run_threaded(size_t budget,bool single_step,const void* const** t
+     L_VANDNOT_SS:{const RuntimeValue&a=TH_VALUE(op->a),&b=TH_VALUE(op->b);const uint64_t lo=a.lo&~b.lo,hi=a.hi&~b.hi;const uint16_t ab=std::min(a.active_bits,b.active_bits);TH_OUT(o_.lo=lo;o_.hi=hi;o_.active_bits=ab);TH_NEXT();}
+     L_VZEROUPPER_S:{const uint64_t lo=TH_VALUE(op->a).lo;TH_OUT(o_.lo=lo;o_.hi=0;o_.active_bits=64);TH_NEXT();}
+ #if OPENVITA_CPU_OPT_WIDE_COVERAGE
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define TH_FPV_HOST(kind) if(host_fp_on()&&host_fp::guest(control)&&(o_.active_bits==64||o_.active_bits==128)){ \
++            uint32_t l_[4],r_[4],h_[4];for(unsigned j=0;j<4;j++){l_[j]=uint32_t(lane<32>(a,j));r_[j]=uint32_t(lane<32>(b,j));} \
++            host_fp::lanes(unsigned(FPArithmetic::kind),o_.active_bits/32,l_,r_,h_);for(unsigned j=0;j<o_.active_bits/32;j++)set_lane<32>(o_,j,h_[j]); \
++            *reinterpret_cast<RuntimeValue*>(F+op->dst)=o_;TH_NEXT();}
++#else
++#define TH_FPV_HOST(kind)
++#endif
+ #define TH_FPV(N,kind) L_##N##_SS:{const RuntimeValue&a=TH_VALUE(op->a),&b=TH_VALUE(op->b);RuntimeValue o_{}; \
+         o_.active_bits=std::min(a.active_bits,b.active_bits); \
+         const uint32_t control=op->aux?state.fpscr:FP::FPCR{state.fpscr}.ASIMDStandardValue().Value(); \
++        TH_FPV_HOST(kind) \
+         for(unsigned j=0;j<o_.active_bits/32;j++){const auto r=TH_ARM_FP(32,FPArithmetic::kind,lane<32>(a,j),lane<32>(b,j),control,false);set_lane<32>(o_,j,r.bits);state.fpscr|=r.exceptions;} \
+         *reinterpret_cast<RuntimeValue*>(F+op->dst)=o_;TH_NEXT();}
+     TH_FPV(FPVMUL32,mul) TH_FPV(FPVADD32,add) TH_FPV(FPVSUB32,sub)
+ #undef TH_FPV
++#undef TH_FPV_HOST
+     L_VBCASTEL32_S:{const RuntimeValue& a=TH_VALUE(op->a);RuntimeValue o_{};const uint64_t e=lane<32>(a,op->aux);
+         for(unsigned j=0;j<4;j++)set_lane<32>(o_,j,e);*reinterpret_cast<RuntimeValue*>(F+op->dst)=o_;TH_NEXT();}
+     TH_L1(VBCAST64,{RuntimeValue o_{};set_lane<64>(o_,0,A);set_lane<64>(o_,1,A);*reinterpret_cast<RuntimeValue*>(F+op->dst)=o_;})
+     L_VSHL64_S:{const RuntimeValue v=vector_shift<64,VectorShiftKind::left>(TH_VALUE(op->a),op->aux);
+         *reinterpret_cast<RuntimeValue*>(F+op->dst)=v;TH_NEXT();}
+-    TH_L1(FIXEDU32TOS,{const auto r_=arm_fixed_to_float(32,32,true,A,unsigned(op->b),unsigned(op->c));
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define TH_FIXEDU32TOS_HOST if(op->c==0&&host_fp_on()&&host_fp::guest(state.fpscr)){TH_LO(host_fp::from_fixed32<float>(uint32_t(A),true,unsigned(op->b)));TH_NEXT();}
++#else
++#define TH_FIXEDU32TOS_HOST
++#endif
++    TH_L1(FIXEDU32TOS,{TH_FIXEDU32TOS_HOST
++        const auto r_=arm_fixed_to_float(32,32,true,A,unsigned(op->b),unsigned(op->c));
+         FP::FPSR fpsr_{state.fpscr};fpsr_=fpsr_.Value()|r_.exceptions;TH_LO(r_.bits);state.fpscr|=fpsr_.Value()&0x0000009fu;})
++#undef TH_FIXEDU32TOS_HOST
+     TH_L1(SVC,supervisor_call=uint32_t(A);TH_OUT((void)0))
+ #endif
+     L_END:
+@@ -1230,6 +1256,16 @@ static_assert(sizeof(DirectLinkEntry) <= 4 * sizeof(DirectOp));
+ }
+ #endif
+ #endif
++#if OPENVITA_CPU_OPT_HOST_FPCR
++[[gnu::always_inline]] inline void d_neon_host(unsigned kind,unsigned lanes,uint32_t* e,unsigned d,unsigned n,unsigned m) {
++    uint32_t mm[4],p[4],o[4];
++    const uint32_t* mv=e+m;
++    if(kind>=5){kind-=5;mm[0]=mm[1]=mm[2]=mm[3]=e[m];mv=mm;}
++    if(kind<=2)host_fp::lanes(kind,lanes,e+n,mv,o);
++    else{host_fp::lanes(2,lanes,e+n,mv,p);host_fp::lanes(kind==3?0u:1u,lanes,e+d,p,o);}
++    for(unsigned j=0;j<lanes;j++)e[d+j]=o[j];
++}
++#endif
+ }
+ [[gnu::always_inline]] inline void d_snap_ext(uint32_t* dst,const uint32_t* src,unsigned lo,unsigned hi) {
+     unsigned g=lo>>2;
+@@ -1251,7 +1287,9 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     };
+     static_assert(sizeof(table)/sizeof(table[0])==TH_D_COUNT);
+     if(table_out){*table_out=table;return;}
+-#if OPENVITA_CPU_OPT_NATIVE_FP
++#if OPENVITA_CPU_OPT_NATIVE_FP && OPENVITA_CPU_OPT_HOST_FPCR
++#define TH_ARM_FP(...) (host_fp_on(),th_arm_fp(__VA_ARGS__))
++#elif OPENVITA_CPU_OPT_NATIVE_FP
+ #define TH_ARM_FP(...) th_arm_fp(__VA_ARGS__)
+ #else
+ #define TH_ARM_FP(...) arm_fp(__VA_ARGS__)
+@@ -1260,6 +1298,9 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     const Program* pp=&input->payload;
+     const DirectOp* dop=nullptr;
+     DirectAccess* LG=direct_log.data();
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#define d_hfp host_fp_on()
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_FPCR_ONCE
+     [[maybe_unused]] int d_host_fp=-1;
+ #define D_HOST_FP_DEFAULT() (d_host_fp<0?(d_host_fp=th_host_fp_default()):d_host_fp)
+@@ -1382,6 +1423,9 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+         direct_log_used=size_t(LG-direct_log.data());
+         throw;
+     }
++#if OPENVITA_CPU_OPT_HOST_FPCR
++#undef d_hfp
++#endif
+ #undef TH_ARM_FP
+ }
+ #include "direct_arm_build.inc"

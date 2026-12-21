@@ -1,0 +1,47 @@
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index e225fc39b0..50304b1158 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -129,6 +129,9 @@
+         ++chain->count;
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+     d_chain:
++#endif
++#if OPENVITA_LIGHT_NATIVE_KERNELS && OPENVITA_CPU_OPT_DIRECT_KERNEL_CHAIN
++    d_chain_check:
+ #endif
+         {
+             const ThreadedTerminal* link=chain->last_link;
+@@ -180,10 +183,15 @@
+                 next=static_cast<const PrivateOwner*>(link->memo_owner)->get();
+             }
+             {
+-                if(!next->eligible_for_unchecked||next->direct_status!=1||next->direct_frame!=frame||next->threaded.empty())return;
+ #if OPENVITA_LIGHT_NATIVE_KERNELS && OPENVITA_CPU_OPT_DIRECT_KERNEL_CHAIN
+-                if(next->native_kernel&&!chain->single_step)return;
++                if(next->native_kernel&&!chain->single_step) {
++                    if(!run_native_kernel(next->native_kernel))return;
++                    chain->previous=next;++chain->count;chain->last_link=nullptr;
++                    chain->input=input=next;pp=&next->payload;d_sl=nullptr;
++                    goto d_chain_check;
++                }
+ #endif
++                if(!next->eligible_for_unchecked||next->direct_status!=1||next->direct_frame!=frame||next->threaded.empty())return;
+ #if OPENVITA_CPU_OPT_REG_FUSION
+                 if(next->threaded_frame!=frame)return;
+ #endif
+@@ -356,6 +364,14 @@
+         } else {
+             if(!link->memo_owner||link->memo_aux!=memo_aux||link->memo_generation!=private_generation)return;
+             next=static_cast<const PrivateOwner*>(link->memo_owner)->get();
++#if OPENVITA_LIGHT_NATIVE_KERNELS && OPENVITA_CPU_OPT_DIRECT_KERNEL_CHAIN && OPENVITA_CPU_OPT_CHAIN_ENTRY
++            if(next->native_kernel&&!chain->single_step) {
++                if(!run_native_kernel(next->native_kernel))return;
++                chain->previous=next;++chain->count;chain->last_link=nullptr;
++                chain->input=input=next;pp=&next->payload;d_sl=nullptr;
++                goto d_chain_check;
++            }
++#endif
+             if(!next->eligible_for_unchecked||next->direct_status!=1||next->direct_frame!=frame||next->threaded.empty())return;
+ #if OPENVITA_LIGHT_NATIVE_KERNELS && OPENVITA_CPU_OPT_DIRECT_KERNEL_CHAIN
+             if(next->native_kernel&&!chain->single_step)return;

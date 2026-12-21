@@ -1,0 +1,62 @@
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 00038dd391..0e4ba1c737 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -168,6 +168,9 @@ template<unsigned bits> void set_lane(Value& a,unsigned index,uint64_t value) {
+     const unsigned offset=(index*bits)%64;
+     word=(word&~(mask<<offset))|((value&mask)<<offset);
+ }
++template<unsigned bits> int64_t sign_extend_lane(uint64_t value) {
++    return int64_t(value<<(64-bits))>>(64-bits);
++}
+ template<unsigned bits,class F> Value lanes(Value a,Value b,F function) {
+     Value out;
+     out.active_bits=std::min(a.active_bits,b.active_bits);
+diff --git a/src/execute_op.inc b/src/execute_op.inc
+index af0ab46dbf..24b9dc1cf5 100644
+--- a/src/execute_op.inc
++++ b/src/execute_op.inc
+@@ -358,6 +358,14 @@
+ #define VECTOR_WIDTHS(name,expression) VECTOR_BINARY(name,8,expression);VECTOR_BINARY(name,16,expression);VECTOR_BINARY(name,32,expression);VECTOR_BINARY(name,64,expression)
+         VECTOR_WIDTHS(Add,lhs+rhs);VECTOR_WIDTHS(Sub,lhs-rhs);VECTOR_WIDTHS(Multiply,lhs*rhs);
+         VECTOR_WIDTHS(Equal,lhs==rhs?UINT64_MAX:0);
++#define VECTOR_HALVING(bits) \
++        VECTOR_BINARY(HalvingAddU,bits,(lhs+rhs)>>1);VECTOR_BINARY(RoundingHalvingAddU,bits,(lhs+rhs+1)>>1); \
++        VECTOR_BINARY(HalvingSubU,bits,uint64_t((int64_t(lhs)-int64_t(rhs))>>1)); \
++        VECTOR_BINARY(HalvingAddS,bits,uint64_t((sign_extend_lane<bits>(lhs)+sign_extend_lane<bits>(rhs))>>1)); \
++        VECTOR_BINARY(RoundingHalvingAddS,bits,uint64_t((sign_extend_lane<bits>(lhs)+sign_extend_lane<bits>(rhs)+1)>>1)); \
++        VECTOR_BINARY(HalvingSubS,bits,uint64_t((sign_extend_lane<bits>(lhs)-sign_extend_lane<bits>(rhs))>>1))
++        VECTOR_HALVING(8);VECTOR_HALVING(16);VECTOR_HALVING(32);
++#undef VECTOR_HALVING
+ #if defined(OPENVITA_CPU_OPT_NEON_MINMAX) && OPENVITA_CPU_OPT_NEON_MINMAX
+ #define VECTOR_SMINMAX(bits,T) \
+         VECTOR_BINARY(MinS,bits,uint64_t(std::min(T(lhs),T(rhs))));VECTOR_BINARY(MaxS,bits,uint64_t(std::max(T(lhs),T(rhs)))); \
+diff --git a/src/supported_ops.inc b/src/supported_ops.inc
+index 327a872544..b4df33ec71 100644
+--- a/src/supported_ops.inc
++++ b/src/supported_ops.inc
+@@ -254,6 +254,24 @@ SUPPORTED(VectorAdd16)
+ SUPPORTED(VectorAdd32)
+ SUPPORTED(VectorAdd64)
+ SUPPORTED(VectorAdd8)
++SUPPORTED(VectorHalvingAddU8)
++SUPPORTED(VectorHalvingAddU16)
++SUPPORTED(VectorHalvingAddU32)
++SUPPORTED(VectorHalvingAddS8)
++SUPPORTED(VectorHalvingAddS16)
++SUPPORTED(VectorHalvingAddS32)
++SUPPORTED(VectorHalvingSubU8)
++SUPPORTED(VectorHalvingSubU16)
++SUPPORTED(VectorHalvingSubU32)
++SUPPORTED(VectorHalvingSubS8)
++SUPPORTED(VectorHalvingSubS16)
++SUPPORTED(VectorHalvingSubS32)
++SUPPORTED(VectorRoundingHalvingAddU8)
++SUPPORTED(VectorRoundingHalvingAddU16)
++SUPPORTED(VectorRoundingHalvingAddU32)
++SUPPORTED(VectorRoundingHalvingAddS8)
++SUPPORTED(VectorRoundingHalvingAddS16)
++SUPPORTED(VectorRoundingHalvingAddS32)
+ SUPPORTED(VectorAnd)
+ SUPPORTED(VectorAndNot)
+ SUPPORTED(VectorArithmeticShiftRight16)

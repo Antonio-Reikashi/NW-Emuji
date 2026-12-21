@@ -1,0 +1,34 @@
+diff --git a/src/citra_libretro/libretro_vk.cpp b/src/citra_libretro/libretro_vk.cpp
+index 0a4c66eb50..da766d8ab3 100644
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -697,6 +697,8 @@ void PresentWindow::Present(Frame* frame) {
+         return;
+     }
+ 
++    scheduler.WaitWorker();
++
+     // CRITICAL: Use persistent struct to avoid stack lifetime issues!
+     // RetroArch may cache this pointer for frame duping during pause
+     persistent_libretro_image.image_view = static_cast<VkImageView>(frame->image_view);
+@@ -759,12 +761,19 @@ MasterSemaphoreLibRetro::MasterSemaphoreLibRetro(const Instance& instance_) : in
+ }
+ 
+ MasterSemaphoreLibRetro::~MasterSemaphoreLibRetro() {
+-    // wait_thread will be automatically stopped by jthread destructor
++    wait_thread.request_stop();
++    wait_cv.notify_all();
++    free_cv.notify_all();
++    if (wait_thread.joinable()) wait_thread.join();
+     // Clean up remaining fences
+     const vk::Device device{instance.GetDevice()};
+     for (const auto& fence : free_queue) {
+         device.destroyFence(fence);
+     }
++    while (!wait_queue.empty()) {
++        device.destroyFence(wait_queue.front().first);
++        wait_queue.pop();
++    }
+ }
+ 
+ void MasterSemaphoreLibRetro::Refresh() {}

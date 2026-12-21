@@ -1,0 +1,104 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 0f551f2d82..deddd90023 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -250,6 +250,7 @@ struct PlayerState {
+     AVFormatContext *format{};
+     AVCodecContext *video_context{};
+     AVCodecContext *audio_context{};
++    SwrContext *audio_converter{};
+     int32_t video_stream_id = -1;
+     int32_t audio_stream_id = -1;
+ 
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index a7e1c4def9..55e6bafc3f 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include <codec/state.h>
+ 
++#include <NWAvPlayerPCM.h>
++
+ #include <util/fs.h>
+ #include <util/log.h>
+ 
+@@ -48,6 +50,10 @@ void PlayerState::free_video() {
+     if (video_context)
+         avcodec_free_context(&video_context);
+ 
++    swr_free(&audio_converter);
++    last_channels = 0;
++    last_sample_count = 0;
++    last_sample_rate = 0;
+     if (audio_context)
+         avcodec_free_context(&audio_context);
+ 
+@@ -124,8 +130,12 @@ bool PlayerState::next_packet(int32_t stream_id) {
+         }
+ 
+         AVPacket *packet = av_packet_alloc();
+-        if (av_read_frame(format, packet) != 0)
++        if (!packet)
++            return false;
++        if (av_read_frame(format, packet) != 0) {
++            av_packet_free(&packet);
+             return false;
++        }
+ 
+         if (packet->stream_index == stream_id) {
+             this_queue.push(packet);
+@@ -136,13 +146,16 @@ bool PlayerState::next_packet(int32_t stream_id) {
+ }
+ 
+ std::vector<int16_t> PlayerState::receive_audio() {
+-    if (audio_stream_id < 0)
++    if (audio_stream_id < 0 || !audio_context)
+         return {};
+ 
+     if (video_playing.empty())
+         return {};
+ 
+     AVFrame *frame = av_frame_alloc();
++    if (!frame)
++        return {};
++
+     std::vector<int16_t> data;
+     while (true) {
+         int error = avcodec_receive_frame(audio_context, frame);
+@@ -159,28 +172,18 @@ std::vector<int16_t> PlayerState::receive_audio() {
+                 // Play the next video (if there is any).
+                 switch_video(videos_queue.front());
+                 videos_queue.pop();
++                if (!audio_context)
++                    break;
+                 continue;
+             }
+         }
+ 
+-        LOG_WARN_IF(frame->format != AV_SAMPLE_FMT_FLTP, "Unknown audio format {}.", frame->format);
+-
+-        last_channels = frame->ch_layout.nb_channels;
+-        last_sample_count = frame->nb_samples;
+-        last_sample_rate = frame->sample_rate;
+-
+-        data.resize(frame->nb_samples * frame->ch_layout.nb_channels);
+-
+-        for (int a = 0; a < frame->nb_samples; a++) {
+-            for (int b = 0; b < frame->ch_layout.nb_channels; b++) {
+-                auto *frame_data = reinterpret_cast<float *>(frame->data[b]);
+-                float current_sample = frame_data[a];
+-                int16_t pcm_sample = current_sample * INT16_MAX;
+-
+-                data[a * frame->ch_layout.nb_channels + b] = pcm_sample;
+-            }
++        data = nwvita::avplayer_pcm(audio_converter, *frame);
++        if (!data.empty()) {
++            last_channels = frame->ch_layout.nb_channels;
++            last_sample_count = frame->nb_samples;
++            last_sample_rate = frame->sample_rate;
+         }
+-
+         break;
+     }
+ 

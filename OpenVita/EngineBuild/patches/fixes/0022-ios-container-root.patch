@@ -1,0 +1,22 @@
+diff --git a/vita3k/config/src/config.cpp b/vita3k/config/src/config.cpp
+index 0950032656..0674aa0fd5 100644
+--- a/vita3k/config/src/config.cpp
++++ b/vita3k/config/src/config.cpp
+@@ -315,6 +315,9 @@ static ExitCode parse(Config &cfg, const fs::path &load_path, const fs::path &ro
+         return FileNotFound;
+     }
+ 
++#if NWVITA_IOS_NATIVE
++    cfg.set_vita_fs_path(root_vita_fs_path);
++#else
+     if (cfg.vita_fs_path.empty())
+         cfg.set_vita_fs_path(root_vita_fs_path);
+     else {
+@@ -323,6 +326,7 @@ static ExitCode parse(Config &cfg, const fs::path &load_path, const fs::path &ro
+             return InvalidApplicationPath;
+         }
+     }
++#endif
+ 
+     return Success;
+ }

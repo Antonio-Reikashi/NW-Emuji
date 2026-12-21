@@ -1,0 +1,11 @@
+_NWOfficial*
+_NWVita*
+_OBJC_CLASS_$_NWOfficial*
+_OBJC_METACLASS_$_NWOfficial*
+_OBJC_CLASS_$_NWVita*
+_OBJC_METACLASS_$_NWVita*
+_ZSTD_*
+_FSE_*
+_HUF_*
+_vk*
+__ZN6nwvita*

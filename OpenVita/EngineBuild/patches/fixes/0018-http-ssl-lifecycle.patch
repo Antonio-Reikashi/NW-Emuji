@@ -1,0 +1,131 @@
+diff --git a/vita3k/modules/SceHttp/SceHttp.cpp b/vita3k/modules/SceHttp/SceHttp.cpp
+index 8f1f717e5e..cb597efb05 100644
+--- a/vita3k/modules/SceHttp/SceHttp.cpp
++++ b/vita3k/modules/SceHttp/SceHttp.cpp
+@@ -540,15 +540,19 @@ EXPORT(SceInt, sceHttpCreateTemplate, const char *userAgent, SceHttpVersion http
+     SceInt tmplId = emuenv.http.next_temp;
+     emuenv.http.next_temp++;
+ 
+-    void *ssl_ctx = nullptr;
+-    if (emuenv.http.sslInited)
+-        ssl_ctx = emuenv.http.ssl_ctx;
+-    else
+-        ssl_ctx = SSL_CTX_new(TLS_method());
+-
+-    SSL_CTX_set_mode((SSL_CTX *)ssl_ctx, SSL_MODE_AUTO_RETRY);
++    auto *ctx = static_cast<SSL_CTX *>(emuenv.http.ssl_ctx);
++    const bool own_context = ctx == nullptr;
++    if (own_context)
++        ctx = SSL_CTX_new(TLS_method());
++    if (!ctx)
++        return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_MEMORY);
+ 
+-    auto ssl = SSL_new((SSL_CTX *)ssl_ctx);
++    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
++    auto *ssl = SSL_new(ctx);
++    if (own_context)
++        SSL_CTX_free(ctx);
++    if (!ssl)
++        return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_MEMORY);
+ 
+     emuenv.http.templates.emplace(tmplId, SceTemplate{ std::string(userAgent), httpVer, autoProxyConf, ssl });
+ 
+@@ -765,8 +769,11 @@ EXPORT(SceInt, sceHttpInit, SceSize poolSize) {
+ 
+     STUBBED("ignore poolSize");
+ 
+-    if (emuenv.http.sslInited)
++    if (emuenv.http.sslInited && !emuenv.http.ssl_ctx) {
+         emuenv.http.ssl_ctx = SSL_CTX_new(TLS_method());
++        if (!emuenv.http.ssl_ctx)
++            return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_MEMORY);
++    }
+ 
+     emuenv.http.inited = true;
+ 
+@@ -1359,26 +1366,21 @@ EXPORT(SceInt, sceHttpTerm) {
+     if (!emuenv.http.inited)
+         return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
+ 
+-    // clear everything
+-
+-    for (auto &tmpl : emuenv.http.templates) {
+-        CALL_EXPORT(sceHttpDeleteTemplate, tmpl.first);
+-    }
+-    emuenv.http.templates.clear();
+-
+-    for (auto &conn : emuenv.http.connections) {
+-        CALL_EXPORT(sceHttpDeleteConnection, conn.first);
+-    }
+-    emuenv.http.connections.clear();
+-
+-    for (auto &req : emuenv.http.requests) {
+-        CALL_EXPORT(sceHttpDeleteRequest, req.first);
+-    }
+-    emuenv.http.requests.clear();
++    auto &http = emuenv.http;
++    while (!http.requests.empty())
++        CALL_EXPORT(sceHttpDeleteRequest, http.requests.begin()->first);
++    while (!http.connections.empty())
++        CALL_EXPORT(sceHttpDeleteConnection, http.connections.begin()->first);
++    while (!http.templates.empty())
++        CALL_EXPORT(sceHttpDeleteTemplate, http.templates.begin()->first);
+ 
+-    for (auto &pointer : emuenv.http.guestPointers) {
++    for (const auto &pointer : http.guestPointers)
+         free(emuenv.mem, pointer.address());
+-    }
++    http.guestPointers.clear();
++    SSL_CTX_free(static_cast<SSL_CTX *>(http.ssl_ctx));
++    http.ssl_ctx = nullptr;
++    http.defaultResponseHeaderSize = SCE_HTTP_DEFAULT_RESPONSE_HEADER_MAX;
++    http.inited = false;
+ 
+     return 0;
+ }
+@@ -1541,6 +1543,9 @@ EXPORT(SceInt, sceHttpsDisableOption, SceHttpsFlags sslFlags) {
+     if (!emuenv.http.inited)
+         return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
+ 
++    if (!emuenv.http.sslInited || !emuenv.http.ssl_ctx)
++        return RET_ERROR(SCE_HTTP_ERROR_SSL);
++
+     // TODO: Do sslFlags match the ones of openssl?
+     STUBBED("Directly pass ssl flags to context");
+     SSL_CTX_clear_options((SSL_CTX *)emuenv.http.ssl_ctx, sslFlags);
+@@ -1596,6 +1601,9 @@ EXPORT(SceInt, sceHttpsEnableOption, SceHttpsFlags sslFlags) {
+     if (!emuenv.http.inited)
+         return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
+ 
++    if (!emuenv.http.sslInited || !emuenv.http.ssl_ctx)
++        return RET_ERROR(SCE_HTTP_ERROR_SSL);
++
+     // TODO: Do sslFlags match the ones of openssl?
+     STUBBED("Directly pass ssl flags to context");
+     SSL_CTX_set_options((SSL_CTX *)emuenv.http.ssl_ctx, sslFlags);
+diff --git a/vita3k/modules/SceSsl/SceSsl.cpp b/vita3k/modules/SceSsl/SceSsl.cpp
+index 033d4d6e0e..61dad7a47f 100644
+--- a/vita3k/modules/SceSsl/SceSsl.cpp
++++ b/vita3k/modules/SceSsl/SceSsl.cpp
+@@ -94,8 +94,11 @@ EXPORT(SceInt32, sceSslInit, SceSize poolSize) {
+     SSL_library_init();
+     SSL_load_error_strings();
+ 
+-    if (emuenv.http.inited && !emuenv.http.ssl_ctx)
++    if (emuenv.http.inited && !emuenv.http.ssl_ctx) {
+         emuenv.http.ssl_ctx = SSL_CTX_new(TLS_method());
++        if (!emuenv.http.ssl_ctx)
++            return RET_ERROR(SCE_SSL_ERROR_OUT_OF_MEMORY);
++    }
+ 
+     emuenv.http.sslInited = true;
+ 
+@@ -107,6 +110,8 @@ EXPORT(SceInt32, sceSslTerm) {
+     if (!emuenv.http.sslInited)
+         return RET_ERROR(SCE_SSL_ERROR_BEFORE_INIT);
+ 
++    SSL_CTX_free(static_cast<SSL_CTX *>(emuenv.http.ssl_ctx));
++    emuenv.http.ssl_ctx = nullptr;
+     emuenv.http.sslInited = false;
+ 
+     return 0;

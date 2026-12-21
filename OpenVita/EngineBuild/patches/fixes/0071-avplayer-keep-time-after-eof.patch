@@ -1,0 +1,24 @@
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 5c50e0e347..2e9f15149b 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -196,7 +196,9 @@ void PlayerState::free_video() {
+ }
+ 
+ void PlayerState::finish_source() {
+-    if (looping && input_eof && decoded_frame) {
++    const bool reached_end = input_eof && decoded_frame;
++    const auto final_timestamp = video_enabled && last_video_size.width ? last_video_timestamp : last_audio_timestamp;
++    if (looping && reached_end) {
+         const bool audio = audio_enabled, video = video_enabled;
+         switch_video({ video_playing, current_file });
+         if (!video_playing.empty()) {
+@@ -211,6 +213,8 @@ void PlayerState::finish_source() {
+     }
+     while (video_playing.empty() && !videos_queue.empty())
+         pop_video();
++    if (reached_end && video_playing.empty())
++        last_timestamp = final_timestamp;
+ }
+ 
+ void PlayerState::switch_video(Source source) {

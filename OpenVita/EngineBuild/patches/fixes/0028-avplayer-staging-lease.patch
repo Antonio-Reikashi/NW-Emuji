@@ -1,0 +1,161 @@
+diff --git a/vita3k/codec/include/codec/avplayer_file.h b/vita3k/codec/include/codec/avplayer_file.h
+index c74aa8e566..cea964265a 100644
+--- a/vita3k/codec/include/codec/avplayer_file.h
++++ b/vita3k/codec/include/codec/avplayer_file.h
+@@ -5,9 +5,111 @@
+ 
+ #include <algorithm>
+ 
++#ifdef __APPLE__
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/xattr.h>
++#include <unistd.h>
++
++class AvPlayerCacheLease {
++    static constexpr char marker[] = "com.nihongowayfinder.avplayer.staging";
++    int directory = -1;
++    int owner = -1;
++    std::string leaf;
++
++    static void unlink_same_file(int directory, const char *name, int fd) {
++        struct stat opened{}, named{};
++        if (fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode) &&
++            fstatat(directory, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
++            opened.st_dev == named.st_dev && opened.st_ino == named.st_ino)
++            unlinkat(directory, name, 0);
++    }
++
++    static void collect(int directory) {
++        const int scan = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++        if (scan < 0)
++            return;
++        DIR *entries = fdopendir(scan);
++        if (!entries) {
++            close(scan);
++            return;
++        }
++        while (const auto *entry = readdir(entries)) {
++            const std::string_view name = entry->d_name;
++            if (!name.starts_with("avplayer-") || !name.ends_with(".tmp"))
++                continue;
++            const int fd = openat(directory, entry->d_name,
++                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK | O_CLOEXEC);
++            if (fd < 0)
++                continue;
++            char version = 0;
++            if (fgetxattr(fd, marker, &version, 1, 0, 0) == 1 && version == '1')
++                unlink_same_file(directory, entry->d_name, fd);
++            close(fd);
++        }
++        closedir(entries);
++    }
++
++public:
++    AvPlayerCacheLease() = default;
++    AvPlayerCacheLease(const AvPlayerCacheLease &) = delete;
++    AvPlayerCacheLease &operator=(const AvPlayerCacheLease &) = delete;
++
++    ~AvPlayerCacheLease() {
++        if (owner >= 0) {
++            unlink_same_file(directory, leaf.c_str(), owner);
++            close(owner);
++        }
++        if (directory >= 0)
++            close(directory);
++    }
++
++    static void recover(const fs::path &cache) {
++        const auto private_cache = cache / "avplayer-staging-v1";
++        const int folder = open(private_cache.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++        if (folder >= 0) {
++            collect(folder);
++            close(folder);
++        }
++    }
++
++    bool create(const fs::path &cache, fs::path &path, std::FILE *&stream) {
++        const auto private_cache = cache / "avplayer-staging-v1";
++        if (mkdir(private_cache.c_str(), 0700) < 0 && errno != EEXIST)
++            return false;
++        directory = open(private_cache.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++        if (directory < 0)
++            return false;
++        collect(directory);
++        static std::atomic<uint64_t> next_id{0};
++        do {
++            leaf = fmt::format("avplayer-{}.tmp", next_id.fetch_add(1));
++            owner = openat(directory, leaf.c_str(),
++                O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK | O_CLOEXEC, 0600);
++        } while (owner < 0 && errno == EEXIST);
++        if (owner < 0 || fsetxattr(owner, marker, "1", 1, 0, XATTR_CREATE) != 0)
++            return false;
++        const int writer = fcntl(owner, F_DUPFD_CLOEXEC, 0);
++        if (writer < 0)
++            return false;
++        stream = fdopen(writer, "wb");
++        if (!stream) {
++            close(writer);
++            return false;
++        }
++        path = private_cache / leaf;
++        return true;
++    }
++};
++#endif
++
+ struct AvPlayerTemporaryFile {
+     fs::path path;
+     std::FILE *stream = nullptr;
++#ifdef __APPLE__
++    AvPlayerCacheLease lease;
++#endif
+ 
+     AvPlayerTemporaryFile() = default;
+     AvPlayerTemporaryFile(const AvPlayerTemporaryFile &) = delete;
+@@ -16,10 +118,12 @@ struct AvPlayerTemporaryFile {
+     ~AvPlayerTemporaryFile() {
+         if (stream)
+             std::fclose(stream);
++#ifndef __APPLE__
+         if (!path.empty()) {
+             std::error_code ec;
+             fs::remove(path, ec);
+         }
++#endif
+     }
+ 
+     bool create(const fs::path &directory) {
+@@ -27,6 +131,9 @@ struct AvPlayerTemporaryFile {
+         fs::create_directories(directory, ec);
+         if (ec)
+             return false;
++#ifdef __APPLE__
++        return lease.create(directory, path, stream);
++#else
+         static std::atomic<uint64_t> next_id{0};
+         for (;;) {
+             auto candidate = directory / fmt::format("avplayer-{}.tmp", next_id.fetch_add(1));
+@@ -38,6 +145,7 @@ struct AvPlayerTemporaryFile {
+             if (errno != EEXIST)
+                 return false;
+         }
++#endif
+     }
+ 
+     bool finish() {
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 92498b98fb..b4710a3d19 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -241,6 +241,9 @@ static void run_event_callback(EmuEnvState &emuenv, ThreadState &thread, const P
+ }
+ 
+ LIBRARY_INIT(SceAvPlayer) {
++#ifdef __APPLE__
++    AvPlayerCacheLease::recover(emuenv.cache_path);
++#endif
+     emuenv.kernel.obj_store.create<AvPlayerState>();
+ }
+ 

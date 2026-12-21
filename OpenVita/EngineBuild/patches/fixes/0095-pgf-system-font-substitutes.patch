@@ -1,0 +1,520 @@
+diff --git a/vita3k/modules/CMakeLists.txt b/vita3k/modules/CMakeLists.txt
+index 554a886a6d..2e1d4e88c0 100644
+--- a/vita3k/modules/CMakeLists.txt
++++ b/vita3k/modules/CMakeLists.txt
+@@ -232,6 +232,16 @@ else()
+     target_sources(modules PRIVATE ScePvf/ScePvf.cpp)
+ endif()
+ 
++if(NWVITA_INTEGRATION AND EXISTS "${NWVITA_INTEGRATION}/EngineBuild/fonts")
++    set(_pgf_fonts_default "${NWVITA_INTEGRATION}/EngineBuild/fonts")
++else()
++    set(_pgf_fonts_default "")
++endif()
++set(NWVITA_PGF_FALLBACK_FONTS "${_pgf_fonts_default}" CACHE PATH "Noto Sans JP and KR sources for the PGF system font substitutes")
++if(NWVITA_EXPERIMENTAL_FIRMWARE_HLE AND CMAKE_HOST_APPLE AND NWVITA_PGF_FALLBACK_FONTS)
++    include(ScePgf/fallback/pgf_fallback.cmake)
++endif()
++
+ target_link_libraries(modules PRIVATE app audio camera cheat codec ctrl dialog lang display dlmalloc gxm ime kernel mem motion net ngs np patch regmgr ssl packages printf renderer rtc SDL3::SDL3 substitute touch xxHash::xxhash)
+ target_link_libraries(modules PUBLIC module)
+ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
+diff --git a/vita3k/modules/ScePgf/fallback/make_pgf.mm b/vita3k/modules/ScePgf/fallback/make_pgf.mm
+new file mode 100644
+index 0000000000..4c948b1141
+--- /dev/null
++++ b/vita3k/modules/ScePgf/fallback/make_pgf.mm
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++
++#import <CoreFoundation/CoreFoundation.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <CoreText/CoreText.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace {
++
++struct Bits {
++    std::vector<uint8_t> bytes;
++    size_t pos = 0;
++    void put(uint32_t value, unsigned count) {
++        for (unsigned i = 0; i < count; ++i, ++pos) {
++            if (pos / 8 >= bytes.size())
++                bytes.push_back(0);
++            if (value >> i & 1)
++                bytes[pos / 8] |= uint8_t(1u << (pos % 8));
++        }
++    }
++    void align_words() {
++        bytes.resize((bytes.size() + 3) / 4 * 4, 0);
++    }
++};
++
++unsigned width_for(uint32_t max_value) {
++    unsigned bits = 1;
++    while (bits < 32 && (max_value >> bits))
++        ++bits;
++    return bits;
++}
++
++std::set<uint32_t> character_set(const std::string &name) {
++    std::set<uint32_t> codes;
++    for (uint32_t c = 0x20; c < 0x7f; ++c)
++        codes.insert(c);
++    if (name == "latin") {
++        for (uint32_t c = 0xa0; c < 0x180; ++c)
++            codes.insert(c);
++        for (uint32_t c : {0x2010u, 0x2013u, 0x2014u, 0x2018u, 0x2019u, 0x201au, 0x201cu, 0x201du, 0x201eu,
++                 0x2020u, 0x2021u, 0x2022u, 0x2026u, 0x2030u, 0x2039u, 0x203au, 0x20acu, 0x2122u})
++            codes.insert(c);
++    } else if (name == "kr") {
++        for (uint32_t c = 0x3131; c < 0x318f; ++c)
++            codes.insert(c);
++        for (uint32_t c = 0xac00; c < 0xd7a4; ++c)
++            codes.insert(c);
++        for (uint32_t c : {0x3001u, 0x3002u, 0x300cu, 0x300du, 0x2026u, 0x00b7u, 0x2018u, 0x2019u, 0x201cu, 0x201du})
++            codes.insert(c);
++    } else if (name == "jpn") {
++        for (uint32_t c = 0xff61; c < 0xffa0; ++c)
++            codes.insert(c);
++        for (unsigned lead = 0x81; lead < 0xf0; ++lead) {
++            if (lead >= 0xa0 && lead < 0xe0)
++                continue;
++            for (unsigned trail = 0x40; trail < 0xfd; ++trail) {
++                if (trail == 0x7f)
++                    continue;
++                const UInt8 pair[2] = {UInt8(lead), UInt8(trail)};
++                CFStringRef s = CFStringCreateWithBytes(nullptr, pair, 2, kCFStringEncodingDOSJapanese, false);
++                if (!s)
++                    continue;
++                if (CFStringGetLength(s) == 1) {
++                    const UniChar u = CFStringGetCharacterAtIndex(s, 0);
++                    if (u >= 0x20 && (u < 0xd800 || u > 0xdfff) && u < 0xe000)
++                        codes.insert(u);
++                }
++                CFRelease(s);
++            }
++        }
++    } else {
++        std::fprintf(stderr, "unknown set %s\n", name.c_str());
++        std::exit(2);
++    }
++    return codes;
++}
++
++CTFontRef load_font(const char *path, double em, double weight, double skew) {
++    CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8 *>(path), std::strlen(path), false);
++    CFArrayRef descriptors = CTFontManagerCreateFontDescriptorsFromURL(url);
++    CFRelease(url);
++    if (!descriptors || !CFArrayGetCount(descriptors)) {
++        std::fprintf(stderr, "cannot read %s\n", path);
++        std::exit(1);
++    }
++    CTFontDescriptorRef desc = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descriptors, 0));
++    CFRetain(desc);
++    CFRelease(descriptors);
++    if (weight > 0) {
++        const uint32_t tag = 'wght';
++        CFNumberRef key = CFNumberCreate(nullptr, kCFNumberSInt32Type, &tag);
++        CFNumberRef value = CFNumberCreate(nullptr, kCFNumberDoubleType, &weight);
++        CFDictionaryRef variation = CFDictionaryCreate(nullptr, (const void **)&key, (const void **)&value, 1,
++            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, (const void **)&kCTFontVariationAttribute, (const void **)&variation, 1,
++            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        CTFontDescriptorRef weighted = CTFontDescriptorCreateCopyWithAttributes(desc, attrs);
++        CFRelease(desc);
++        desc = weighted;
++        CFRelease(attrs);
++        CFRelease(variation);
++        CFRelease(key);
++        CFRelease(value);
++    }
++    const CGAffineTransform slant = CGAffineTransformMake(1, 0, skew, 1, 0, 0);
++    CTFontRef font = CTFontCreateWithFontDescriptor(desc, em, &slant);
++    CFRelease(desc);
++    return font;
++}
++
++struct Glyph {
++    int width = 0, height = 0, left = 0, top = 0;
++    int32_t advance = 0;
++    std::vector<uint8_t> coverage;
++};
++
++Glyph rasterize(CTFontRef font, CGGlyph id) {
++    Glyph g;
++    CGSize advance;
++    CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &id, &advance, 1);
++    g.advance = int32_t(std::lround(advance.width * 64));
++    const CGRect box = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &id, nullptr, 1);
++    if (CGRectIsEmpty(box))
++        return g;
++    const int x0 = int(std::floor(box.origin.x)) - 1, y0 = int(std::floor(box.origin.y)) - 1;
++    const int x1 = int(std::ceil(box.origin.x + box.size.width)) + 1, y1 = int(std::ceil(box.origin.y + box.size.height)) + 1;
++    const int w = std::min(x1 - x0, 127), h = std::min(y1 - y0, 127);
++    std::vector<uint8_t> pixels(size_t(w) * h, 0);
++    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
++    CGContextRef ctx = CGBitmapContextCreate(pixels.data(), w, h, 8, w, gray, kCGImageAlphaNone);
++    CGColorSpaceRelease(gray);
++    CGContextSetGrayFillColor(ctx, 1, 1);
++    CGContextSetShouldAntialias(ctx, true);
++    CGContextSetShouldSmoothFonts(ctx, false);
++    const CGPoint origin = CGPointMake(-x0, -y0);
++    CTFontDrawGlyphs(font, &id, &origin, 1, ctx);
++    CGContextRelease(ctx);
++
++    int left = w, right = -1, top = h, bottom = -1;
++    for (int y = 0; y < h; ++y)
++        for (int x = 0; x < w; ++x)
++            if ((pixels[size_t(y) * w + x] * 15 + 127) / 255) {
++                left = std::min(left, x);
++                right = std::max(right, x);
++                top = std::min(top, y);
++                bottom = std::max(bottom, y);
++            }
++    if (right < 0)
++        return g;
++    g.width = right - left + 1;
++    g.height = bottom - top + 1;
++    g.left = x0 + left;
++    g.top = y0 + h - top;
++    g.coverage.resize(size_t(g.width) * g.height);
++    for (int y = 0; y < g.height; ++y)
++        for (int x = 0; x < g.width; ++x)
++            g.coverage[size_t(y) * g.width + x] = uint8_t((pixels[size_t(y + top) * w + x + left] * 15 + 127) / 255);
++    return g;
++}
++
++void encode_rows(Bits &out, const std::vector<uint8_t> &v) {
++    size_t i = 0;
++    while (i < v.size()) {
++        size_t run = 1;
++        while (i + run < v.size() && run < 8 && v[i + run] == v[i])
++            ++run;
++        if (run >= 2) {
++            out.put(unsigned(run - 1), 4);
++            out.put(v[i], 4);
++            i += run;
++            continue;
++        }
++        size_t literal = 1;
++        while (i + literal < v.size() && literal < 8 &&
++            !(i + literal + 1 < v.size() && v[i + literal] == v[i + literal + 1]))
++            ++literal;
++        out.put(unsigned(16 - literal), 4);
++        for (size_t k = 0; k < literal; ++k)
++            out.put(v[i + k], 4);
++        i += literal;
++    }
++}
++
++void put32(std::vector<uint8_t> &b, size_t at, uint32_t v) {
++    for (int i = 0; i < 4; ++i)
++        b[at + i] = uint8_t(v >> (8 * i));
++}
++void put16(std::vector<uint8_t> &b, size_t at, uint16_t v) {
++    b[at] = uint8_t(v);
++    b[at + 1] = uint8_t(v >> 8);
++}
++
++}
++
++int main(int argc, char **argv) {
++    if (argc != 8) {
++        std::fprintf(stderr, "usage: make_pgf <font> <jpn|latin|kr> <em pixels> <weight|0> <skew> <family> <out.pgf>\n");
++        return 2;
++    }
++    const double em = std::atof(argv[3]);
++    CTFontRef font = load_font(argv[1], em, std::atof(argv[4]), std::atof(argv[5]));
++    const auto codes = character_set(argv[2]);
++
++    std::vector<uint32_t> mapped;
++    std::vector<Glyph> glyphs;
++    for (uint32_t code : codes) {
++        const UniChar ch = UniChar(code);
++        CGGlyph id = 0;
++        if (!CTFontGetGlyphsForCharacters(font, &ch, &id, 1) || !id)
++            continue;
++        mapped.push_back(code);
++        glyphs.push_back(rasterize(font, id));
++    }
++    if (glyphs.empty())
++        return 1;
++
++    std::vector<uint8_t> records;
++    std::vector<uint32_t> offsets;
++    int max_w = 0, max_h = 0, max_top = -128, min_bottom = 127, max_left = -128;
++    int32_t max_advance = 0;
++    for (const Glyph &g : glyphs) {
++        offsets.push_back(uint32_t(records.size() / 4));
++        Bits r;
++        r.put(0, 14);
++        r.put(unsigned(g.width), 7);
++        r.put(unsigned(g.height), 7);
++        r.put(unsigned(std::clamp(g.left, -64, 63)) & 0x7f, 7);
++        r.put(unsigned(std::clamp(g.top, -64, 63)) & 0x7f, 7);
++        r.put(1, 6);
++        r.put(0, 7);
++        r.put(0, 9);
++        const int32_t em64 = int32_t(std::lround(em * 64));
++        const int32_t metrics[8] = {
++            g.width * 64, g.height * 64,
++            g.left * 64, -(g.width * 64) / 2,
++            g.top * 64, -(em64 - g.top * 64) / 8,
++            g.advance, em64,
++        };
++        for (int32_t m : metrics)
++            r.put(uint32_t(m), 32);
++        if (g.width && g.height)
++            encode_rows(r, g.coverage);
++        r.align_words();
++        if (r.bytes.size() > 0x3fff)
++            return 1;
++        r.bytes[0] = uint8_t(r.bytes.size());
++        r.bytes[1] = uint8_t((r.bytes[1] & 0xc0) | (r.bytes.size() >> 8 & 0x3f));
++        records.insert(records.end(), r.bytes.begin(), r.bytes.end());
++        if (g.width && g.height) {
++            max_w = std::max(max_w, g.width);
++            max_h = std::max(max_h, g.height);
++            max_top = std::max(max_top, g.top);
++            min_bottom = std::min(min_bottom, g.top - g.height);
++            max_left = std::max(max_left, g.left);
++        }
++        max_advance = std::max(max_advance, g.advance);
++    }
++
++    const uint32_t first = mapped.front(), last = mapped.back();
++    const uint32_t map_count = last - first + 1;
++    const unsigned map_bits = width_for(uint32_t(glyphs.size()));
++    const uint32_t absent = (1u << map_bits) - 1;
++    Bits map;
++    for (uint32_t code = first, k = 0; code <= last; ++code) {
++        if (k < mapped.size() && mapped[k] == code)
++            map.put(k++, map_bits);
++        else
++            map.put(absent, map_bits);
++    }
++    map.align_words();
++    const unsigned ptr_bits = width_for(offsets.back());
++    Bits pointers;
++    for (uint32_t o : offsets)
++        pointers.put(o, ptr_bits);
++    pointers.align_words();
++
++    std::vector<uint8_t> file(392, 0);
++    put16(file, 2, 392);
++    std::memcpy(&file[4], "PGF0", 4);
++    put32(file, 8, 2);
++    put32(file, 12, 6);
++    put32(file, 16, map_count);
++    put32(file, 20, uint32_t(glyphs.size()));
++    put32(file, 24, map_bits);
++    put32(file, 28, ptr_bits);
++    file[32] = file[33] = file[34] = 4;
++    std::strncpy(reinterpret_cast<char *>(&file[53]), argv[6], 63);
++    put16(file, 182, uint16_t(first));
++    put16(file, 184, uint16_t(last));
++    const int32_t em64 = int32_t(std::lround(em * 64));
++    const int32_t header_metrics[10] = {
++        max_top * 64, min_bottom * 64, max_left * 64, max_top * 64,
++        max_w * 32, max_top * 64, max_advance, em64, max_w * 64, max_h * 64,
++    };
++    for (int i = 0; i < 10; ++i)
++        put32(file, 212 + 4 * i, uint32_t(header_metrics[i]));
++    put16(file, 252, uint16_t(max_w));
++    put16(file, 254, uint16_t(max_h));
++    file.insert(file.end(), map.bytes.begin(), map.bytes.end());
++    file.insert(file.end(), pointers.bytes.begin(), pointers.bytes.end());
++    file.insert(file.end(), records.begin(), records.end());
++
++    FILE *out = std::fopen(argv[7], "wb");
++    if (!out || std::fwrite(file.data(), 1, file.size(), out) != file.size() || std::fclose(out))
++        return 1;
++    std::printf("%s: %zu glyphs, U+%04X..U+%04X, %zu bytes\n", argv[7], glyphs.size(), first, last, file.size());
++    CFRelease(font);
++    return 0;
++}
+diff --git a/vita3k/modules/ScePgf/fallback/pgf_fallback.cmake b/vita3k/modules/ScePgf/fallback/pgf_fallback.cmake
+new file mode 100644
+index 0000000000..030522b0d9
+--- /dev/null
++++ b/vita3k/modules/ScePgf/fallback/pgf_fallback.cmake
+@@ -0,0 +1,86 @@
++set(_pgf_dir "${CMAKE_CURRENT_BINARY_DIR}/pgf-fallback")
++set(_pgf_tool_src "${CMAKE_CURRENT_LIST_DIR}/make_pgf.mm")
++set(_pgf_jp_regular "${NWVITA_PGF_FALLBACK_FONTS}/NotoSansJP-Regular.otf")
++set(_pgf_jp_medium "${NWVITA_PGF_FALLBACK_FONTS}/NotoSansJP-Medium.otf")
++set(_pgf_jp_bold "${NWVITA_PGF_FALLBACK_FONTS}/NotoSansJP-Bold.otf")
++set(_pgf_kr "${NWVITA_PGF_FALLBACK_FONTS}/NotoSansKR.ttf")
++foreach(_font IN ITEMS "${_pgf_jp_regular}" "${_pgf_jp_medium}" "${_pgf_jp_bold}" "${_pgf_kr}")
++    if(NOT EXISTS "${_font}")
++        message(FATAL_ERROR "PGF substitute source font missing: ${_font}")
++    endif()
++endforeach()
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++    "${_pgf_tool_src}" "${_pgf_jp_regular}" "${_pgf_jp_medium}" "${_pgf_jp_bold}" "${_pgf_kr}")
++
++file(SHA256 "${_pgf_tool_src}" _pgf_key)
++foreach(_font IN ITEMS "${_pgf_jp_regular}" "${_pgf_jp_medium}" "${_pgf_jp_bold}" "${_pgf_kr}")
++    file(SHA256 "${_font}" _font_hash)
++    string(SHA256 _pgf_key "${_pgf_key}${_font_hash}")
++endforeach()
++set(_pgf_out "${_pgf_dir}/${_pgf_key}")
++
++set(_pgf_fonts
++    "jpn0|${_pgf_jp_medium}|jpn|18|0|0"
++    "kr0|${_pgf_kr}|kr|18|500|0"
++    "ltn_r18|${_pgf_jp_regular}|latin|18|0|0"
++    "ltn_i18|${_pgf_jp_regular}|latin|18|0|0.2"
++    "ltn_b18|${_pgf_jp_bold}|latin|18|0|0"
++    "ltn_bi18|${_pgf_jp_bold}|latin|18|0|0.2"
++    "ltn_r12|${_pgf_jp_regular}|latin|12.444|0|0"
++    "ltn_i12|${_pgf_jp_regular}|latin|12.444|0|0.2"
++    "ltn_b12|${_pgf_jp_bold}|latin|12.444|0|0"
++    "ltn_bi12|${_pgf_jp_bold}|latin|12.444|0|0.2")
++
++if(NOT EXISTS "${_pgf_out}/complete")
++    file(REMOVE_RECURSE "${_pgf_dir}")
++    file(MAKE_DIRECTORY "${_pgf_out}")
++    execute_process(
++        COMMAND xcrun --sdk macosx clang++ -std=c++17 -O2 -fobjc-arc "${_pgf_tool_src}"
++            -framework CoreText -framework CoreGraphics -framework CoreFoundation -o "${_pgf_out}/make_pgf"
++        RESULT_VARIABLE _pgf_rc)
++    if(NOT _pgf_rc EQUAL 0)
++        message(FATAL_ERROR "Building the PGF substitute generator failed")
++    endif()
++    foreach(_entry IN LISTS _pgf_fonts)
++        string(REPLACE "|" ";" _f "${_entry}")
++        list(GET _f 0 _name)
++        list(GET _f 1 _src)
++        list(GET _f 2 _set)
++        list(GET _f 3 _em)
++        list(GET _f 4 _weight)
++        list(GET _f 5 _skew)
++        string(FIND "${_src}" "KR" _is_kr)
++        set(_family "Noto Sans JP")
++        if(_is_kr GREATER -1)
++            set(_family "Noto Sans KR")
++        endif()
++        execute_process(
++            COMMAND "${_pgf_out}/make_pgf" "${_src}" ${_set} ${_em} ${_weight} ${_skew} "${_family}" "${_pgf_out}/${_name}.pgf"
++            RESULT_VARIABLE _pgf_rc OUTPUT_VARIABLE _pgf_log)
++        if(NOT _pgf_rc EQUAL 0)
++            message(FATAL_ERROR "Generating ${_name}.pgf failed")
++        endif()
++        message(STATUS "PGF substitute ${_pgf_log}")
++    endforeach()
++    file(WRITE "${_pgf_out}/complete" "")
++endif()
++
++set(_pgf_source "${CMAKE_CURRENT_BINARY_DIR}/pgf_fallback_data.cpp")
++set(_pgf_text "// Generated by pgf_fallback.cmake\n#include \"pgf_fallback.h\"\n\n")
++string(APPEND _pgf_text "#ifdef __APPLE__\n#define PGF_SECTION \".section __TEXT,__const\\n\"\n#define PGF_SYMBOL(name) \"_\" name\n")
++string(APPEND _pgf_text "#else\n#define PGF_SECTION \".section .rodata\\n\"\n#define PGF_SYMBOL(name) name\n#endif\n\n")
++set(_pgf_table "")
++foreach(_entry IN LISTS _pgf_fonts)
++    string(REPLACE "|" ";" _f "${_entry}")
++    list(GET _f 0 _name)
++    string(APPEND _pgf_text "__asm__(PGF_SECTION \".globl \" PGF_SYMBOL(\"nw_pgf_${_name}\") \"\\n.p2align 4\\n\" PGF_SYMBOL(\"nw_pgf_${_name}\") \":\\n\"\n")
++    string(APPEND _pgf_text "        \".incbin \\\"${_pgf_out}/${_name}.pgf\\\"\\n.globl \" PGF_SYMBOL(\"nw_pgf_${_name}_end\") \"\\n\" PGF_SYMBOL(\"nw_pgf_${_name}_end\") \":\\n.byte 0\\n.text\\n\");\n")
++    string(APPEND _pgf_text "extern \"C\" const uint8_t nw_pgf_${_name}[], nw_pgf_${_name}_end[];\n")
++    string(APPEND _pgf_table "        {\"${_name}\", nw_pgf_${_name}, nw_pgf_${_name}_end},\n")
++endforeach()
++string(APPEND _pgf_text "\nnamespace pgf_fallback {\nconst Entry *table(size_t &count) {\n    static const Entry entries[] = {\n${_pgf_table}    };\n    count = sizeof(entries) / sizeof(entries[0]);\n    return entries;\n}\n}\n")
++file(CONFIGURE OUTPUT "${_pgf_source}" CONTENT "${_pgf_text}" @ONLY)
++target_sources(modules PRIVATE "${_pgf_source}")
++set_source_files_properties("${_pgf_source}" PROPERTIES OBJECT_DEPENDS "${_pgf_out}/complete")
++target_include_directories(modules PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
++target_compile_definitions(modules PRIVATE NWVITA_PGF_FALLBACK=1)
+diff --git a/vita3k/modules/ScePgf/fallback/pgf_fallback.h b/vita3k/modules/ScePgf/fallback/pgf_fallback.h
+new file mode 100644
+index 0000000000..f6a35907c1
+--- /dev/null
++++ b/vita3k/modules/ScePgf/fallback/pgf_fallback.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace pgf_fallback {
++struct Entry {
++    const char *name;
++    const uint8_t *begin, *end;
++};
++const Entry *table(size_t &count);
++
++inline const Entry *find(const char *name) {
++    size_t count = 0;
++    const Entry *entries = table(count);
++    for (size_t i = 0; i < count; ++i)
++        if (!std::strcmp(entries[i].name, name))
++            return &entries[i];
++    return nullptr;
++}
++}
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+index 2c2105c7af..9ec5ce266b 100644
+--- a/vita3k/modules/ScePgf/pgf_service.inc
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -2,6 +2,10 @@
+ // Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
+ // Portions Copyright (C) 2012- PPSSPP Project
+ #include "pgf_bitmap.h"
++#if NWVITA_PGF_FALLBACK
++#include "pgf_fallback.h"
++#include <io/io.h>
++#endif
+ 
+ #include <emuenv/state.h>
+ #include <kernel/state.h>
+@@ -172,6 +176,22 @@ struct PgfFile {
+     ~PgfFile() { if (fd >= 0) close_file(io, fd, pgf_file_call); }
+ };
+ 
++#if NWVITA_PGF_FALLBACK
++const char *pgf_substitute_name(const SceFontStyle &style) {
++    if (!std::strcmp(style.fontFileName, "jpn0.pgf"))
++        return "jpn0";
++    if (!std::strcmp(style.fontFileName, "kr0.pgf"))
++        return "kr0";
++    const bool small = style.fontH < 8.0f;
++    switch (style.fontStyle) {
++    case 2: return small ? "ltn_i12" : "ltn_i18";
++    case 5: return small ? "ltn_b12" : "ltn_b18";
++    case 6: return small ? "ltn_bi12" : "ltn_bi18";
++    default: return small ? "ltn_r12" : "ltn_r18";
++    }
++}
++#endif
++
+ Address pgf_open_path(EmuEnvState &emuenv, PgfState &state, Address lib, PgfLibrary &owner, const char *path,
+     ErrorOut error, const SceFontStyle *system) {
+     auto fail = [&](PgfError code) -> Address {
+@@ -179,6 +199,14 @@ Address pgf_open_path(EmuEnvState &emuenv, PgfState &state, Address lib, PgfLibr
+         return 0;
+     };
+     PgfFile file{emuenv.io, open_file(emuenv.io, path, SCE_O_RDONLY, emuenv.vita_fs_path, pgf_file_call)};
++#if NWVITA_PGF_FALLBACK
++    if (file.fd == SCE_ERROR_ERRNO_ENOENT && system) {
++        if (const auto *font = pgf_fallback::find(pgf_substitute_name(*system))) {
++            LOG_INFO_ONCE("{} is absent, using the built-in substitute", path);
++            return pgf_publish(emuenv, state, lib, owner, {font->begin, font->end}, error, system, path);
++        }
++    }
++#endif
+     if (file.fd < 0)
+         return fail(PgfFileOpen);
+     const auto length = seek_file(file.fd, 0, SCE_SEEK_END, emuenv.io, pgf_file_call);

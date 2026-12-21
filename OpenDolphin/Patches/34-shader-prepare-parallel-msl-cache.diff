@@ -1,0 +1,858 @@
+diff --git a/Source/Core/Common/LinearDiskCache.h b/Source/Core/Common/LinearDiskCache.h
+index 061f7d4b19..5c7104c6cd 100644
+--- a/Source/Core/Common/LinearDiskCache.h
++++ b/Source/Core/Common/LinearDiskCache.h
+@@ -7,6 +7,7 @@
+ #include <cstring>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ #include <type_traits>
+ 
+ #include "Common/CommonTypes.h"
+@@ -53,7 +54,8 @@ class LinearDiskCache
+ {
+ public:
+   // return number of read entries
+-  u32 OpenAndRead(const std::string& filename, LinearDiskCacheReader<K, V>& reader)
++  u32 OpenAndRead(const std::string& filename, LinearDiskCacheReader<K, V>& reader,
++                  std::string_view version = {})
+   {
+     // Since we're reading/writing directly to the storage of K instances,
+     // K must be trivially copyable.
+@@ -68,7 +70,7 @@ public:
+ 
+     const u64 file_size = m_file.GetSize();
+ 
+-    m_header.Init();
++    m_header.Init(version);
+     if (m_file.IsOpen() && ValidateHeader())
+     {
+       // good header, read some key/value pairs
+@@ -146,12 +148,14 @@ private:
+ 
+   struct Header
+   {
+-    void Init()
++    void Init(std::string_view version)
+     {
++      if (version.empty())
++        version = Common::GetScmRevGitStr();
+       // Null-terminator is intentionally not copied.
+       std::memcpy(&id, "DCAC", sizeof(u32));
+-      std::memcpy(ver, Common::GetScmRevGitStr().c_str(),
+-                  std::min(Common::GetScmRevGitStr().size(), sizeof(ver)));
++      std::memset(ver, 0, sizeof(ver));
++      std::memcpy(ver, version.data(), std::min(version.size(), sizeof(ver)));
+     }
+ 
+     u32 id = 0;
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.h b/Source/Core/VideoBackends/Metal/MTLGfx.h
+index 59904c0f8a..10c13b83b4 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.h
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.h
+@@ -41,7 +41,8 @@ public:
+                                                          size_t length,
+                                                          std::string_view name) override;
+   std::unique_ptr<AbstractShader> CreateShaderFromMSL(ShaderStage stage, std::string msl,
+-                                                      std::string_view glsl, std::string_view name);
++                                                      std::string_view glsl, std::string_view name,
++                                                      bool report_errors = true);
+   std::unique_ptr<NativeVertexFormat>
+   CreateNativeVertexFormat(const PortableVertexDeclaration& vtx_decl) override;
+   std::unique_ptr<AbstractPipeline> CreatePipeline(const AbstractPipelineConfig& config,
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.mm b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+index e3e5096244..2dd5adde49 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -175,7 +175,8 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+                                                                    const void* data, size_t length,
+                                                                    std::string_view name)
+ {
+-  return CreateShaderFromMSL(stage, std::string(static_cast<const char*>(data), length), {}, name);
++  return CreateShaderFromMSL(stage, std::string(static_cast<const char*>(data), length), {}, name,
++                             false);
+ }
+ 
+ // clang-format off
+@@ -206,12 +207,15 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+ 
+ std::unique_ptr<AbstractShader> Metal::Gfx::CreateShaderFromMSL(ShaderStage stage, std::string msl,
+                                                                 std::string_view glsl,
+-                                                                std::string_view name)
++                                                                std::string_view name,
++                                                                bool report_errors)
+ {
+   @autoreleasepool
+   {
+     NSError* err = nullptr;
+     auto DumpBadShader = [&](std::string_view msg) {
++      if (!report_errors)
++        return;
+       static int counter = 0;
+       std::string filename = VideoBackendBase::BadShaderFilename(StageFilename(stage), counter++);
+       std::ofstream stream(filename);
+diff --git a/Source/Core/VideoBackends/Metal/MTLUtil.mm b/Source/Core/VideoBackends/Metal/MTLUtil.mm
+index 4b076be9f3..26afa01ecc 100644
+--- a/Source/Core/VideoBackends/Metal/MTLUtil.mm
++++ b/Source/Core/VideoBackends/Metal/MTLUtil.mm
+@@ -7,8 +7,11 @@
+ #include <string>
+ 
+ #include <TargetConditionals.h>
++#include <dlfcn.h>
++#include <mach-o/loader.h>
+ #include <spirv_msl.hpp>
+ 
++#include "Common/Crypto/SHA1.h"
+ #include "Common/MsgHandler.h"
+ 
+ #include "VideoCommon/Constants.h"
+@@ -68,7 +71,7 @@
+   backend_info->bSupportsLargePoints = true;
+   backend_info->bSupportsPartialDepthCopies = true;
+   backend_info->bSupportsDepthReadback = true;
+-  backend_info->bSupportsShaderBinaries = false;
++  backend_info->bSupportsShaderBinaries = !backend_info->ShaderCacheVersion.empty();
+   backend_info->bSupportsPipelineCacheData = false;
+   backend_info->bSupportsCoarseDerivatives = false;
+   backend_info->bSupportsTextureQueryLevels = true;
+@@ -243,6 +246,40 @@ fragment float4 is_helper_test() {
+   return DetectionResult::Unsure;
+ }
+ 
++static std::string GetShaderCacheVersion(id<MTLDevice> device)
++{
++  Dl_info info;
++  if (!dladdr(reinterpret_cast<const void*>(&Metal::Util::TranslateShaderToMSL), &info) ||
++      !info.dli_fbase)
++  {
++    return {};
++  }
++
++  std::string key;
++  const auto* header = static_cast<const mach_header_64*>(info.dli_fbase);
++  const auto* command = reinterpret_cast<const load_command*>(header + 1);
++  for (u32 i = 0; i < header->ncmds; i++)
++  {
++    if (command->cmd == LC_UUID)
++    {
++      const auto* uuid = reinterpret_cast<const uuid_command*>(command);
++      key.append(reinterpret_cast<const char*>(uuid->uuid), sizeof(uuid->uuid));
++      break;
++    }
++    command = reinterpret_cast<const load_command*>(reinterpret_cast<const u8*>(command) +
++                                                    command->cmdsize);
++  }
++  if (key.empty())
++    return {};
++
++  key += [[device name] UTF8String];
++  key += [[[NSProcessInfo processInfo] operatingSystemVersionString] UTF8String];
++  key += Metal::g_features.subgroup_ops ? '1' : '0';
++  key += DriverDetails::HasBug(DriverDetails::BUG_INVERTED_IS_HELPER) ? '1' : '0';
++  key += DriverDetails::HasBug(DriverDetails::BUG_BROKEN_SUBGROUP_OPS_WITH_DISCARD) ? '1' : '0';
++  return Common::SHA1::DigestToString(Common::SHA1::CalculateDigest(key));
++}
++
+ void Metal::Util::PopulateBackendInfoFeatures(const VideoConfig& config, BackendInfo* backend_info,
+                                               id<MTLDevice> device)
+ {
+@@ -324,6 +361,9 @@ fragment float4 is_helper_test() {
+ 
+   if (DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DYNAMIC_SAMPLER_INDEXING))
+     backend_info->bSupportsDynamicSamplerIndexing = false;
++
++  backend_info->ShaderCacheVersion = GetShaderCacheVersion(device);
++  backend_info->bSupportsShaderBinaries = !backend_info->ShaderCacheVersion.empty();
+ }
+ 
+ // clang-format off
+diff --git a/Source/Core/VideoCommon/AsyncShaderCompiler.cpp b/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
+index b1ca9a7774..96d7127693 100644
+--- a/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
++++ b/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
+@@ -162,6 +162,23 @@ bool AsyncShaderCompiler::WaitUntilCompletion(
+   return false;
+ }
+ 
++void AsyncShaderCompiler::WaitForCompletedWork(std::chrono::milliseconds timeout)
++{
++  std::unique_lock guard(m_completed_work_lock);
++  m_completed_work_wake.wait_for(guard, timeout, [this] { return !m_completed_work.empty(); });
++}
++
++size_t AsyncShaderCompiler::GetOutstandingWorkCount()
++{
++  size_t count;
++  {
++    std::lock_guard pending_guard(m_pending_work_lock);
++    count = m_pending_work.size() + m_busy_workers.load();
++  }
++  std::lock_guard completed_guard(m_completed_work_lock);
++  return count + m_completed_work.size();
++}
++
+ bool AsyncShaderCompiler::StartWorkerThreads(u32 num_worker_threads)
+ {
+   if (num_worker_threads == 0)
+@@ -178,7 +195,8 @@ bool AsyncShaderCompiler::StartWorkerThreads(u32 num_worker_threads)
+ 
+     m_worker_thread_start_result.store(false);
+ 
+-    std::thread thr(&AsyncShaderCompiler::WorkerThreadEntryPoint, this, thread_param);
++    std::thread thr(&AsyncShaderCompiler::WorkerThreadEntryPoint, this, thread_param,
++                    static_cast<u32>(m_worker_threads.size()));
+     m_init_event.Wait();
+ 
+     if (!m_worker_thread_start_result.load())
+@@ -196,8 +214,11 @@ bool AsyncShaderCompiler::StartWorkerThreads(u32 num_worker_threads)
+ 
+ bool AsyncShaderCompiler::ResizeWorkerThreads(u32 num_worker_threads)
+ {
+-  if (m_worker_threads.size() == num_worker_threads)
++  if (m_worker_threads.size() == num_worker_threads && m_busy_worker_limit.load() == UINT32_MAX &&
++      m_idle_worker_limit.load() == UINT32_MAX)
++  {
+     return true;
++  }
+ 
+   StopWorkerThreads();
+   return StartWorkerThreads(num_worker_threads);
+@@ -225,6 +246,16 @@ void AsyncShaderCompiler::StopWorkerThreads()
+     thr.join();
+   m_worker_threads.clear();
+   m_exit_flag.Clear();
++  m_busy_worker_limit.store(UINT32_MAX);
++  m_idle_worker_limit.store(UINT32_MAX);
++}
++
++void AsyncShaderCompiler::ReduceWorkerThreads(u32 busy_limit, u32 idle_limit)
++{
++  std::lock_guard guard(m_pending_work_lock);
++  m_busy_worker_limit.store(busy_limit);
++  m_idle_worker_limit.store(idle_limit);
++  m_worker_thread_wake.notify_all();
+ }
+ 
+ bool AsyncShaderCompiler::WorkerThreadInitMainThread(void** param)
+@@ -241,7 +272,7 @@ void AsyncShaderCompiler::WorkerThreadExit(void* param)
+ {
+ }
+ 
+-void AsyncShaderCompiler::WorkerThreadEntryPoint(void* param)
++void AsyncShaderCompiler::WorkerThreadEntryPoint(void* param, u32 index)
+ {
+   Common::SetCurrentThreadName("AsyncShaderCompiler Worker");
+   NWThreadQoS::Apply(NWThreadQoS::Role::Support);
+@@ -258,12 +289,12 @@ void AsyncShaderCompiler::WorkerThreadEntryPoint(void* param)
+   m_worker_thread_start_result.store(true);
+   m_init_event.Set();
+ 
+-  WorkerThreadRun();
++  WorkerThreadRun(index);
+ 
+   WorkerThreadExit(param);
+ }
+ 
+-void AsyncShaderCompiler::WorkerThreadRun()
++void AsyncShaderCompiler::WorkerThreadRun(u32 index)
+ {
+   std::unique_lock pending_lock(m_pending_work_lock);
+   while (!m_exit_flag.IsSet())
+@@ -272,6 +303,9 @@ void AsyncShaderCompiler::WorkerThreadRun()
+ 
+     while (!m_pending_work.empty() && !m_exit_flag.IsSet())
+     {
++      if (index >= m_busy_worker_limit.load())
++        return;
++
+       m_busy_workers++;
+       auto iter = m_pending_work.begin();
+       WorkItemPtr item(std::move(iter->second));
+@@ -280,13 +314,19 @@ void AsyncShaderCompiler::WorkerThreadRun()
+ 
+       if (item->Compile())
+       {
+-        std::lock_guard completed_guard(m_completed_work_lock);
+-        m_completed_work.push_back(std::move(item));
++        {
++          std::lock_guard completed_guard(m_completed_work_lock);
++          m_completed_work.push_back(std::move(item));
++        }
++        m_completed_work_wake.notify_all();
+       }
+ 
+       pending_lock.lock();
+       m_busy_workers--;
+     }
++
++    if (index >= m_idle_worker_limit.load())
++      return;
+   }
+ }
+ 
+diff --git a/Source/Core/VideoCommon/AsyncShaderCompiler.h b/Source/Core/VideoCommon/AsyncShaderCompiler.h
+index ffcca0c4ec..c81ddde273 100644
+--- a/Source/Core/VideoCommon/AsyncShaderCompiler.h
++++ b/Source/Core/VideoCommon/AsyncShaderCompiler.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <deque>
+ #include <functional>
+@@ -56,20 +57,25 @@ public:
+   // Returns false if interrupted.
+   bool WaitUntilCompletion(const std::function<void(size_t, size_t)>& progress_callback);
+ 
++  void WaitForCompletedWork(std::chrono::milliseconds timeout);
++  size_t GetOutstandingWorkCount();
++
+   // Needed because of calling virtual methods in shutdown procedure.
+   bool StartWorkerThreads(u32 num_worker_threads);
+   bool ResizeWorkerThreads(u32 num_worker_threads);
+   bool HasWorkerThreads() const;
+   void StopWorkerThreads();
+ 
++  void ReduceWorkerThreads(u32 busy_limit, u32 idle_limit);
++
+ protected:
+   virtual bool WorkerThreadInitMainThread(void** param);
+   virtual bool WorkerThreadInitWorkerThread(void* param);
+   virtual void WorkerThreadExit(void* param);
+ 
+ private:
+-  void WorkerThreadEntryPoint(void* param);
+-  void WorkerThreadRun();
++  void WorkerThreadEntryPoint(void* param, u32 index);
++  void WorkerThreadRun(u32 index);
+ 
+   Common::Flag m_exit_flag;
+   Common::Event m_init_event;
+@@ -83,9 +89,12 @@ private:
+   std::mutex m_pending_work_lock;
+   std::condition_variable m_worker_thread_wake;
+   std::atomic_size_t m_busy_workers{0};
++  std::atomic<u32> m_busy_worker_limit{UINT32_MAX};
++  std::atomic<u32> m_idle_worker_limit{UINT32_MAX};
+ 
+   std::deque<WorkItemPtr> m_completed_work;
+   std::mutex m_completed_work_lock;
++  std::condition_variable m_completed_work_wake;
+ };
+ 
+ }  // namespace VideoCommon
+diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
+index 10f3523346..761d5f53c3 100644
+--- a/Source/Core/VideoCommon/ShaderCache.cpp
++++ b/Source/Core/VideoCommon/ShaderCache.cpp
+@@ -45,6 +45,8 @@ static void NWStall(const char* kind, std::chrono::steady_clock::time_point star
+ #include "Common/FileUtil.h"
+ #include "Common/MsgHandler.h"
+ #include "Core/ConfigManager.h"
++#include "Core/Core.h"
++#include "Core/System.h"
+ 
+ #include "VideoCommon/AbstractGfx.h"
+ #include "VideoCommon/ConstantManager.h"
+@@ -130,7 +132,16 @@ void ShaderCache::InitializeShaderCache()
+   }
+ 
+   // Switch to the runtime shader compiler thread configuration.
+-  m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderCompilerThreads());
++  const u32 runtime_threads = g_ActiveConfig.GetShaderCompilerThreads();
++  if (g_ActiveConfig.bWaitForShadersBeforeStarting && runtime_threads != 0 &&
++      m_async_shader_compiler->HasPendingWork())
++  {
++    m_async_shader_compiler->ReduceWorkerThreads(std::max(runtime_threads, 2u), runtime_threads);
++  }
++  else
++  {
++    m_async_shader_compiler->ResizeWorkerThreads(runtime_threads);
++  }
+ }
+ 
+ void ShaderCache::Reload()
+@@ -259,14 +270,30 @@ void ShaderCache::WaitForAsyncCompiler()
+     g_presenter->Present();
+   };
+ 
+-  while (running &&
+-         (m_async_shader_compiler->HasPendingWork() || m_async_shader_compiler->HasCompletedWork()))
++  constexpr auto ui_interval = std::chrono::milliseconds(1000 / 30);
++  const auto start = std::chrono::steady_clock::now();
++  auto last_ui = start;
++  size_t total = 0;
++  while (running)
+   {
+-    running = m_async_shader_compiler->WaitUntilCompletion(update_ui_progress);
+-
+     m_async_shader_compiler->RetrieveWorkItems();
++    const size_t remaining = m_async_shader_compiler->GetOutstandingWorkCount() + m_waiting_pipelines;
++    total = std::max(total, remaining);
++    g_nw_prepare_total.store(static_cast<unsigned>(total), std::memory_order_relaxed);
++    g_nw_prepare_done.store(static_cast<unsigned>(total - remaining), std::memory_order_relaxed);
++    if (!m_async_shader_compiler->HasPendingWork() && !m_async_shader_compiler->HasCompletedWork())
++      break;
+     if (NWPrepareShouldStop())
+       break;
++    running = Core::GetState(Core::System::GetInstance()) != Core::State::Stopping;
++
++    const auto now = std::chrono::steady_clock::now();
++    if (now - start >= std::chrono::seconds(1) && now - last_ui >= ui_interval)
++    {
++      update_ui_progress(total - remaining, total);
++      last_ui = now;
++    }
++    m_async_shader_compiler->WaitForCompletedWork(ui_interval);
+   }
+ 
+   // An extra Present to clear the screen
+@@ -300,21 +327,43 @@ static void UnserializePipelineUid(const SerializedUidType& uid, UidType& real_u
+ }
+ 
+ template <ShaderStage stage, typename K, typename T>
+-void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, bool include_gameid)
++void ShaderCache::QueueShaderBinaryLoad(T& cache, const K& uid, const u8* data, u32 size)
+ {
+-  class CacheReader : public Common::LinearDiskCacheReader<K, u8>
++  class ShaderBinaryWorkItem final : public AsyncShaderCompiler::WorkItem
+   {
+   public:
+-    CacheReader(T& cache_) : cache(cache_) {}
+-    void Read(const K& key, const u8* value, u32 value_size) override
++    ShaderBinaryWorkItem(ShaderCache* shader_cache_, T& cache_, const K& uid_, const u8* data,
++                         u32 size)
++        : shader_cache(shader_cache_), cache(cache_), uid(uid_), binary(data, data + size)
++    {
++    }
++
++    bool Compile() override
++    {
++      shader = g_gfx->CreateShaderFromBinary(stage, binary.data(), binary.size());
++      return true;
++    }
++
++    void Retrieve() override
+     {
+-      auto shader = g_gfx->CreateShaderFromBinary(stage, value, value_size);
+-      if (shader)
++      auto it = cache.shader_map.find(uid);
++      if (it == cache.shader_map.end())
++        return;
++
++      auto& entry = it->second;
++      if (!shader && !entry.shader)
+       {
+-        auto& entry = cache.shader_map[key];
+-        entry.shader = std::move(shader);
+-        entry.pending = false;
++        std::vector<std::function<void()>> waiters = std::move(entry.waiters);
++        cache.shader_map.erase(it);
++        shader_cache->m_waiting_pipelines -= waiters.size();
++        for (const auto& waiter : waiters)
++          waiter();
++        return;
++      }
+ 
++      entry.pending = false;
++      if (shader && !entry.shader)
++      {
+         switch (stage)
+         {
+         case ShaderStage::Vertex:
+@@ -328,16 +377,49 @@ void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type,
+         default:
+           break;
+         }
++        entry.shader = std::move(shader);
+       }
++      shader_cache->ReleaseShaderWaiters(entry);
+     }
+ 
+   private:
++    ShaderCache* shader_cache;
++    T& cache;
++    K uid;
++    std::vector<u8> binary;
++    std::unique_ptr<AbstractShader> shader;
++  };
++
++  cache.shader_map[uid].pending = true;
++  m_async_shader_compiler->QueueWorkItem(
++      std::make_unique<ShaderBinaryWorkItem>(this, cache, uid, data, size),
++      COMPILE_PRIORITY_ONDEMAND_PIPELINE);
++}
++
++template <ShaderStage stage, typename K, typename T>
++void ShaderCache::LoadShaderCache(T& cache, APIType api_type, const char* type, bool include_gameid)
++{
++  class CacheReader : public Common::LinearDiskCacheReader<K, u8>
++  {
++  public:
++    CacheReader(ShaderCache* shader_cache_, T& cache_) : shader_cache(shader_cache_), cache(cache_)
++    {
++    }
++    void Read(const K& key, const u8* value, u32 value_size) override
++    {
++      if (cache.shader_map.contains(key))
++        return;
++      shader_cache->QueueShaderBinaryLoad<stage>(cache, key, value, value_size);
++    }
++
++  private:
++    ShaderCache* shader_cache;
+     T& cache;
+   };
+ 
+   std::string filename = GetDiskShaderCacheFileName(api_type, type, include_gameid, true);
+-  CacheReader reader(cache);
+-  u32 count = cache.disk_cache.OpenAndRead(filename, reader);
++  CacheReader reader(this, cache);
++  u32 count = cache.disk_cache.OpenAndRead(filename, reader, g_backend_info.ShaderCacheVersion);
+   INFO_LOG_FMT(VIDEO, "Loaded {} cached shaders from {}", count, filename);
+ }
+ 
+@@ -466,6 +548,8 @@ void ShaderCache::ClearCaches()
+   ClearShaderCache(m_uber_vs_cache);
+   ClearShaderCache(m_uber_ps_cache);
+ 
++  m_waiting_pipelines = 0;
++
+   m_screen_quad_vertex_shader.reset();
+   m_texture_copy_vertex_shader.reset();
+   m_efb_copy_vertex_shader.reset();
+@@ -536,6 +620,16 @@ ShaderCache::CompilePixelUberShader(const UberShader::PixelShaderUid& uid) const
+                                        fmt::to_string(*uid.GetUidData()));
+ }
+ 
++template <typename T>
++void ShaderCache::ReleaseShaderWaiters(T& entry)
++{
++  std::vector<std::function<void()>> waiters = std::move(entry.waiters);
++  entry.waiters.clear();
++  m_waiting_pipelines -= waiters.size();
++  for (const auto& waiter : waiters)
++    waiter();
++}
++
+ const AbstractShader* ShaderCache::InsertVertexShader(const VertexShaderUid& uid,
+                                                       std::unique_ptr<AbstractShader> shader)
+ {
+@@ -555,6 +649,7 @@ const AbstractShader* ShaderCache::InsertVertexShader(const VertexShaderUid& uid
+     entry.shader = std::move(shader);
+   }
+ 
++  ReleaseShaderWaiters(entry);
+   return entry.shader.get();
+ }
+ 
+@@ -577,6 +672,7 @@ const AbstractShader* ShaderCache::InsertVertexUberShader(const UberShader::Vert
+     entry.shader = std::move(shader);
+   }
+ 
++  ReleaseShaderWaiters(entry);
+   return entry.shader.get();
+ }
+ 
+@@ -599,6 +695,7 @@ const AbstractShader* ShaderCache::InsertPixelShader(const PixelShaderUid& uid,
+     entry.shader = std::move(shader);
+   }
+ 
++  ReleaseShaderWaiters(entry);
+   return entry.shader.get();
+ }
+ 
+@@ -621,6 +718,7 @@ const AbstractShader* ShaderCache::InsertPixelUberShader(const UberShader::Pixel
+     entry.shader = std::move(shader);
+   }
+ 
++  ReleaseShaderWaiters(entry);
+   return entry.shader.get();
+ }
+ 
+@@ -1092,35 +1190,9 @@ void ShaderCache::QueuePipelineCompile(const GXPipelineUid& uid, u32 priority)
+   class PipelineWorkItem final : public AsyncShaderCompiler::WorkItem
+   {
+   public:
+-    PipelineWorkItem(ShaderCache* shader_cache_, GXPipelineUid uid_, u32 priority_)
+-        : shader_cache(shader_cache_), uid(std::move(uid_)), priority(priority_)
+-    {
+-      // Check if all the stages required for this pipeline have been compiled.
+-      // If not, this work item becomes a no-op, and re-queues the pipeline for the next frame.
+-      if (SetStagesReady())
+-        config = shader_cache->GetGXPipelineConfig(uid);
+-    }
+-
+-    bool SetStagesReady()
++    PipelineWorkItem(ShaderCache* shader_cache_, const GXPipelineUid* uid_)
++        : shader_cache(shader_cache_), uid(uid_), config(shader_cache_->GetGXPipelineConfig(*uid_))
+     {
+-      stages_ready = true;
+-
+-      GXPipelineUid actual_uid = ApplyDriverBugs(uid);
+-
+-      auto vs_it = shader_cache->m_vs_cache.shader_map.find(actual_uid.vs_uid);
+-      stages_ready &= vs_it != shader_cache->m_vs_cache.shader_map.end() && !vs_it->second.pending;
+-      if (vs_it == shader_cache->m_vs_cache.shader_map.end())
+-        shader_cache->QueueVertexShaderCompile(actual_uid.vs_uid, priority);
+-
+-      PixelShaderUid ps_uid = actual_uid.ps_uid;
+-      ClearUnusedPixelShaderUidBits(shader_cache->m_api_type, shader_cache->m_host_config, &ps_uid);
+-
+-      auto ps_it = shader_cache->m_ps_cache.shader_map.find(ps_uid);
+-      stages_ready &= ps_it != shader_cache->m_ps_cache.shader_map.end() && !ps_it->second.pending;
+-      if (ps_it == shader_cache->m_ps_cache.shader_map.end())
+-        shader_cache->QueuePixelShaderCompile(ps_uid, priority);
+-
+-      return stages_ready;
+     }
+ 
+     bool Compile() override
+@@ -1130,33 +1202,51 @@ void ShaderCache::QueuePipelineCompile(const GXPipelineUid& uid, u32 priority)
+       return true;
+     }
+ 
+-    void Retrieve() override
+-    {
+-      if (stages_ready)
+-      {
+-        shader_cache->InsertGXPipeline(uid, std::move(pipeline));
+-      }
+-      else
+-      {
+-        // Re-queue for next frame.
+-        auto wi = shader_cache->m_async_shader_compiler->CreateWorkItem<PipelineWorkItem>(
+-            shader_cache, uid, priority);
+-        shader_cache->m_async_shader_compiler->QueueWorkItem(std::move(wi), priority);
+-      }
+-    }
++    void Retrieve() override { shader_cache->InsertGXPipeline(*uid, std::move(pipeline)); }
+ 
+   private:
+     ShaderCache* shader_cache;
+     std::unique_ptr<AbstractPipeline> pipeline;
+-    GXPipelineUid uid;
+-    u32 priority;
++    const GXPipelineUid* uid;
+     std::optional<AbstractPipelineConfig> config;
+-    bool stages_ready;
+   };
+ 
+-  auto wi = m_async_shader_compiler->CreateWorkItem<PipelineWorkItem>(this, uid, priority);
+-  m_async_shader_compiler->QueueWorkItem(std::move(wi), priority);
+-  m_gx_pipeline_cache[uid].second = true;
++  const auto entry = m_gx_pipeline_cache.try_emplace(uid).first;
++  entry->second.second = true;
++  const GXPipelineUid* key = &entry->first;
++
++  const GXPipelineUid actual_uid = ApplyDriverBugs(uid);
++  auto vs_it = m_vs_cache.shader_map.find(actual_uid.vs_uid);
++  if (vs_it == m_vs_cache.shader_map.end())
++  {
++    QueueVertexShaderCompile(actual_uid.vs_uid, priority);
++    vs_it = m_vs_cache.shader_map.find(actual_uid.vs_uid);
++  }
++
++  PixelShaderUid ps_uid = actual_uid.ps_uid;
++  ClearUnusedPixelShaderUidBits(m_api_type, m_host_config, &ps_uid);
++  auto ps_it = m_ps_cache.shader_map.find(ps_uid);
++  if (ps_it == m_ps_cache.shader_map.end())
++  {
++    QueuePixelShaderCompile(ps_uid, priority);
++    ps_it = m_ps_cache.shader_map.find(ps_uid);
++  }
++
++  auto requeue = [this, key, priority] { QueuePipelineCompile(*key, priority); };
++  if (vs_it->second.pending)
++  {
++    vs_it->second.waiters.emplace_back(std::move(requeue));
++    m_waiting_pipelines++;
++  }
++  else if (ps_it->second.pending)
++  {
++    ps_it->second.waiters.emplace_back(std::move(requeue));
++    m_waiting_pipelines++;
++  }
++  else
++  {
++    m_async_shader_compiler->QueueWorkItem(std::make_unique<PipelineWorkItem>(this, key), priority);
++  }
+ }
+ 
+ void ShaderCache::QueueUberPipelineCompile(const GXUberPipelineUid& uid, u32 priority)
+@@ -1164,38 +1254,9 @@ void ShaderCache::QueueUberPipelineCompile(const GXUberPipelineUid& uid, u32 pri
+   class UberPipelineWorkItem final : public AsyncShaderCompiler::WorkItem
+   {
+   public:
+-    UberPipelineWorkItem(ShaderCache* shader_cache_, GXUberPipelineUid uid_, u32 priority_)
+-        : shader_cache(shader_cache_), uid(std::move(uid_)), priority(priority_)
+-    {
+-      // Check if all the stages required for this UberPipeline have been compiled.
+-      // If not, this work item becomes a no-op, and re-queues the UberPipeline for the next frame.
+-      if (SetStagesReady())
+-        config = shader_cache->GetGXPipelineConfig(uid);
+-    }
+-
+-    bool SetStagesReady()
++    UberPipelineWorkItem(ShaderCache* shader_cache_, const GXUberPipelineUid* uid_)
++        : shader_cache(shader_cache_), uid(uid_), config(shader_cache_->GetGXPipelineConfig(*uid_))
+     {
+-      stages_ready = true;
+-
+-      GXUberPipelineUid actual_uid = ApplyDriverBugs(uid);
+-
+-      auto vs_it = shader_cache->m_uber_vs_cache.shader_map.find(actual_uid.vs_uid);
+-      stages_ready &=
+-          vs_it != shader_cache->m_uber_vs_cache.shader_map.end() && !vs_it->second.pending;
+-      if (vs_it == shader_cache->m_uber_vs_cache.shader_map.end())
+-        shader_cache->QueueVertexUberShaderCompile(actual_uid.vs_uid, priority);
+-
+-      UberShader::PixelShaderUid ps_uid = actual_uid.ps_uid;
+-      UberShader::ClearUnusedPixelShaderUidBits(shader_cache->m_api_type,
+-                                                shader_cache->m_host_config, &ps_uid);
+-
+-      auto ps_it = shader_cache->m_uber_ps_cache.shader_map.find(ps_uid);
+-      stages_ready &=
+-          ps_it != shader_cache->m_uber_ps_cache.shader_map.end() && !ps_it->second.pending;
+-      if (ps_it == shader_cache->m_uber_ps_cache.shader_map.end())
+-        shader_cache->QueuePixelUberShaderCompile(ps_uid, priority);
+-
+-      return stages_ready;
+     }
+ 
+     bool Compile() override
+@@ -1205,33 +1266,52 @@ void ShaderCache::QueueUberPipelineCompile(const GXUberPipelineUid& uid, u32 pri
+       return true;
+     }
+ 
+-    void Retrieve() override
+-    {
+-      if (stages_ready)
+-      {
+-        shader_cache->InsertGXUberPipeline(uid, std::move(UberPipeline));
+-      }
+-      else
+-      {
+-        // Re-queue for next frame.
+-        auto wi = shader_cache->m_async_shader_compiler->CreateWorkItem<UberPipelineWorkItem>(
+-            shader_cache, uid, priority);
+-        shader_cache->m_async_shader_compiler->QueueWorkItem(std::move(wi), priority);
+-      }
+-    }
++    void Retrieve() override { shader_cache->InsertGXUberPipeline(*uid, std::move(UberPipeline)); }
+ 
+   private:
+     ShaderCache* shader_cache;
+     std::unique_ptr<AbstractPipeline> UberPipeline;
+-    GXUberPipelineUid uid;
+-    u32 priority;
++    const GXUberPipelineUid* uid;
+     std::optional<AbstractPipelineConfig> config;
+-    bool stages_ready;
+   };
+ 
+-  auto wi = m_async_shader_compiler->CreateWorkItem<UberPipelineWorkItem>(this, uid, priority);
+-  m_async_shader_compiler->QueueWorkItem(std::move(wi), priority);
+-  m_gx_uber_pipeline_cache[uid].second = true;
++  const auto entry = m_gx_uber_pipeline_cache.try_emplace(uid).first;
++  entry->second.second = true;
++  const GXUberPipelineUid* key = &entry->first;
++
++  const GXUberPipelineUid actual_uid = ApplyDriverBugs(uid);
++  auto vs_it = m_uber_vs_cache.shader_map.find(actual_uid.vs_uid);
++  if (vs_it == m_uber_vs_cache.shader_map.end())
++  {
++    QueueVertexUberShaderCompile(actual_uid.vs_uid, priority);
++    vs_it = m_uber_vs_cache.shader_map.find(actual_uid.vs_uid);
++  }
++
++  UberShader::PixelShaderUid ps_uid = actual_uid.ps_uid;
++  UberShader::ClearUnusedPixelShaderUidBits(m_api_type, m_host_config, &ps_uid);
++  auto ps_it = m_uber_ps_cache.shader_map.find(ps_uid);
++  if (ps_it == m_uber_ps_cache.shader_map.end())
++  {
++    QueuePixelUberShaderCompile(ps_uid, priority);
++    ps_it = m_uber_ps_cache.shader_map.find(ps_uid);
++  }
++
++  auto requeue = [this, key, priority] { QueueUberPipelineCompile(*key, priority); };
++  if (vs_it->second.pending)
++  {
++    vs_it->second.waiters.emplace_back(std::move(requeue));
++    m_waiting_pipelines++;
++  }
++  else if (ps_it->second.pending)
++  {
++    ps_it->second.waiters.emplace_back(std::move(requeue));
++    m_waiting_pipelines++;
++  }
++  else
++  {
++    m_async_shader_compiler->QueueWorkItem(std::make_unique<UberPipelineWorkItem>(this, key),
++                                           priority);
++  }
+ }
+ 
+ void ShaderCache::QueueUberShaderPipelines()
+diff --git a/Source/Core/VideoCommon/ShaderCache.h b/Source/Core/VideoCommon/ShaderCache.h
+index c76f7dac16..f935f5466a 100644
+--- a/Source/Core/VideoCommon/ShaderCache.h
++++ b/Source/Core/VideoCommon/ShaderCache.h
+@@ -6,12 +6,14 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstring>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
+ #include <utility>
++#include <vector>
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/IOFile.h"
+@@ -169,6 +171,10 @@ private:
+   void QueuePixelUberShaderCompile(const UberShader::PixelShaderUid& uid, u32 priority);
+   void QueuePipelineCompile(const GXPipelineUid& uid, u32 priority);
+   void QueueUberPipelineCompile(const GXUberPipelineUid& uid, u32 priority);
++  template <ShaderStage stage, typename K, typename T>
++  void QueueShaderBinaryLoad(T& cache, const K& uid, const u8* data, u32 size);
++  template <typename T>
++  void ReleaseShaderWaiters(T& entry);
+ 
+   // Populating various caches.
+   template <ShaderStage stage, typename K, typename T>
+@@ -214,6 +220,7 @@ private:
+     {
+       std::unique_ptr<AbstractShader> shader;
+       bool pending = false;
++      std::vector<std::function<void()>> waiters;
+     };
+     std::map<Uid, Shader> shader_map;
+     Common::LinearDiskCache<Uid, u8> disk_cache;
+@@ -228,6 +235,7 @@ private:
+   std::map<GXPipelineUid, std::pair<std::unique_ptr<AbstractPipeline>, bool>> m_gx_pipeline_cache;
+   std::map<GXUberPipelineUid, std::pair<std::unique_ptr<AbstractPipeline>, bool>>
+       m_gx_uber_pipeline_cache;
++  size_t m_waiting_pipelines = 0;
+   File::IOFile m_gx_pipeline_uid_cache_file;
+   Common::LinearDiskCache<SerializedGXPipelineUid, u8> m_gx_pipeline_disk_cache;
+   Common::LinearDiskCache<SerializedGXUberPipelineUid, u8> m_gx_uber_pipeline_disk_cache;
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index d686135491..5a99b71976 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -134,6 +134,7 @@ struct BackendInfo
+ 
+   // TODO: merge AdapterName and Adapters array
+   std::string AdapterName;  // for OpenGL
++  std::string ShaderCacheVersion;
+ 
+   u32 MaxTextureSize = 16384;
+   bool bUsesLowerLeftOrigin = false;

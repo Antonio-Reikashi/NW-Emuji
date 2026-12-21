@@ -1,0 +1,334 @@
+diff --git a/vita3k/audio/src/audio.cpp b/vita3k/audio/src/audio.cpp
+index 247c4d5..972f826 100644
+--- a/vita3k/audio/src/audio.cpp
++++ b/vita3k/audio/src/audio.cpp
+@@ -22,6 +22,7 @@
+ #endif
+ #include <audio/impl/sdl_audio.h>
+ 
++#include <util/guest_speed.h>
+ #include <util/log.h>
+ 
+ #include <cassert>
+@@ -111,6 +112,9 @@ void AudioState::audio_output(AudioOutPort &out_port, const void *buffer) {
+     if (out_port.stopping)
+         return;
+ 
++    if (guest_speed.load(std::memory_order_relaxed) != 1)
++        return;
++
+     uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+     uint64_t diff = now - out_port.last_output;
+     uint64_t to_wait = out_port.len_microseconds - diff;
+diff --git a/vita3k/display/src/display.cpp b/vita3k/display/src/display.cpp
+index 29617c8..e3bf629 100644
+--- a/vita3k/display/src/display.cpp
++++ b/vita3k/display/src/display.cpp
+@@ -16,6 +16,7 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include <display/functions.h>
++#include <util/guest_speed.h>
+ #include <util/thread_name.h>
+ 
+ #include <cheat/functions.h>
+@@ -50,6 +51,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+     };
+ 
+     uint64_t paused_refreshes = 0;
++    int64_t fast_due_ns = 0;
+     while (!display.abort.load()) {
+         if (GuestClock::stopped()) {
+             if (++paused_refreshes % 2 == 0)
+@@ -94,7 +96,14 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+                 event->pulse_and_notify(VBLANK_EVENT_BIT, 0);
+         }
+         const auto time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+-        const auto time_left = VBLANK_PERIOD_NS - (time_ns % VBLANK_PERIOD_NS);
++        auto time_left = VBLANK_PERIOD_NS - (time_ns % VBLANK_PERIOD_NS);
++        if (const uint32_t speed = guest_speed.load(std::memory_order_relaxed); speed != 1 && !GuestClock::stopped()) {
++            const int64_t period = VBLANK_PERIOD_NS / speed;
++            fast_due_ns = fast_due_ns && time_ns - fast_due_ns < 8 * period ? fast_due_ns + period : time_ns + period;
++            time_left = std::max<int64_t>(fast_due_ns - time_ns, 0);
++        } else {
++            fast_due_ns = 0;
++        }
+         std::this_thread::sleep_for(std::chrono::nanoseconds(time_left));
+     }
+ }
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index 00ad2b2..3fc93fb 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -200,6 +200,7 @@ struct KernelState {
+     // Pauses every thread, and the threads created until the pause ends, or lets them run again
+     void set_threads_paused(bool paused);
+     std::atomic<SceUID> pause_exempt{ 0 };
++    void set_speed(uint32_t times);
+     // Stops every thread for the debugger, and the threads created until it lets them go, or lets
+     // them run again
+     void set_threads_suspended(bool suspended);
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index ef709c5..3fc1234 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -221,6 +221,7 @@ public:
+     // Stops the thread's guest code for the emulator pause KernelState just set, or lets the thread
+     // run again after it
+     void pause_changed();
++    void speed_changed();
+ 
+     // ForVM suspend
+     // Suspends the thread for sceKernelSuspendThreadForVM: it doesn't run guest code until as many
+diff --git a/vita3k/kernel/include/kernel/thread/wait.h b/vita3k/kernel/include/kernel/thread/wait.h
+index 88c6ed0..1e45c29 100644
+--- a/vita3k/kernel/include/kernel/thread/wait.h
++++ b/vita3k/kernel/include/kernel/thread/wait.h
+@@ -33,6 +33,9 @@ struct GuestClock {
+     static uint64_t microseconds();
+     static bool set_stopped(bool stopped);
+     static bool stopped();
++    static bool set_speed(uint32_t times);
++    static uint32_t speed_changes();
++    static duration to_host(duration guest);
+ };
+ 
+ using Deadline = GuestClock::time_point;
+diff --git a/vita3k/kernel/src/kernel.cpp b/vita3k/kernel/src/kernel.cpp
+index 736330a..7e1d95c 100644
+--- a/vita3k/kernel/src/kernel.cpp
++++ b/vita3k/kernel/src/kernel.cpp
+@@ -28,11 +28,13 @@
+ 
+ #include <cpu/state.h>
+ #include <mem/ptr.h>
++#include <util/guest_speed.h>
+ #include <util/log.h>
+ 
+ #include <SDL3/SDL_mutex.h>
+ #include <SDL3/SDL_thread.h>
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ namespace {
+@@ -40,12 +42,21 @@ std::mutex guest_clock_mutex;
+ std::chrono::steady_clock::duration guest_clock_skipped{};
+ std::chrono::steady_clock::time_point guest_clock_stopped_at{};
+ std::atomic<bool> guest_clock_is_stopped{ false };
++std::chrono::steady_clock::time_point guest_clock_speed_set_at{};
++std::atomic<uint32_t> guest_clock_speed_changes{ 0 };
++
++std::chrono::steady_clock::duration guest_clock_gain(std::chrono::steady_clock::time_point host) {
++    return (host - guest_clock_speed_set_at) * (guest_speed.load(std::memory_order_relaxed) - 1);
++}
+ }
+ 
+ GuestClock::time_point GuestClock::now() {
+     const std::lock_guard<std::mutex> lock(guest_clock_mutex);
+     const auto host = guest_clock_is_stopped.load(std::memory_order_relaxed) ? guest_clock_stopped_at : std::chrono::steady_clock::now();
+-    return time_point((host - guest_clock_skipped).time_since_epoch());
++    auto guest = host - guest_clock_skipped;
++    if (guest_speed.load(std::memory_order_relaxed) != 1)
++        guest += guest_clock_gain(host);
++    return time_point(guest.time_since_epoch());
+ }
+ 
+ uint64_t GuestClock::microseconds() {
+@@ -57,14 +68,44 @@ bool GuestClock::set_stopped(bool stopped) {
+     if (guest_clock_is_stopped.load(std::memory_order_relaxed) == stopped)
+         return false;
+     const auto host = std::chrono::steady_clock::now();
+-    if (stopped)
++    if (stopped) {
+         guest_clock_stopped_at = host;
+-    else
++    } else {
+         guest_clock_skipped += host - guest_clock_stopped_at;
++        guest_clock_speed_set_at += host - guest_clock_stopped_at;
++    }
++    if (const uint32_t speed = guest_speed.load(std::memory_order_relaxed); speed != 1)
++        rtc_set_speed(stopped ? 1 : speed);
+     guest_clock_is_stopped.store(stopped, std::memory_order_release);
+     return true;
+ }
+ 
++bool GuestClock::set_speed(uint32_t times) {
++    times = std::max(times, 1u);
++    const std::lock_guard<std::mutex> lock(guest_clock_mutex);
++    if (guest_speed.load(std::memory_order_relaxed) == times)
++        return false;
++    const auto host = guest_clock_is_stopped.load(std::memory_order_relaxed) ? guest_clock_stopped_at : std::chrono::steady_clock::now();
++    guest_clock_skipped -= guest_clock_gain(host);
++    guest_clock_speed_set_at = host;
++    if (!guest_clock_is_stopped.load(std::memory_order_relaxed))
++        rtc_set_speed(times);
++    guest_speed.store(times, std::memory_order_relaxed);
++    guest_clock_speed_changes.fetch_add(1, std::memory_order_release);
++    return true;
++}
++
++uint32_t GuestClock::speed_changes() {
++    return guest_clock_speed_changes.load(std::memory_order_acquire);
++}
++
++GuestClock::duration GuestClock::to_host(duration guest) {
++    const uint32_t speed = guest_speed.load(std::memory_order_relaxed);
++    if (speed == 1 || guest <= guest.zero())
++        return guest;
++    return std::max(guest / speed, duration(1));
++}
++
+ bool GuestClock::stopped() {
+     return guest_clock_is_stopped.load(std::memory_order_acquire);
+ }
+@@ -135,6 +176,7 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
+     start_tick = rtc_get_ticks(rtc_base_ticks());
+     base_tick = { rtc_base_ticks() };
+     GuestClock::set_stopped(false);
++    GuestClock::set_speed(1);
+     process_start = GuestClock::microseconds();
+     this->call_import = call_import;
+     this->cpu_opt = cpu_opt;
+@@ -311,6 +353,17 @@ void KernelState::set_threads_paused(bool paused) {
+         timers.clock_changed();
+ }
+ 
++void KernelState::set_speed(uint32_t times) {
++    {
++        const std::lock_guard<std::mutex> lock(mutex);
++        if (!GuestClock::set_speed(times))
++            return;
++        for (auto &[_, thread] : threads)
++            thread->speed_changed();
++    }
++    timers.clock_changed();
++}
++
+ void KernelState::set_threads_suspended(bool suspended) {
+     const std::lock_guard<std::mutex> lock(mutex);
+     threads_suspended = suspended;
+@@ -368,6 +421,7 @@ void KernelState::deinit(MemState &mem) {
+ 
+     threads_paused = false;
+     GuestClock::set_stopped(false);
++    GuestClock::set_speed(1);
+     process_exiting = false;
+ }
+ 
+diff --git a/vita3k/kernel/src/sync_primitives.cpp b/vita3k/kernel/src/sync_primitives.cpp
+index 64f7ebc..a29c373 100644
+--- a/vita3k/kernel/src/sync_primitives.cpp
++++ b/vita3k/kernel/src/sync_primitives.cpp
+@@ -659,7 +659,7 @@ void TimerService::run() {
+         const uint64_t now = timer_clock();
+         const uint64_t first = timers.begin()->deadline;
+         const uint64_t wait = first > now ? std::min(first - now, TIMER_MAX_WAIT) : 0;
+-        if (wake.wait_for(lock, std::chrono::microseconds(std::max(wait, TIMER_EVENT_FLOOR))) != std::cv_status::timeout)
++        if (wake.wait_for(lock, GuestClock::to_host(std::chrono::microseconds(std::max(wait, TIMER_EVENT_FLOOR)))) != std::cv_status::timeout)
+             continue;
+         // Fires the timers due by this time in list order. A repeat armed again in front of the
+         // cursor fires in the next batch, and a stop ends the batch.
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 93fcec0..78af53e 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -641,10 +641,11 @@ SceInt32 ThreadState::sleep(std::unique_lock<std::mutex> &lock, WaitTarget targe
+                 cv.wait(lock, [&] { return woken() || !GuestClock::stopped(); });
+                 continue;
+             }
++            const uint32_t changes = GuestClock::speed_changes();
+             const auto left = deadline - GuestClock::now();
+             if (left <= left.zero())
+                 break;
+-            cv.wait_for(lock, left, [&] { return woken() || GuestClock::stopped(); });
++            cv.wait_for(lock, GuestClock::to_host(left), [&] { return woken() || GuestClock::stopped() || GuestClock::speed_changes() != changes; });
+         }
+     }
+     // Before the call writes its result to the registers. A thread something holds goes on to its
+@@ -926,6 +927,11 @@ void ThreadState::pause_changed() {
+     cv.notify_all();
+ }
+ 
++void ThreadState::speed_changed() {
++    const std::lock_guard<std::mutex> lock(thread_mutex);
++    cv.notify_all();
++}
++
+ int ThreadState::vm_suspend() {
+     std::unique_lock<std::mutex> lock(thread_mutex);
+     if (status == ThreadStatus::dormant)
+diff --git a/vita3k/rtc/include/rtc/rtc.h b/vita3k/rtc/include/rtc/rtc.h
+index 478b3ee..8e49baf 100755
+--- a/vita3k/rtc/include/rtc/rtc.h
++++ b/vita3k/rtc/include/rtc/rtc.h
+@@ -94,6 +94,7 @@ inline time_t rtc_timegm(struct tm *tm) {
+ 
+ std::uint64_t rtc_base_ticks();
+ std::uint64_t rtc_get_ticks(uint64_t base_tick);
++void rtc_set_speed(uint32_t times);
+ void __RtcPspTimeToTm(tm *val, const SceDateTime *pt);
+ void __RtcTicksToPspTime(SceDateTime *t, std::uint64_t ticks);
+ std::uint64_t __RtcPspTimeToTicks(const SceDateTime *pt);
+diff --git a/vita3k/rtc/src/rtc.cpp b/vita3k/rtc/src/rtc.cpp
+index 5892ce9..5593d04 100644
+--- a/vita3k/rtc/src/rtc.cpp
++++ b/vita3k/rtc/src/rtc.cpp
+@@ -19,18 +19,43 @@
+ 
+ #include <util/log.h>
+ 
++#include <atomic>
++#include <mutex>
++
+ static std::uint64_t rtc_ticks_since_epoch() {
+     const auto now = std::chrono::high_resolution_clock::now();
+     const auto now_timepoint = std::chrono::time_point_cast<VitaClocks>(now);
+     return now_timepoint.time_since_epoch().count();
+ }
+ 
++namespace {
++std::mutex rtc_speed_mutex;
++std::atomic<bool> rtc_has_gain{ false };
++uint64_t rtc_gain = 0;
++uint64_t rtc_speed_set_at = 0;
++uint32_t rtc_speed = 1;
++} // namespace
++
+ std::uint64_t rtc_base_ticks() {
+     return RTC_OFFSET + std::time(nullptr) * VITA_CLOCKS_PER_SEC - rtc_ticks_since_epoch();
+ }
+ 
+ std::uint64_t rtc_get_ticks(uint64_t base_ticks) {
+-    return base_ticks + rtc_ticks_since_epoch();
++    const uint64_t ticks = rtc_ticks_since_epoch();
++    if (!rtc_has_gain.load(std::memory_order_acquire))
++        return base_ticks + ticks;
++    const std::lock_guard<std::mutex> lock(rtc_speed_mutex);
++    const uint64_t since = ticks > rtc_speed_set_at ? ticks - rtc_speed_set_at : 0;
++    return base_ticks + ticks + rtc_gain + since * (rtc_speed - 1);
++}
++
++void rtc_set_speed(uint32_t times) {
++    const std::lock_guard<std::mutex> lock(rtc_speed_mutex);
++    const uint64_t ticks = rtc_ticks_since_epoch();
++    rtc_gain += (ticks - rtc_speed_set_at) * (rtc_speed - 1);
++    rtc_speed_set_at = ticks;
++    rtc_speed = times;
++    rtc_has_gain.store(rtc_gain != 0 || times != 1, std::memory_order_release);
+ }
+ 
+ // The following functions are from PPSSPP
+diff --git b/vita3k/util/include/util/guest_speed.h b/vita3k/util/include/util/guest_speed.h
+new file mode 100644
+index 0000000..5ec792c
+--- /dev/null
++++ b/vita3k/util/include/util/guest_speed.h
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++inline std::atomic<uint32_t> guest_speed{ 1 };

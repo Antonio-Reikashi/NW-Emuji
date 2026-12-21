@@ -1,0 +1,125 @@
+diff --git a/Source/Core/VideoBackends/Metal/MTLStateTracker.h b/Source/Core/VideoBackends/Metal/MTLStateTracker.h
+index 32f6e1db01..4539056036 100644
+--- a/Source/Core/VideoBackends/Metal/MTLStateTracker.h
++++ b/Source/Core/VideoBackends/Metal/MTLStateTracker.h
+@@ -144,13 +144,17 @@ private:
+     size_t m_pos = 0;
+ 
+   public:
+-    size_t Size() { return m_size; }
+-    size_t Pos() { return m_pos; }
++    size_t Size() const { return m_size; }
++    size_t Pos() const { return m_pos; }
+     bool PrepareForAllocation(u64 last_draw, size_t amt);
++    bool WouldNeedNew(u64 last_draw, size_t amt) const;
+     size_t Allocate(u64 current_draw, size_t amt);
+     void Reset(size_t new_size);
+   };
+ 
++  static constexpr size_t NW_MAX_STREAM_BUFFER_SIZE = size_t(256) << 20;
++  bool RecycleIfFull(const UsageTracker& usage, size_t amt);
++
+   struct CPUBuffer
+   {
+     UsageTracker usage;
+diff --git a/Source/Core/VideoBackends/Metal/MTLStateTracker.mm b/Source/Core/VideoBackends/Metal/MTLStateTracker.mm
+index a9fb4e63fb..7187ca03b7 100644
+--- a/Source/Core/VideoBackends/Metal/MTLStateTracker.mm
++++ b/Source/Core/VideoBackends/Metal/MTLStateTracker.mm
+@@ -4,6 +4,8 @@
+ #include "VideoBackends/Metal/MTLStateTracker.h"
+ 
+ #include <algorithm>
++#include <thread>
++#include <chrono>
+ #include <bit>
+ #include <mutex>
+ 
+@@ -82,6 +84,39 @@ explicit Backref(StateTracker* tracker) : state_tracker(tracker) {}
+   return still_in_use || amt > m_size;
+ }
+ 
++bool Metal::StateTracker::UsageTracker::WouldNeedNew(u64 last_draw, size_t amt) const
++{
++  auto first_in_use = std::ranges::find_if(
++      m_usage, [last_draw](UsageEntry usage) { return usage.drawno > last_draw; });
++  const bool needs_wrap = m_pos + amt > m_size;
++  const size_t pos = needs_wrap ? 0 : m_pos;
++  bool still_in_use = false;
++  if (first_in_use != m_usage.end())
++  {
++    size_t used = first_in_use->pos;
++    if (needs_wrap)
++      still_in_use = used >= m_pos || used < amt;
++    else
++      still_in_use = used >= pos && used < pos + amt;
++  }
++  return still_in_use || amt > m_size;
++}
++
++bool Metal::StateTracker::RecycleIfFull(const UsageTracker& usage, size_t amt)
++{
++  if (usage.Size() < NW_MAX_STREAM_BUFFER_SIZE || amt > usage.Size() ||
++      !usage.WouldNeedNew(m_last_finished_draw.load(std::memory_order_acquire), amt))
++    return false;
++  const u64 submitted = m_current_draw;
++  FlushEncoders();
++  if (m_current_draw == submitted)
++    return false;
++  WaitForFlushedEncoders();
++  for (int i = 0; i < 2000 && m_last_finished_draw.load(std::memory_order_acquire) < submitted; i++)
++    std::this_thread::sleep_for(std::chrono::microseconds(500));
++  return true;
++}
++
+ size_t Metal::StateTracker::UsageTracker::Allocate(u64 current_draw, size_t amt)
+ {
+   // Allocation of zero bytes would make the buffer think it's full
+@@ -142,6 +177,7 @@ explicit Backref(StateTracker* tracker) : state_tracker(tracker) {}
+ {
+   amt = (amt + 15) & ~15ull;
+   CPUBuffer& buffer = m_texture_upload_buffer;
++  RecycleIfFull(buffer.usage, amt);
+   u64 last_draw = m_last_finished_draw.load(std::memory_order_acquire);
+   bool needs_new = buffer.usage.PrepareForAllocation(last_draw, amt);
+   if (needs_new) [[unlikely]]
+@@ -170,6 +206,7 @@ explicit Backref(StateTracker* tracker) : state_tracker(tracker) {}
+ std::pair<void*, size_t> Metal::StateTracker::Preallocate(UploadBuffer buffer_idx, size_t amt)
+ {
+   BufferPair& buffer = m_upload_buffers[static_cast<int>(buffer_idx)];
++  RecycleIfFull(buffer.usage, amt);
+   u64 last_draw = m_last_finished_draw.load(std::memory_order_acquire);
+   size_t base_pos = buffer.usage.Pos();
+   bool needs_new = buffer.usage.PrepareForAllocation(last_draw, amt);
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f3652..34cff05490 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/Present.h"
+ 
++#include <cstdlib>
++
+ #include "Common/ChunkFile.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+@@ -907,7 +909,17 @@ void Presenter::Present(PresentInfo* present_info)
+ {
+   m_present_count++;
+ 
+-  if (g_gfx->IsHeadless() || (!m_onscreen_ui && !m_xfb_entry))
++  if (g_gfx->IsHeadless())
++  {
++    static const bool flush = [] {
++      const char* e = getenv("NW_HEADLESS_FLUSH");
++      return !(e && e[0] == '0');
++    }();
++    if (flush)
++      g_gfx->Flush();
++    return;
++  }
++  if (!m_onscreen_ui && !m_xfb_entry)
+     return;
+ 
+   if (!g_gfx->SupportsUtilityDrawing())

@@ -1,0 +1,504 @@
+AMD FidelityFX CAS / FSR 1
+SPDX-License-Identifier: MIT
+© Advanced Micro Devices, Inc.
+https://github.com/GPUOpen-Effects/FidelityFX-CAS
+
+----- OpenPS2/Vendor/ARMSX2/bin/resources/shaders/common/ffx_a.h (notice at the top of the file) -----
+//_____________________________________________________________/\_______________________________________________________________
+//==============================================================================================================================
+//
+//                                              [A] SHADER PORTABILITY 1.20190530
+//
+//==============================================================================================================================
+// LICENSE
+// =======
+// Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) <2014> <Michal Drobot>
+// -------
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+// files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+// modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+// -------
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+// Software.
+// -------
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+// ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//------------------------------------------------------------------------------------------------------------------------------
+// ABOUT
+// =====
+// Common central point for high-level shading language and C portability for various shader headers.
+//------------------------------------------------------------------------------------------------------------------------------
+// DEFINES
+// =======
+// A_CPU ..... Include the CPU related code.
+// A_GPU ..... Include the GPU related code.
+// A_GLSL .... Using GLSL.
+// A_HLSL .... Using HLSL.
+// A_GCC ..... Using a GCC compatible compiler (else assume MSVC compatible compiler by default).
+// =======
+// A_BYTE .... Support 8-bit integer.
+// A_HALF .... Support 16-bit integer and floating point.
+// A_LONG .... Support 64-bit integer.
+// A_DUBL .... Support 64-bit floating point.
+// =======
+// A_WAVE .... Support wave-wide operations.
+//------------------------------------------------------------------------------------------------------------------------------
+// To get #include "ffx_a.h" working in GLSL use '#extension GL_GOOGLE_include_directive:require'.
+//------------------------------------------------------------------------------------------------------------------------------
+// SIMPLIFIED TYPE SYSTEM
+// ======================
+//  - All ints will be unsigned with exception of when signed is required.
+//  - Type naming simplified and shortened "A<type><#components>",
+//     - H = 16-bit float (half)
+//     - F = 32-bit float (float)
+//     - D = 64-bit float (double)
+//     - P = 1-bit integer (predicate, not using bool because 'B' is used for byte)
+//     - B = 8-bit integer (byte)
+//     - W = 16-bit integer (word)
+//     - U = 32-bit integer (unsigned)
+//     - L = 64-bit integer (long)
+//  - Using "AS<type><#components>" for signed when required.
+//------------------------------------------------------------------------------------------------------------------------------
+// TODO
+// ====
+//  - Make sure 'ALerp*(a,b,m)' does 'b*m+(-a*m+a)' (2 ops).
+//  - Add subgroup ops.
+//------------------------------------------------------------------------------------------------------------------------------
+// CHANGE LOG
+// ==========
+// 20190531 - Fixed changed to llabs() because long is int on Windows.
+// 20190530 - Updated for new CPU/GPU portability.
+// 20190528 - Fix AU1_AH2_x() on HLSL (had incorrectly swapped x and y), fixed asuint() cases.
+// 20190527 - Added min3/max3 for low precision for HLSL.
+// 20190526 - Updated with half approximations, added ARsq*(), and ASat*() for CPU.
+// 20190519 - Added more approximations.
+// 20190514 - Added long conversions.
+// 20190513 - Added the real BFI moved the other one to ABfiM().
+// 20190507 - Added extra remap useful for 2D reductions.
+// 20190507 - Started adding wave ops, add parabolic sin/cos.
+// 20190505 - Added ASigned*() and friends, setup more auto-typecast, GLSL extensions, etc.
+// 20190504 - Added min3/max3 for 32-bit integers.
+// 20190503 - Added type reinterpretation for half.
+// 20190416 - Added min3/max3 for half.
+// 20190405 - Misc bug fixing.
+// 20190404 - Cleaned up color conversion code. Switched "splat" to shorter naming "type_". Misc bug fixing.
+//==============================================================================================================================
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//_____________________________________________________________/\_______________________________________________________________
+//==============================================================================================================================
+//                                                           COMMON
+//==============================================================================================================================
+#define A_2PI 6.28318530718
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//_____________________________________________________________/\_______________________________________________________________
+//==============================================================================================================================
+//
+//
+//                                                             CPU
+//
+//
+//==============================================================================================================================
+// Requires standard C types: stdint.h
+// Requires a collection of standard math intrinsics.
+//  - Requires VS2013 when not using GCC to get exp2() and log2().
+//  - https://blogs.msdn.microsoft.com/vcblog/2013/07/19/c99-library-support-in-visual-studio-2013/
+//------------------------------------------------------------------------------------------------------------------------------
+// This provides a minimum subset of functionality compared to the GPU parts.
+//==============================================================================================================================
+#ifdef A_CPU
+ // Supporting user defined overrides.
+ #ifndef A_RESTRICT
+  #define A_RESTRICT __restrict
+ #endif
+//------------------------------------------------------------------------------------------------------------------------------
+ #ifndef A_STATIC
+  #define A_STATIC static
+ #endif
+//------------------------------------------------------------------------------------------------------------------------------
+ // Same types across CPU and GPU.
+ // Predicate uses 32-bit integer (C friendly bool).
+
+----- OpenPS2/Vendor/ARMSX2/bin/resources/shaders/common/ffx_cas.h (notice at the top of the file) -----
+//_____________________________________________________________/\_______________________________________________________________
+//==============================================================================================================================
+//
+//                                 [CAS] FIDELITY FX - CONSTRAST ADAPTIVE SHARPENING 1.20190610
+//
+//==============================================================================================================================
+// LICENSE
+// =======
+// Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
+// -------
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+// files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+// modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+// -------
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+// Software.
+// -------
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+// ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//------------------------------------------------------------------------------------------------------------------------------
+// ABOUT
+// =====
+// CAS is a spatial only filter.
+// CAS takes RGB color input.
+// CAS enchances sharpness and local high-frequency contrast, and with or without added upsampling.
+// CAS outputs RGB color.
+//------------------------------------------------------------------------------------------------------------------------------
+// SUGGESTIONS FOR INTEGRATION
+// ===========================
+// Best for performance, run CAS in sharpen-only mode, choose a video mode to have scan-out or the display scale.
+//  - Sharpen-only mode is faster, and provides a better quality sharpening.
+// The scaling support in CAS was designed for when the application wants to do Dynamic Resolution Scaling (DRS).
+//  - With DRS, the render resolution can change per frame.
+//  - Use CAS to sharpen and upsample to the fixed output resolution, then composite the full resolution UI over CAS output.
+//  - This can all happen in one compute dispatch.
+// It is likely better to reduce the amount of film grain which happens before CAS (as CAS will amplify grain).
+//  - An alternative would be to add grain after CAS.
+// It is best to run CAS after tonemapping.
+//  - CAS needs to have input value 1.0 at the peak of the display output.
+// It is ok to run CAS after compositing UI (it won't harm the UI).
+//------------------------------------------------------------------------------------------------------------------------------
+// EXECUTION
+// =========
+// CAS runs as a compute shader.
+// CAS is designed to be run either in a 32-bit, CasFilter(), or packed 16-bit, CasFilterH(), form.
+// The 32-bit form works on 8x8 tiles via one {64,1,1} workgroup.
+// The 16-bit form works on a pair of 8x8 tiles in a 16x8 configuration via one {64,1,1} workgroup.
+// CAS is designed to work best in semi-persistent form if running not async with graphics.
+// For 32-bit this means looping across a collection of 4 8x8 tiles in a 2x2 tile foot-print.
+// For 16-bit this means looping 2 times, once for the top 16x8 region and once for the bottom 16x8 region.
+//------------------------------------------------------------------------------------------------------------------------------
+// INTEGRATION SUMMARY FOR CPU
+// ===========================
+// // Make sure <stdint.h> has already been included.
+// // Setup pre-portability-header defines.
+// #define A_CPU 1
+// // Include the portability header (requires version 1.20190530 or later which is backwards compatible).
+// #include "ffx_a.h"
+// // Include the CAS header.
+// #include "ffx_cas.h"
+// ...
+// // Call the setup function to build out the constants for the shader, pass these to the shader.
+// // The 'varAU4(const0);' expands into 'uint32_t const0[4];' on the CPU.
+// varAU4(const0);
+// varAU4(const1);
+// CasSetup(const0,const1,
+//  0.0f,             // Sharpness tuning knob (0.0 to 1.0).
+//  1920.0f,1080.0f,  // Example input size.
+//  2560.0f,1440.0f); // Example output size.
+// ...
+// // Later dispatch the shader based on the amount of semi-persistent loop unrolling.
+// // Here is an example for running with the 16x16 (4-way unroll for 32-bit or 2-way unroll for 16-bit)
+// vkCmdDispatch(cmdBuf,(widthInPixels+15)>>4,(heightInPixels+15)>>4,1);
+//------------------------------------------------------------------------------------------------------------------------------
+// INTEGRATION SUMMARY FOR GPU
+// ===========================
+// // Setup layout. Example below for VK_FORMAT_R16G16B16A16_SFLOAT.
+// layout(set=0,binding=0,rgba16f)uniform image2D imgSrc;
+// layout(set=0,binding=1,rgba16f)uniform image2D imgDst; 
+// ...
+// // Setup pre-portability-header defines (sets up GLSL/HLSL path, packed math support, etc)
+// #define A_GPU 1
+// #define A_GLSL 1
+// #define A_HALF 1
+// ...
+// // Include the portability header (or copy it in without an include).
+// #include "ffx_a.h"
+// ...
+// // Define the fetch function(s).
+// // CasLoad() takes a 32-bit unsigned integer 2D coordinate and loads color.
+// AF3 CasLoad(ASU2 p){return imageLoad(imgSrc,p).rgb;}
+// // CasLoadH() is the 16-bit version taking 16-bit unsigned integer 2D coordinate and loading 16-bit float color.
+// // The ASU2() typecast back to 32-bit is a NO-OP, the compiler pattern matches and uses A16 opcode support instead.
+// // The AH3() typecast to 16-bit float is a NO-OP, the compiler pattern matches and uses D16 opcode support instead.
+// AH3 CasLoadH(ASW2 p){return AH3(imageLoad(imgSrc,ASU2(p)).rgb);}
+// // If you define CAS_TEXTURE and/or CAS_TEXTUREH to a type, a value of that type will be added as the first input to CasFilter and forwarded to CasLoad
+// // This is useful for forwarding extra data to the load functions, and is required by MSL, which doesn't use global textures
+// ...
+// // Define the input modifiers as nop's initially.
+// // See "INPUT FORMAT SPECIFIC CASES" below for specifics on what to place in these functions.
+// void CasInput(inout AF1 r,inout AF1 g,inout AF1 b){}
+// void CasInputH(inout AH2 r,inout AH2 g,inout AH2 b){}
+// ...
+// // Include this CAS header file (or copy it in without an include).
+// #include "ffx_cas.h"
+// ...
+// // Example in shader integration for loop-unrolled 16x16 case for 32-bit.
+// layout(local_size_x=64)in;
+// void main(){
+//   // Fetch constants from CasSetup().
+//   AU4 const0=cb.const0;
+//   AU4 const1=cb.const1;
+//   // Do remapping of local xy in workgroup for a more PS-like swizzle pattern.
+//   AU2 gxy=ARmp8x8(gl_LocalInvocationID.x)+AU2(gl_WorkGroupID.x<<4u,gl_WorkGroupID.y<<4u);
+//   // Filter.
+//   AF4 c;
+//   CasFilter(c.r,c.g,c.b,gxy,const0,const1,false);imageStore(imgDst,ASU2(gxy),c);
+//   gxy.x+=8u;
+//   CasFilter(c.r,c.g,c.b,gxy,const0,const1,false);imageStore(imgDst,ASU2(gxy),c);
+//   gxy.y+=8u;
+//   CasFilter(c.r,c.g,c.b,gxy,const0,const1,false);imageStore(imgDst,ASU2(gxy),c);
+//   gxy.x-=8u;
+//   CasFilter(c.r,c.g,c.b,gxy,const0,const1,false);imageStore(imgDst,ASU2(gxy),c);}
+// ...
+// // Example for semi-persistent 16x16 but this time for packed math.
+// // Use this before including 'cas.h' if not using the non-packed filter function.
+// #define CAS_PACKED_ONLY 1
+// ...
+// layout(local_size_x=64)in;
+// void main(){
+//  // Fetch constants from CasSetup().
+//  AU4 const0=cb.const0;
+//  AU4 const1=cb.const1;
+//  // Do remapping of local xy in workgroup for a more PS-like swizzle pattern.
+//  AU2 gxy=ARmp8x8(gl_LocalInvocationID.x)+AU2(gl_WorkGroupID.x<<4u,gl_WorkGroupID.y<<4u);
+//  // Filter.
+//  AH4 c0,c1;AH2 cR,cG,cB;
+//  CasFilterH(cR,cG,cB,gxy,const0,const1,false);
+//  // Extra work integrated after CAS would go here.
+//  ...
+//  // Suggest only running CasDepack() right before stores, to maintain packed math for any work after CasFilterH().
+//  CasDepack(c0,c1,cR,cG,cB);
+//  imageStore(imgDst,ASU2(gxy),AF4(c0));
+//  imageStore(imgDst,ASU2(gxy)+ASU2(8,0),AF4(c1));
+//  gxy.y+=8u;
+//  CasFilterH(cR,cG,cB,gxy,const0,const1,false);
+//  ...
+//  CasDepack(c0,c1,cR,cG,cB);
+//  imageStore(imgDst,ASU2(gxy),AF4(c0));
+//  imageStore(imgDst,ASU2(gxy)+ASU2(8,0),AF4(c1));}
+//------------------------------------------------------------------------------------------------------------------------------
+// CAS FILTERING LOGIC
+// ===================
+// CAS uses the minimal nearest 3x3 source texel window for filtering.
+// The filter coefficients are radially symmetric (phase adaptive, computed per pixel based on output pixel center).
+// The filter kernel adapts to local contrast (adjusting the negative lobe strength of the filter kernel).
+//------------------------------------------------------------------------------------------------------------------------------
+// CAS INPUT REQUIREMENTS
+// ======================
+// This is designed to be a linear filter.
+// Running CAS on perceptual inputs will yield over-sharpening.
+// Input must range between {0 to 1} for each color channel.
+// CAS output will be {0 to 1} ranged as well.
+// CAS does 5 loads, so any conversion applied during CasLoad() or CasInput() has a 5 load * 3 channel = 15x cost amplifier.
+//  - So input conversions need to be factored into the prior pass's output.
+//  - But if necessary use CasInput() instead of CasLoad(), as CasInput() works with packed color.
+//  - For CAS with scaling the amplifier is 12 load * 3 channel = 36x cost amplifier.
+// Any conversion applied to output has a 3x cost amplifier (3 color channels).
+//  - Output conversions are substantially less expensive.
+// Added VALU ops due to conversions will have visible cost as this shader is already quite VALU heavy.
+// This filter does not function well on sRGB or gamma 2.2 non-linear data.
+// This filter does not function on PQ non-linear data.
+//  - Due to the shape of PQ, the positive side of the ring created by the negative lobe tends to become over-bright.
+//------------------------------------------------------------------------------------------------------------------------------
+// INPUT FORMAT SPECIFIC CASES
+// ===========================
+//  - FP16 with all non-negative values ranging {0 to 1}.
+//     - Use as is, filter is designed for linear input and output ranging {0 to 1}.
+// ---------------------------
+//  - UNORM with linear conversion approximation.
+//     - This could be used for both sRGB or FreeSync2 native (gamma 2.2) cases.
+//     - Load/store with either 10:10:10:2 UNORM or 8:8:8:8 UNORM (aka VK_FORMAT_R8G8B8A8_UNORM).
+//     - Use gamma 2.0 conversion in CasInput(), as an approximation.
+//     - Modifications: 
+//        // Change the CasInput*() function to square the inputs.
+//        void CasInput(inout AF1 r,inout AF1 g,inout AF1 b){r*=r;g*=g;b*=b;}
+//        void CasInputH(inout AH2 r,inout AH2 g,inout AH2 b){r*=r;g*=g;b*=b;}
+//        ...
+//        // Do linear to gamma 2.0 before store.
+//        // Since it will be common to do processing after CAS, the filter function returns linear.
+//        c.r=sqrt(c.r);c.g=sqrt(c.g);c.b=sqrt(c.b);
+//        imageStore(imgDst,ASU2(gxy),c);
+//        ...
+//        // And for packed.
+//        CasFilterH(cR,cG,cB,gxy,const0,const1,true);
+//        cR=sqrt(cR);cG=sqrt(cG);cB=sqrt(cB);
+//        CasDepack(c0,c1,cR,cG,cB);
+//        imageStore(img[0],ASU2(gxy),AF4(c0));
+//        imageStore(img[0],ASU2(gxy+AU2(8,0)),AF4(c1));
+// ---------------------------
+//  - sRGB with slightly better quality and higher cost.
+//     - Use texelFetch() with sRGB format (VK_FORMAT_R8G8B8A8_SRGB) for loads (gets linear into shader).
+//     - Store to destination using UNORM (not sRGB) stores and do the linear to sRGB conversion in the shader.
+//     - Modifications:
+//        // Use texel fetch instead of image load (on GCN this will translate into an image load in the driver).
+//        // Hardware has sRGB to linear on loads (but in API only for read-only, aka texture instead of UAV/image).
+//        AF3 CasLoad(ASU2 p){return texelFetch(texSrc,p,0).rgb;}
+//        ...
+//        // Do linear to sRGB before store (GPU lacking hardware conversion support for linear to sRGB on store).
+//        c.r=AToSrgbF1(c.r);c.g=AToSrgbF1(c.g);c.b=AToSrgbF1(c.b);
+//        imageStore(imgDst,ASU2(gxy),c);
+//        ...
+//        // And for packed.
+//        CasFilterH(cR,cG,cB,gxy,const0,const1,true);
+//        cR=AToSrgbH2(cR);cG=AToSrgbH2(cG);cB=AToSrgbH2(cB);
+//        CasDepack(c0,c1,cR,cG,cB);
+//        imageStore(img[0],ASU2(gxy),AF4(c0));
+//        imageStore(img[0],ASU2(gxy+AU2(8,0)),AF4(c1));
+// ---------------------------
+//  - HDR10 output via scRGB.
+//     - Pass before CAS needs to write out linear Rec.2020 colorspace output (all positive values).
+//        - Write to FP16 with {0 to 1} mapped to {0 to maxNits} nits.
+//           - Where 'maxNits' is typically not 10000.
+//           - Instead set 'maxNits' to the nits level that the HDR TV starts to clip white.
+//           - This can be even as low as 1000 nits on some HDR TVs.
+//     - After CAS do matrix multiply to take Rec.2020 back to sRGB and multiply by 'maxNits/80.0'.
+//        - Showing GPU code below to generate constants, likely most need to use CPU code instead.
+//           - Keeping the GPU code here because it is easier to read in these docs.
+//        - Can use 'lpm.h' source to generate the conversion matrix for Rec.2020 to sRGB:
+//           // Output conversion matrix from sRGB to Rec.2020.
+//           AF3 conR,conG,conB;
+//           // Working space temporaries (Rec.2020).
+//           AF3 rgbToXyzXW;AF3 rgbToXyzYW;AF3 rgbToXyzZW;
+//           LpmColRgbToXyz(rgbToXyzXW,rgbToXyzYW,rgbToXyzZW,lpmCol2020R,lpmCol2020G,lpmCol2020B,lpmColD65);
+//           // Output space temporaries (Rec.709, same as sRGB primaries).
+//           AF3 rgbToXyzXO;AF3 rgbToXyzYO;AF3 rgbToXyzZO;
+//           LpmColRgbToXyz(rgbToXyzXO,rgbToXyzYO,rgbToXyzZO,lpmCol709R,lpmCol709G,lpmCol709B,lpmColD65);
+//           AF3 xyzToRgbRO;AF3 xyzToRgbGO;AF3 xyzToRgbBO;
+//           LpmMatInv3x3(xyzToRgbRO,xyzToRgbGO,xyzToRgbBO,rgbToXyzXO,rgbToXyzYO,rgbToXyzZO);
+//           // Generate the matrix.
+//           LpmMatMul3x3(conR,conG,conB,xyzToRgbRO,xyzToRgbGO,xyzToRgbBO,rgbToXyzXW,rgbToXyzYW,rgbToXyzZW);
+//        - Adjust the conversion matrix for the multiply by 'maxNits/80.0'.
+//           // After this the constants can be stored into a constant buffer.
+//           AF1 conScale=maxNits*ARcpF1(80.0);
+//           conR*=conScale;conG*=conScale;conB*=conScale;
+//        - After CAS do the matrix multiply (passing the fetched constants into the shader).
+//           outputR=dot(AF3(colorR,colorG,colorB),conR);
+//           outputG=dot(AF3(colorR,colorG,colorB),conG);
+//           outputB=dot(AF3(colorR,colorG,colorB),conB);
+//     - Hopefully no developer is taking scRGB as input to CAS.
+//        - If that was the case, the conversion matrix from sRGB to Rec.2020 can be built changing the above code.
+//           - Swap the 'lpmCol709*' and 'lpmCol2020*' inputs to LpmColRgbToXyz().
+//           - Then scale by '80.0/maxNits' instead of 'maxNits/80.0'.
+// ---------------------------
+//  - HDR10 output via native 10:10:10:2.
+//     - Pass before CAS needs to write out linear Rec.2020 colorspace output (all positive values).
+//        - Write to FP16 with {0 to 1} mapped to {0 to maxNits} nits.
+//           - Where 'maxNits' is typically not 10000.
+//           - Instead set 'maxNits' to the nits level that the HDR TV starts to clip white.
+//           - This can be even as low as 1000 nits on some HDR TVs.
+//        - Hopefully no developer needs to take PQ as input here, but if so can use A to convert PQ to linear:
+//           // Where 'k0' is a constant of 'maxNits/10000.0'.
+//           colorR=AFromPqF1(colorR*k0);
+//           colorG=AFromPqF1(colorG*k0);
+//           colorB=AFromPqF1(colorB*k0);
+//     - After CAS convert from linear to PQ.
+//        // Where 'k1' is a constant of '10000.0/maxNits'.
+//        colorR=AToPqF1(colorR*k1);
+//        colorG=AToPqF1(colorG*k1);
+//        colorB=AToPqF1(colorB*k1);
+// ---------------------------
+//  - Example of a bad idea for CAS input design.
+//     - Have the pass before CAS store out in 10:10:10:2 UNORM with gamma 2.0.
+//     - Store the output of CAS with sRGB to linear conversion, or with a gamma 2.2 conversion for FreeSync2 native.
+//     - This will drop precision because the inputs had been quantized to 10-bit,
+//       and the output is using a different tonal transform,
+//       so inputs and outputs won't align for similar values.
+//     - It might be "ok" for 8-bit/channel CAS output, but definately not a good idea for 10-bit/channel output.
+//------------------------------------------------------------------------------------------------------------------------------
+// ALGORITHM DESCRIPTION
+// =====================
+// This describes the algorithm with CAS_BETTER_DIAGONALS defined.
+// The default is with CAS_BETTER_DIAGONALS not defined (which is faster).
+// Starting with no scaling.
+// CAS fetches a 3x3 neighborhood around the pixel 'e',
+//  a b c
+//  d(e)f
+//  g h i
+// It then computes a 'soft' minimum and maximum,
+//  a b c             b
+//  d e f * 0.5  +  d e f * 0.5
+//  g h i             h
+// The minimum and maximums give an idea of local contrast.
+//  --- 1.0     ^
+//   |          |  <-- This minimum distance to the signal limit is divided by MAX to get a base sharpening amount 'A'.
+//  --- MAX     v
+//   |
+//   |
+//  --- MIN     ^
+//   |          |  <-- The MIN side is more distant in this example so it is not used, but for dark colors it would be used.
+//   |          |
+//  --- 0.0     v
+// The base sharpening amount 'A' from above is shaped with a sqrt().
+// This 'A' ranges from 0 := no sharpening, to 1 := full sharpening.
+// Then 'A' is scaled by the sharpness knob while being transformed to a negative lobe (values from -1/5 to -1/8 for A=1).
+// The final filter kernel looks like this,
+//  0 A 0 
+//  A 1 A  <-- Center is always 1.0, followed by the negative lobe 'A' in a ring, and windowed into a circle with the 0.0s.
+//  0 A 0
+// The local neighborhood is then multiplied by the kernel weights, summed and divided by the sum of the kernel weights.
+// The high quality path computes filter weights per channel.
+// The low quality path uses the green channel's filter weights to compute the 'A' factor for all channels.
+// ---------------------
+// The scaling path is a little more complex.
+// It starts by fetching the 4x4 neighborhood around the pixel centered between centers of pixels {f,g,j,k},
+//  a b c d
+//  e(f g)h
+//  i(j k)l
+//  m n o p
+// The algorithm then computes the no-scaling result for {f,g,j,k}.
+// It then interpolates between those no-scaling results.
+// The interpolation is adaptive.
+// To hide bilinear interpolation and restore diagonals, it weights bilinear weights by 1/(const+contrast).
+// Where 'contrast' is the soft 'max-min'.
+// This makes edges thin out a little.
+// ---------------------
+// Without CAS_BETTER_DIAGONALS defined, the algorithm is a little faster.
+// Instead of using the 3x3 "box" with the 5-tap "circle" this uses just the "circle".
+// Drops to 5 texture fetches for no-scaling.
+// Drops to 12 texture fetches for scaling.
+// Drops a bunch of math.
+//------------------------------------------------------------------------------------------------------------------------------
+// IDEAS FOR FUTURE
+// ================
+//  - Avoid V_CVT's by using denormals.
+//  - Manually pack FP16 literals.
+//------------------------------------------------------------------------------------------------------------------------------
+// CHANGE LOG
+// ==========
+// 20190610 - Misc documentation cleanup.
+// 20190609 - Removed lowQuality bool, improved scaling logic.
+// 20190530 - Unified CPU/GPU setup code, using new ffx_a.h, faster, define CAS_BETTER_DIAGONALS to get older slower one.
+// 20190529 - Missing a good way to re-interpret packed in HLSL, so disabling approximation optimizations for now.
+// 20190528 - Fixed so GPU CasSetup() generates half data all the time.
+// 20190527 - Implemented approximations for rcp() and sqrt().
+// 20190524 - New algorithm, adjustable sharpness, scaling to 4x area. Fixed checker debug for no-scaling only.
+// 20190521 - Updated file naming.
+// 20190516 - Updated docs, fixed workaround, fixed no-scaling quality issue, removed gamma2 and generalized as CasInput*().
+// 20190510 - Made the dispatch example safely round up for images that are not a multiple of 16x16.
+// 20190507 - Fixed typo bug in CAS_DEBUG_CHECKER, fixed sign typo in the docs.
+// 20190503 - Setup temporary workaround for compiler bug.
+// 20190502 - Added argument for 'gamma2' path so input transform in that case runs packed.
+// 20190426 - Improved documentation on format specific cases, etc.
+// 20190425 - Updated/corrected documentation.
+// 20190405 - Added CAS_PACKED_ONLY, misc bug fixes.
+// 20190404 - Updated for the new a.h header.
+//==============================================================================================================================
+// This is the practical limit for the algorithm's scaling ability (quality is limited by 3x3 taps). Example resolutions,
+//  1280x720  -> 1080p = 2.25x area
+//  1536x864  -> 1080p = 1.56x area
+//  1792x1008 -> 1440p = 2.04x area
+//  1920x1080 -> 1440p = 1.78x area
+//  1920x1080 ->    4K =  4.0x area
+//  2048x1152 -> 1440p = 1.56x area
+//  2560x1440 ->    4K = 2.25x area
+//  3072x1728 ->    4K = 1.56x area
+#define CAS_AREA_LIMIT 4.0
+//------------------------------------------------------------------------------------------------------------------------------
+// Pass in output and input resolution in pixels.
+// This returns true if CAS supports scaling in the given configuration.

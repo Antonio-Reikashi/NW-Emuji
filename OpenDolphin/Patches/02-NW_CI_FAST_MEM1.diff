@@ -1,0 +1,132 @@
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+index 83907a460a..b5e860682f 100644
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "Core/PowerPC/MMU.h"
++#include "Core/PowerPC/NWSprintConfig.h"
+ 
+ #include <algorithm>
+ #include <bit>
+@@ -65,6 +66,32 @@ MMU::MMU(Core::System& system, Memory::MemoryManager& memory, PowerPC::PowerPCMa
+ {
+ }
+ 
++template <typename T>
++inline bool MMU::NWFastMem1Phys(u32 address, u32* phys, bool* wi) const
++{
++  if ((address & HW_PAGE_MASK) > HW_PAGE_SIZE - sizeof(T))
++    return false;
++  if (m_ppc_state.m_enable_dcache)
++    return false;
++  u32 pa = address;
++  bool w = false;
++  if (m_ppc_state.msr.DR)
++  {
++    const u32 b = m_dbat_table[address >> BAT_INDEX_SHIFT];
++    if ((b & BAT_MAPPED_BIT) == 0)
++      return false;
++    pa = (b & BAT_RESULT_MASK) | (address & (BAT_PAGE_SIZE - 1));
++    w = (b & BAT_WI_BIT) != 0;
++  }
++  if ((pa & 0xF8000000) != 0 || m_memory.GetRAM() == nullptr)
++    return false;
++  if (m_power_pc.GetMemChecks().HasAny())
++    return false;
++  *phys = pa & m_memory.GetRamMask();
++  *wi = w;
++  return true;
++}
++
+ MMU::~MMU() = default;
+ 
+ void MMU::Reset()
+@@ -648,9 +675,26 @@ void MMU::Memcheck(u32 address, u64 var, bool write, size_t size)
+ template <std::unsigned_integral T>
+ T MMU::Read(const u32 address)
+ {
++#if NW_CI_FAST_MEM1
++  {
++    u32 pa;
++    bool wi;
++    if (NWFastMem1Phys<T>(address, &pa, &wi))
++    {
++      T value;
++      std::memcpy(&value, &m_memory.GetRAM()[pa], sizeof(T));
++      return bswap(value);
++    }
++  }
++  T var = ReadFromHardware<XCheckTLBFlag::Read, T>(address);
++  if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
++    Memcheck(address, var, false, sizeof(T));
++  return var;
++#else
+   T var = ReadFromHardware<XCheckTLBFlag::Read, T>(address);
+   Memcheck(address, var, false, sizeof(T));
+   return var;
++#endif
+ }
+ template u8 MMU::Read<u8>(const u32 address);
+ template u16 MMU::Read<u16>(const u32 address);
+@@ -705,7 +749,22 @@ template std::optional<ReadResult<u64>> MMU::HostTryRead<u64>(const Core::CPUThr
+ template <std::unsigned_integral T>
+ void MMU::Write(const Common::MakeAtLeastU32<T> var, const u32 address)
+ {
++#if NW_CI_FAST_MEM1
++  {
++    u32 pa;
++    bool wi;
++    if (NWFastMem1Phys<T>(address, &pa, &wi) && !(wi && (sizeof(T) < 4 || (pa & 3))))
++    {
++      const T value = bswap(static_cast<T>(var));
++      std::memcpy(&m_memory.GetRAM()[pa], &value, sizeof(T));
++      return;
++    }
++  }
++  if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
++    Memcheck(address, var, true, sizeof(T));
++#else
+   Memcheck(address, var, true, sizeof(T));
++#endif
+   WriteToHardware<XCheckTLBFlag::Write>(address, var, sizeof(T));
+ }
+ template void MMU::Write<u8>(const u32 var, const u32 address);
+@@ -714,7 +773,22 @@ template void MMU::Write<u32>(const u32 var, const u32 address);
+ template <>
+ void MMU::Write<u64>(const u64 var, const u32 address)
+ {
++#if NW_CI_FAST_MEM1
++  {
++    u32 pa;
++    bool wi;
++    if (NWFastMem1Phys<u64>(address, &pa, &wi) && !(wi && (pa & 3)))
++    {
++      const u64 value = Common::swap64(var);
++      std::memcpy(&m_memory.GetRAM()[pa], &value, sizeof(u64));
++      return;
++    }
++  }
++  if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
++    Memcheck(address, var, true, 8);
++#else
+   Memcheck(address, var, true, 8);
++#endif
+   WriteToHardware<XCheckTLBFlag::Write>(address, static_cast<u32>(var >> 32), 4);
+   WriteToHardware<XCheckTLBFlag::Write>(address + sizeof(u32), static_cast<u32>(var), 4);
+ }
+diff --git a/Source/Core/Core/PowerPC/MMU.h b/Source/Core/Core/PowerPC/MMU.h
+index 8c12ead73c..e91df20b8a 100644
+--- a/Source/Core/Core/PowerPC/MMU.h
++++ b/Source/Core/Core/PowerPC/MMU.h
+@@ -371,6 +371,9 @@ private:
+ 
+   BatTable m_ibat_table;
+   BatTable m_dbat_table;
++
++  template <typename T>
++  bool NWFastMem1Phys(u32 address, u32* phys, bool* wi) const;
+ };
+ 
+ void ClearDCacheLineFromJit(MMU& mmu, u32 address);

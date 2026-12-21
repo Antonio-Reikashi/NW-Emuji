@@ -1,0 +1,122 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 068513f243..b77ab7c471 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -267,6 +267,8 @@ struct PlayerState {
+     float last_video_aspect_ratio = 0.0f;
+     DecoderSize avc_coded_size{};
+     float avc_pixel_aspect = -1.0f;
++    bool looping = false;
++    bool decoded_frame = false;
+     bool input_eof = false;
+     bool audio_finished = true;
+     bool video_finished = true;
+@@ -310,6 +312,7 @@ struct PlayerState {
+ 
+     void pop_video();
+     void free_video();
++    void finish_source();
+     void switch_video(Source source);
+ 
+     bool receive_frame(bool audio, AVFrame &frame);
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 7684ba3caf..6359fe0284 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -59,11 +59,8 @@ bool PlayerState::set_stream_enabled(uint32_t index, bool enabled) {
+         if (!video)
+             swr_free(&audio_converter);
+         const bool available = (audio_enabled && has_audio_track()) || (video_enabled && has_video_track());
+-        if (input_eof && available && (!audio_enabled || audio_finished) && (!video_enabled || video_finished)) {
+-            free_video();
+-            while (video_playing.empty() && !videos_queue.empty())
+-                pop_video();
+-        }
++        if (input_eof && available && (!audio_enabled || audio_finished) && (!video_enabled || video_finished))
++            finish_source();
+     }
+     return true;
+ }
+@@ -167,6 +164,8 @@ void PlayerState::free_video() {
+     video_language = audio_language = undetermined_language;
+     audio_finished = video_finished = true;
+     audio_enabled = video_enabled = true;
++    looping = false;
++    decoded_frame = false;
+     input_eof = false;
+ 
+     swr_free(&audio_converter);
+@@ -195,6 +194,23 @@ void PlayerState::free_video() {
+     current_file.reset();
+ }
+ 
++void PlayerState::finish_source() {
++    if (looping && input_eof && decoded_frame) {
++        const bool audio = audio_enabled, video = video_enabled;
++        switch_video({ video_playing, current_file });
++        if (!video_playing.empty()) {
++            audio_enabled = audio;
++            video_enabled = video;
++            looping = true;
++            return;
++        }
++    } else {
++        free_video();
++    }
++    while (video_playing.empty() && !videos_queue.empty())
++        pop_video();
++}
++
+ void PlayerState::switch_video(Source source) {
+     const auto &path = source.path;
+     free_video();
+@@ -284,8 +300,10 @@ bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
+         if (!decoder || finished || !(audio ? audio_enabled : video_enabled))
+             return false;
+         int err = avcodec_receive_frame(decoder, &frame);
+-        if (!err)
++        if (!err) {
++            decoded_frame = true;
+             return true;
++        }
+         if (err == AVERROR(EAGAIN)) {
+             err = send_next_packet(audio ? audio_stream_id : video_stream_id);
+             if (err == 0 || err == AVERROR_INVALIDDATA)
+@@ -296,9 +314,7 @@ bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
+         finished = true;
+         if ((audio_enabled && !audio_finished) || (video_enabled && !video_finished))
+             return false;
+-        free_video();
+-        while (video_playing.empty() && !videos_queue.empty())
+-            pop_video();
++        finish_source();
+     }
+     return false;
+ }
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 1bc97e7933..271fd7bfc8 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -90,7 +90,6 @@ struct PlayerInfoState {
+     std::array<uint32_t, RING_BUFFER_COUNT> audio_buffer_sizes{};
+     std::array<Ptr<uint8_t>, RING_BUFFER_COUNT> audio_buffer;
+ 
+-    bool do_loop = false;
+     bool paused = false;
+     uint64_t pause_started_at = 0;
+ 
+@@ -607,11 +606,10 @@ EXPORT(int, sceAvPlayerSetLooping, SceUID player_handle, bool do_loop) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     const auto player_info = state->find(player_handle);
+     auto lock = lock_player(player_info);
+-    if (!lock)
++    if (!lock || player_info->player.video_playing.empty())
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    player_info->do_loop = do_loop;
+-
+-    return STUBBED("LOOPING NOT IMPLEMENTED");
++    player_info->player.looping = do_loop;
++    return 0;
+ }
+ 
+ EXPORT(int, sceAvPlayerSetTrickSpeed) {

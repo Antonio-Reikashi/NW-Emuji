@@ -1,0 +1,181 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/types.h b/vita3k/renderer/include/renderer/vulkan/types.h
+index 276289098f..04b7e13182 100644
+--- a/vita3k/renderer/include/renderer/vulkan/types.h
++++ b/vita3k/renderer/include/renderer/vulkan/types.h
+@@ -322,6 +322,8 @@ struct VKContext : public renderer::Context {
+     vkutil::HostRingBuffer fragment_uniform_stream_ring_buffer;
+     vkutil::HostRingBuffer vertex_info_uniform_buffer;
+     vkutil::HostRingBuffer fragment_info_uniform_buffer;
++    vkutil::HostRingBuffer fan_index_ring_buffer;
++    std::vector<uint8_t> fan_index_scratch;
+ 
+     vk::DescriptorImageInfo vertex_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
+     vk::DescriptorImageInfo fragment_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
+diff --git a/vita3k/renderer/src/vulkan/creation.cpp b/vita3k/renderer/src/vulkan/creation.cpp
+index 147c28b40b..9881a500bc 100644
+--- a/vita3k/renderer/src/vulkan/creation.cpp
++++ b/vita3k/renderer/src/vulkan/creation.cpp
+@@ -35,13 +35,15 @@ VKContext::VKContext(VKState &state, MemState &mem)
+     , vertex_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
+     , fragment_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
+     , vertex_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(16))
+-    , fragment_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(32)) {
++    , fragment_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(32))
++    , fan_index_ring_buffer(vk::BufferUsageFlagBits::eIndexBuffer, MiB(8)) {
+     memset(&prev_vert_ublock, 0, sizeof(shader::RenderVertUniformBlock));
+     memset(&prev_frag_ublock, 0, sizeof(shader::RenderFragUniformBlock));
+ 
+     // specify the alignment
+     // for the index buffer, we only have 16 or 32bit types
+     index_stream_ring_buffer.alignment = sizeof(uint32_t);
++    fan_index_ring_buffer.alignment = sizeof(uint32_t);
+ 
+     const uint32_t uniform_alignment = static_cast<uint32_t>(state.physical_device_properties.limits.minUniformBufferOffsetAlignment);
+     const uint32_t storage_alignment = static_cast<uint32_t>(state.physical_device_properties.limits.minStorageBufferOffsetAlignment);
+@@ -68,6 +70,7 @@ VKContext::VKContext(VKState &state, MemState &mem)
+ 
+     vertex_info_uniform_buffer.create();
+     fragment_info_uniform_buffer.create();
++    fan_index_ring_buffer.create();
+ 
+     // default values for the viewport and scissors
+     viewport = vk::Viewport{
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index 53ce7641e3..49169a1266 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -26,15 +26,6 @@
+ 
+ #include <util/log.h>
+ 
+-#ifdef __APPLE__
+-#include <TargetConditionals.h>
+-#endif
+-#if defined(__APPLE__) && TARGET_OS_SIMULATOR
+-#define NW_SIMULATOR_FAN_REWRITE 1
+-#else
+-#define NW_SIMULATOR_FAN_REWRITE 0
+-#endif
+-
+ namespace renderer::vulkan {
+ 
+ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data) {
+@@ -450,19 +441,38 @@ struct OrderedMaskIndices {
+     uint32_t count;
+ };
+ 
+-#if NW_SIMULATOR_FAN_REWRITE
+-static constexpr std::array<size_t, 3> fan_triangle_vertices(size_t triangle, bool first_provoking) {
+-    return first_provoking ? std::array<size_t, 3>{ triangle + 1, triangle + 2, 0 }
+-                           : std::array<size_t, 3>{ 0, triangle + 1, triangle + 2 };
++template <typename T>
++static void write_fan_as_list(uint8_t *destination, const uint8_t *source, size_t triangles) {
++    const T *in = reinterpret_cast<const T *>(source);
++    T *out = reinterpret_cast<T *>(destination);
++    for (size_t triangle = 0; triangle < triangles; ++triangle) {
++        *out++ = in[triangle + 1];
++        *out++ = in[triangle + 2];
++        *out++ = in[0];
++    }
++}
++
++static OrderedMaskIndices expand_triangle_fan(VKContext &context, SceGxmIndexFormat format, const uint8_t *source, size_t count) {
++    if (count < 3 || !source)
++        return { nullptr, 0, 0 };
++    const size_t triangles = count - 2;
++    const uint32_t index_size = format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
++    const size_t bytes = triangles * 3 * index_size;
++    if (bytes > context.fan_index_ring_buffer.capacity_bytes() / 4) {
++        LOG_ERROR_ONCE("Triangle fan of {} indices is too large to expand", count);
++        return { nullptr, 0, 0 };
++    }
++    context.fan_index_scratch.resize(bytes);
++    if (index_size == 2)
++        write_fan_as_list<uint16_t>(context.fan_index_scratch.data(), source, triangles);
++    else
++        write_fan_as_list<uint32_t>(context.fan_index_scratch.data(), source, triangles);
++    context.fan_index_ring_buffer.allocate(context.prerender_cmd, static_cast<uint32_t>(bytes), context.fan_index_scratch.data());
++    return { context.fan_index_ring_buffer.handle(), context.fan_index_ring_buffer.data_offset, static_cast<uint32_t>(triangles * 3) };
+ }
+-#endif
+ 
+ static OrderedMaskIndices prepare_ordered_mask_indices(VKContext &context, SceGxmPrimitiveType type,
+-    SceGxmIndexFormat format, Ptr<void> indices, size_t count, MemState &mem
+-#if NW_SIMULATOR_FAN_REWRITE
+-    , bool first_fan_provoking = false
+-#endif
+-) {
++    SceGxmIndexFormat format, Ptr<void> indices, size_t count, MemState &mem) {
+     const size_t primitive_count = count > 2 ? count - 2 : 0;
+     const uint32_t index_size = format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
+     if (primitive_count > std::numeric_limits<uint32_t>::max() / (3 * index_size)) {
+@@ -478,11 +488,7 @@ static OrderedMaskIndices prepare_ordered_mask_indices(VKContext &context, SceGx
+     for (size_t primitive = 0; primitive < primitive_count; ++primitive) {
+         // Keep the first (provoking) vertex while correcting alternating strip winding.
+         const std::array<size_t, 3> vertices = type == SCE_GXM_PRIMITIVE_TRIANGLE_FAN
+-#if NW_SIMULATOR_FAN_REWRITE
+-            ? fan_triangle_vertices(primitive, first_fan_provoking)
+-#else
+             ? std::array<size_t, 3>{ 0, primitive + 1, primitive + 2 }
+-#endif
+             : std::array<size_t, 3>{ primitive, primitive + 1 + (primitive & 1), primitive + 2 - (primitive & 1) };
+         for (const auto vertex : vertices)
+             copies.push_back({ vertex * index_size, copies.size() * index_size, index_size });
+@@ -529,7 +535,6 @@ static OrderedMaskIndices prepare_ordered_mask_indices(VKContext &context, SceGx
+     return { buffer, 0, output_count };
+ }
+ 
+-#if NW_SIMULATOR_FAN_REWRITE
+ static void submit_rewritten_indices(VKContext &context, const std::optional<OrderedMaskIndices> &rewritten,
+     size_t &count, uint32_t instance_count, vk::IndexType index_type) {
+     if (rewritten) {
+@@ -540,7 +545,6 @@ static void submit_rewritten_indices(VKContext &context, const std::optional<Ord
+     }
+     context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+ }
+-#endif
+ 
+ static void framebuffer_fetch_barrier(VKContext &context) {
+     const vk::MemoryBarrier barrier{
+@@ -577,13 +581,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+         context.refresh_pipeline = true;
+     }
+     std::optional<OrderedMaskIndices> ordered_indices;
+-#if NW_SIMULATOR_FAN_REWRITE
+     if (type == SCE_GXM_PRIMITIVE_TRIANGLE_FAN) {
+-        ordered_indices = prepare_ordered_mask_indices(context, type, format, indices, count, mem, true);
++        ordered_indices = expand_triangle_fan(context, format, static_cast<const uint8_t *>(indices_ptr), count);
+         type = SCE_GXM_PRIMITIVE_TRIANGLES;
+-        LOG_INFO_ONCE("Using direct triangle lists for Metal Simulator triangle fans");
+     }
+-#endif
+     if (ordered_fetch && (type == SCE_GXM_PRIMITIVE_TRIANGLE_STRIP || type == SCE_GXM_PRIMITIVE_TRIANGLE_FAN)) {
+         ordered_indices = prepare_ordered_mask_indices(context, type, format, indices, count, mem);
+         type = SCE_GXM_PRIMITIVE_TRIANGLES;
+@@ -767,11 +768,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+             }
+         }
+     } else {
+-#if NW_SIMULATOR_FAN_REWRITE
+         submit_rewritten_indices(context, ordered_indices, count, instance_count, index_type);
+-#else
+-        context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+-#endif
+     }
+     if (maskupdate && count && instance_count && context.record.writing_mask < 0.5f)
+         context.render_target->mask_may_reject = true;
+diff --git a/vita3k/vkutil/include/vkutil/objects.h b/vita3k/vkutil/include/vkutil/objects.h
+index 81ce13b5fc..e4f73cee32 100644
+--- a/vita3k/vkutil/include/vkutil/objects.h
++++ b/vita3k/vkutil/include/vkutil/objects.h
+@@ -122,6 +122,10 @@ public:
+     vk::Buffer handle() const {
+         return buffer.buffer;
+     }
++
++    uint32_t capacity_bytes() const {
++        return capacity;
++    }
+ };
+ 
+ // RingBuffer allocated in the GPU memory, may not be accessible from the host

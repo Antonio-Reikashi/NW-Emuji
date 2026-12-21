@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<PatchConfig>
+	<Enabled Key="PCSG00195||eboot.bin|0xF6FE3614|AudioOutput ends before avPlayer Close" />
+	<Enabled Key="PCSG00354||eboot.bin|0xC6A210C2|AudioOutput ends before avPlayer Close" />
+</PatchConfig>

@@ -1,0 +1,36 @@
+diff --git a/src/video_core/renderer_vulkan/nw_pacing_stats.h b/src/video_core/renderer_vulkan/nw_pacing_stats.h
+index 03f706879b..0f5dd2404c 100644
+--- a/src/video_core/renderer_vulkan/nw_pacing_stats.h
++++ b/src/video_core/renderer_vulkan/nw_pacing_stats.h
+@@ -18,6 +18,7 @@ struct Counters {
+     std::atomic<u32> prepare_done{0};
+     std::atomic<bool> preparing{false};
+     std::atomic<u64> prepare_us{0};
++    std::atomic<bool> prepare_skip{false};
+ };
+ inline Counters counters;
+ inline u64 NowUs() {
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index d24fbbc69f..9c4bc4085a 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -82,6 +82,9 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
+     auto& nw = NWPacing::counters;
+     if (nw.prepare_blocking.load(std::memory_order_relaxed)) {
+         for (GraphicsPipeline* const pipeline : loaded_cached_pipelines) {
++            if (nw.prepare_skip.load(std::memory_order_relaxed)) {
++                break;
++            }
+             if (!pipeline->IsDone()) {
+                 pipeline->TryBuild(true);
+                 pipeline->WaitDone();
+@@ -1499,7 +1502,8 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+ 
+             // The cached shaders are compiled above, so a pipeline that is not built yet was queued
+             NWPacing::counters.prepare_total.fetch_add(1, std::memory_order_relaxed);
+-            if (!it_pl.value()->TryBuild(false)) {
++            if (NWPacing::counters.prepare_skip.load(std::memory_order_relaxed)) {
++            } else if (!it_pl.value()->TryBuild(false)) {
+                 loaded_cached_pipelines.push_back(it_pl.value().get());
+             } else {
+                 NWPacing::counters.prepare_done.fetch_add(1, std::memory_order_relaxed);

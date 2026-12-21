@@ -1,0 +1,34 @@
+{
+ "archives": {
+  "shared_font": {
+   "file": "shared_font.romfs",
+   "bytes": 1700928,
+   "sha256": "023b3decdfbd0289db3ea96c04f81f6f7a2bc5c93dbcee4728dbecadc65bba8d"
+  },
+  "ng_word_list": {
+   "file": "ng_word_list.romfs",
+   "bytes": 1520,
+   "sha256": "f31d27d348415a7f8d34facaa1e907212dc3812eab744ce86aa65764e1d22260"
+  },
+  "country_list": {
+   "file": "country_list.romfs",
+   "bytes": 52816,
+   "sha256": "c784b66f78d00fcd97d01ec9dea3790ed3212e0efe50ee9493a17b73dbb39409"
+  }
+ },
+ "cbf_std.bcfnt": {
+  "bytes": 3324280,
+  "sha256": "d456d8a5ac475d4112a5d896919353d737e261f4d0e60562d2818213a2af6de9"
+ },
+ "sources": {
+  "Open3DS/SystemArchives/Sources/LICENSE-Unicode-3.0.txt": "68af68845f9302fdc7f4d903cbdb6f1d376cd97e9c753bff087c35917e7d8831",
+  "Open3DS/SystemArchives/Sources/OFL-NotoSansJP.txt": "70d45ca6e59e052c4d4ddc7efe094493e13d1baf1a3b93e88bf03e683e1d1c80",
+  "Open3DS/SystemArchives/Sources/country-names.tsv": "d849857a180f03205f8e2fc03e837e293d23bc1b13be277e45ee74b818337c5a",
+  "Open3DS/SystemArchives/Sources/states.tsv": "3c87caa2f1057d8340f07bef2ef97b3fcb1789007cb3974d50612bbcca256671",
+  "OpenPlayer/Resources/PGFSources/NotoSansJP-Medium.otf": "f396a3b57256e4515be9cb41f7aac54766d654890082a9f1b5c2451b5c093d8a",
+  "OpenPlayer/Resources/PGFSources/NotoSansJP-Bold.otf": "1b0edfb500b73a4fa8a4fcaae1bbbd403994e08e73e3e0da37e70d3853f42c5f",
+  "Open3DS/Vendor/Azahar/src/core/hle/service/cfg/cfg.cpp": "56d74d047c71eabe27a7a1f3789ca3acd23af8a3c4d90dc71a2ddb4fc3103303",
+  "Open3DS/Tools/make_emuji_sans.swift": "ad7150f25988e9e2d25b7e7039941034abadcdb5ed6a5b9cb07a26efa8daa9dc",
+  "Open3DS/Tools/make_system_archives.py": "24a8ccb761b7a625e5bc5c8118d49ec276eef4a27b97437896ff948de0918da8"
+ }
+}

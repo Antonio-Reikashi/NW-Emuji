@@ -1,0 +1,216 @@
+diff --git a/vita3k/app/src/app.cpp b/vita3k/app/src/app.cpp
+index 39aefd1dbb..46487c1574 100644
+--- a/vita3k/app/src/app.cpp
++++ b/vita3k/app/src/app.cpp
+@@ -23,6 +23,7 @@
+ #include <emuenv/state.h>
+ #include <io/functions.h>
+ #include <io/state.h>
++#include <modules/module_parent.h>
+ #include <packages/license.h>
+ #include <packages/sfo.h>
+ #include <renderer/functions.h>
+@@ -257,6 +258,7 @@ bool setup_game_launch(EmuEnvState &emuenv, const std::string &app_path, const b
+     if (update_last_time_used)
+         update_last_time_app_used(emuenv, app_path);
+     set_current_config(emuenv, app_path);
++    configure_offline_web(emuenv);
+     reset_perf_metrics(emuenv);
+     return true;
+ }
+diff --git a/vita3k/kernel/include/kernel/offline_web.h b/vita3k/kernel/include/kernel/offline_web.h
+new file mode 100644
+index 0000000000..9d53a471e8
+--- /dev/null
++++ b/vita3k/kernel/include/kernel/offline_web.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <cstdint>
++#include <string_view>
++
++namespace offline_web {
++constexpr uint32_t http = 0xe8f15cde, ssl = 0xcaf5f2e9, ssl_internal = 0x68d6c3ff;
++constexpr uint32_t http_init = 0x214926d9, http_term = 0xc9076666;
++constexpr uint32_t ssl_init = 0x3c733316, ssl_term = 0x03ce6e3a;
++constexpr uint32_t denied_http = 0xea61662f;
++constexpr uint32_t denied_ssl = 0x412711e5;
++
++constexpr uint32_t unresolved_nid(bool enabled, uint32_t library, uint32_t nid) {
++    if (!enabled)
++        return nid;
++    if (library == http)
++        return nid == http_init || nid == http_term ? nid : denied_http;
++    if (library == ssl)
++        return nid == ssl_init || nid == ssl_term ? nid : denied_ssl;
++    return library == ssl_internal ? denied_ssl : nid;
++}
++constexpr bool web_library(uint32_t library) {
++    return library == http || library == ssl || library == ssl_internal;
++}
++constexpr bool module_path(std::string_view path) {
++    return path == "vs0:sys/external/libhttp.suprx" || path == "vs0:sys/external/libssl.suprx";
++}
++
++constexpr bool lifecycle(uint32_t nid) {
++    return nid == http_init || nid == http_term || nid == ssl_init || nid == ssl_term;
++}
++constexpr uint32_t denied_result(uint32_t nid, std::string_view name) {
++    if (nid == denied_http || name.starts_with("sceHttp"))
++        return 0x80431063;
++    if (nid == denied_ssl || name.starts_with("sceSsl"))
++        return 0x80435026;
++    return 0;
++}
++}
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index 4aebdf4708..a7de226c3d 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -105,6 +105,8 @@ using FuncBindingInfos = std::multimap<uint32_t, FuncBindingInfo>;
+ using ModuleUidByNid = std::map<uint32_t, uint32_t>;
+ 
+ struct KernelState {
++    bool offline_http_ssl = false;
++
+     KernelState();
+ 
+     std::mutex mutex;
+diff --git a/vita3k/kernel/src/load_self.cpp b/vita3k/kernel/src/load_self.cpp
+index 5870028872..a030623804 100644
+--- a/vita3k/kernel/src/load_self.cpp
++++ b/vita3k/kernel/src/load_self.cpp
+@@ -15,6 +15,8 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <kernel/offline_web.h>
++
+ #include <kernel/load_self.h>
+ #include <kernel/relocation.h>
+ #include <kernel/state.h>
+@@ -138,7 +140,8 @@ static bool load_func_imports(const uint32_t *nids, const Ptr<uint32_t> *entries
+         Address func_address = 0;
+         if (const auto it = kernel.export_nids_by_lib.find(lib_export_key(library_nid, nid)); it != kernel.export_nids_by_lib.end()) {
+             func_address = it->second;
+-        } else if (const auto nid_it = kernel.export_nids.find(nid); nid_it != kernel.export_nids.end()) {
++        } else if (const auto nid_it = kernel.export_nids.find(nid); nid_it != kernel.export_nids.end()
++            && !(kernel.offline_http_ssl && offline_web::web_library(library_nid))) {
+             func_address = nid_it->second;
+         }
+         uint32_t *const stub = entry.get(mem);
+@@ -147,7 +150,7 @@ static bool load_func_imports(const uint32_t *nids, const Ptr<uint32_t> *entries
+         if (!func_address) {
+             stub[0] = arm::ARM_SVC; // Call our interrupt hook.
+             stub[1] = arm::ARM_MOV_PC_LR; // Return to the caller.
+-            stub[2] = nid; // Our interrupt hook will read this.
++            stub[2] = offline_web::unresolved_nid(kernel.offline_http_ssl, library_nid, nid);
+         } else {
+             stub[0] = arm::encode_arm_inst(arm::Instruction::MOVW, static_cast<uint16_t>(func_address), arm::REG_IP);
+             stub[1] = arm::encode_arm_inst(arm::Instruction::MOVT, static_cast<uint16_t>(func_address >> 16), arm::REG_IP);
+@@ -332,7 +335,7 @@ static bool unload_func_exports(const uint32_t *nids, const Ptr<uint32_t> *entri
+ 
+             stub[0] = arm::ARM_SVC; // Call our interrupt hook.
+             stub[1] = arm::ARM_MOV_PC_LR; // Return to the caller.
+-            stub[2] = nid; // Our interrupt hook will read this.
++            stub[2] = offline_web::unresolved_nid(kernel.offline_http_ssl, it->second.library_nid, nid);
+             kernel.invalidate_jit_cache(entry, 3 * sizeof(uint32_t));
+         }
+     }
+diff --git a/vita3k/modules/include/modules/module_parent.h b/vita3k/modules/include/modules/module_parent.h
+index b8b0341cc0..b4e38e7b03 100644
+--- a/vita3k/modules/include/modules/module_parent.h
++++ b/vita3k/modules/include/modules/module_parent.h
+@@ -25,6 +25,7 @@ struct CPUState;
+ struct EmuEnvState;
+ struct KernelState;
+ 
++void configure_offline_web(EmuEnvState &emuenv);
+ void init_libraries(EmuEnvState &emuenv);
+ void init_exported_vars(EmuEnvState &emuenv);
+ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id);
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index beaf2f5f8c..8d886d239d 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -17,6 +17,10 @@
+ 
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ #include "firmware_hle.h"
++#include <kernel/offline_web.h>
++#if NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++#include <NWPack.h>
++#endif
+ #endif
+ 
+ #include "io/functions.h"
+@@ -153,6 +157,37 @@ static void log_import_call(char emulation_level, uint32_t nid, SceUID thread_id
+     }
+ }
+ 
++void configure_offline_web(EmuEnvState &emuenv) {
++    auto &active = emuenv.kernel.offline_http_ssl;
++    active = false;
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++    if (emuenv.cfg.http_enable || emuenv.cfg.current_config.modules_mode != ModulesMode::AUTOMATIC
++        || emuenv.io.app_path.empty() || emuenv.io.title_id.empty())
++        return;
++    const auto &root = emuenv.vita_fs_path;
++    const auto app = fs::path("ux0/app") / emuenv.io.app_path;
++    const auto patch = fs::path("ux0/patch") / emuenv.io.title_id;
++    const auto missing = [&](const fs::path &rel) {
++        return firmware_hle::module_missing(root, rel, emuenv.io.case_isens_find_enabled);
++    };
++    for (const auto &name : { "libhttp.suprx", "libssl.suprx" })
++        if (!missing(fs::path("vs0/sys/external") / name) || !missing(app / "sce_module" / name)
++            || !missing(patch / "sce_module" / name))
++            return;
++    const auto pack_path = app / nwpack::pack_name(emuenv.io.app_path);
++    if (!missing(pack_path)) {
++        std::error_code ec;
++        if (!fs::is_regular_file(root / pack_path, ec))
++            return;
++        const auto pack = nwpack::Pack::open(root / pack_path);
++        if (!pack || pack->find("sce_module/libhttp.suprx") || pack->find("sce_module/libssl.suprx"))
++            return;
++    }
++    active = true;
++    LOG_INFO("Using offline HTTP and SSL lifecycle services for {}", emuenv.io.app_path);
++#endif
++}
++
+ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id) {
+     // HLE - call our C++ function
+     if (emuenv.kernel.debugger.watch_import_calls) {
+@@ -164,6 +199,19 @@ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID
+         auto lr = cpu.get_lr();
+         log_import_call('H', nid, thread_id, hle_nid_blacklist, lr);
+     }
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++    if (emuenv.kernel.offline_http_ssl) {
++        if (offline_web::lifecycle(nid)) {
++            static std::mutex lifecycle_mutex;
++            const std::lock_guard lock(lifecycle_mutex);
++            if (const auto *fn = resolve_import(nid))
++                return (*fn)(emuenv, cpu, thread_id);
++        }
++        const auto error = offline_web::denied_result(nid, import_name(nid));
++        if (error)
++            return { .regs = { error }, .count = 1 };
++    }
++#endif
+     const ImportFn *fn = resolve_import(nid);
+     if (fn)
+         return (*fn)(emuenv, cpu, thread_id);
+@@ -211,6 +259,10 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+         // check only for this path because app modules are always LLEd and os0 modules can be loaded only by developer.
+         const auto module_name = fs::path(module_path).stem().string();
+         bool use_hle = !is_lle_module(module_name, emuenv);
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++        if (emuenv.kernel.offline_http_ssl && offline_web::module_path(module_path))
++            use_hle = true;
++#endif
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+         if (!use_hle && emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC && firmware_hle::has_service(module_path)) {
+             const auto relative = fs::path("vs0/sys/external") / (module_name + ".suprx");

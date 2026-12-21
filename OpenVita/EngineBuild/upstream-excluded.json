@@ -1,0 +1,27 @@
+{
+ "format": 1,
+ "note": "Upstream files the iOS engine does not use: GPL-2.0-only code, which cannot be combined with the GPL-3.0-or-later app, and the vector, quaternion, motion fusion and bicubic filter files, which the engine replaces with its own. Tools/build_engine.py deletes them from the prepared tree before any patch; patches/engine/replacements.patch supplies independent replacements or removes the callers.",
+ "paths": [
+  "vita3k/overlay",
+  "vita3k/shaders-builtin/overlay",
+  "vita3k/renderer/include/renderer/gl/overlay_renderer.h",
+  "vita3k/renderer/src/gl/overlay_renderer.cpp",
+  "vita3k/renderer/include/renderer/vulkan/overlay_renderer.h",
+  "vita3k/renderer/src/vulkan/overlay_renderer.cpp",
+  "vita3k/renderer/include/renderer/gl/ring_buffer.h",
+  "vita3k/renderer/src/gl/ring_buffer.cpp",
+  "vita3k/renderer/include/renderer/gl/fence.h",
+  "vita3k/renderer/src/gl/fence.cpp",
+  "vita3k/util/include/util/sysinfo.h",
+  "vita3k/util/src/sysinfo.cpp",
+  "vita3k/kernel/include/kernel/object_store.h",
+  "vita3k/gdbstub/src/gdb.cpp",
+  "vita3k/util/include/util/quaternion.h",
+  "vita3k/util/include/util/vector_math.h",
+  "vita3k/motion/include/motion/motion_input.h",
+  "vita3k/motion/src/motion_input.cpp",
+  "vita3k/shaders-builtin/vulkan/render_main_bicubic.frag",
+  "vita3k/shaders-builtin/vulkan/render_main_bicubic.frag.spv",
+  "vita3k/shaders-builtin/opengl/render_main_bicubic.frag"
+ ]
+}

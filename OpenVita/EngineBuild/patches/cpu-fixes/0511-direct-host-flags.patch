@@ -1,0 +1,98 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index ddc0a37fc1..f5460dc0e5 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -90,6 +90,16 @@
+ #ifndef OPENVITA_CPU_OPT_DIRECT_FASTLINK
+ #define OPENVITA_CPU_OPT_DIRECT_FASTLINK (OPENVITA_CPU_OPT_DIRECT_ARM && OPENVITA_CPU_OPT_CHAIN_ENTRY)
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS
++#if defined(__aarch64__) && OPENVITA_CPU_OPT_DIRECT_ARM
++#define OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS 1
++#else
++#define OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS 0
++#endif
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS && !defined(__aarch64__)
++#error Host flags need an AArch64 host
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define OPENVITA_CPU_OPT_DIRECT_LIFT OPENVITA_CPU_OPT_DIRECT_NEON25
+ #endif
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index f120a346a6..1ad3fdd832 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -429,15 +429,23 @@
+         const uint32_t r=(expr);DR[dop->d]=r;D_SETNZC(r,c_);DN();}
+     D_LOGIC(AND,a&b) D_LOGIC(ORR,a|b) D_LOGIC(EOR,a^b) D_LOGIC(BIC,a&~b) D_LOGIC(ORN,a|~b) D_LOGIC(MOV,b) D_LOGIC(MVN,~b)
+ #undef D_LOGIC
++#if OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS
++#define D_AWC(X_,Y_,CI,SUBF,r_) ((__builtin_constant_p(CI)&&uint32_t(CI)==(SUBF?1u:0u))?d_awc_fixed<SUBF>((X_),(Y_),r_):d_awc_carry<SUBF>((X_),(Y_),uint32_t(CI),r_))
++#define D_ARITH_S(X_,Y_,CI,SUBF) {uint32_t r_;const uint32_t f_=D_AWC(X_,Y_,CI,SUBF,r_);DR[dop->d]=r_;D_SETNZCV(f_);DN();}
++#define D_TEST_S(X_,Y_,CI,SUBF) {uint32_t r_;const uint32_t f_=D_AWC(X_,Y_,CI,SUBF,r_);(void)r_;D_SETNZCV(f_);DN();}
++#else
++#define D_ARITH_S(X_,Y_,CI,SUBF) {const RuntimeValue v=th_addsub32(X_,Y_,CI,SUBF);DR[dop->d]=uint32_t(v.lo);D_SETNZCV(v.flags);DN();}
++#define D_TEST_S(X_,Y_,CI,SUBF) {const RuntimeValue v=th_addsub32(X_,Y_,CI,SUBF);D_SETNZCV(v.flags);DN();}
++#endif
+ #define D_ARITH(OP,X_,Y_,CI,SUBF) \
+     L_D_##OP##_I:{const uint32_t a=DR[dop->n],b=dop->imm;DR[dop->d]=uint32_t(uint64_t(X_)+(SUBF?uint32_t(~(Y_)):(Y_))+(CI));DN();} \
+     L_D_##OP##_R:{const uint32_t a=DR[dop->n],b=DR[dop->m];DR[dop->d]=uint32_t(uint64_t(X_)+(SUBF?uint32_t(~(Y_)):(Y_))+(CI));DN();} \
+     L_D_##OP##_SH:{uint32_t c_;const uint32_t a=DR[dop->n],b=d_shift(DR[dop->m],dop->x,dop->imm,DCIN,c_);(void)c_; \
+         DR[dop->d]=uint32_t(uint64_t(X_)+(SUBF?uint32_t(~(Y_)):(Y_))+(CI));DN();} \
+-    L_D_##OP##_IS:{const uint32_t a=DR[dop->n],b=dop->imm;const RuntimeValue v=th_addsub32(X_,Y_,CI,SUBF);DR[dop->d]=uint32_t(v.lo);D_SETNZCV(v.flags);DN();} \
+-    L_D_##OP##_RS:{const uint32_t a=DR[dop->n],b=DR[dop->m];const RuntimeValue v=th_addsub32(X_,Y_,CI,SUBF);DR[dop->d]=uint32_t(v.lo);D_SETNZCV(v.flags);DN();} \
++    L_D_##OP##_IS:{const uint32_t a=DR[dop->n],b=dop->imm;D_ARITH_S(X_,Y_,CI,SUBF)} \
++    L_D_##OP##_RS:{const uint32_t a=DR[dop->n],b=DR[dop->m];D_ARITH_S(X_,Y_,CI,SUBF)} \
+     L_D_##OP##_SHS:{uint32_t c_;const uint32_t a=DR[dop->n],b=d_shift(DR[dop->m],dop->x,dop->imm,DCIN,c_);(void)c_; \
+-        const RuntimeValue v=th_addsub32(X_,Y_,CI,SUBF);DR[dop->d]=uint32_t(v.lo);D_SETNZCV(v.flags);DN();}
++        D_ARITH_S(X_,Y_,CI,SUBF)}
+     D_ARITH(ADD,a,b,0u,false) D_ARITH(SUB,a,b,1u,true) D_ARITH(RSB,b,a,1u,true) D_ARITH(ADC,a,b,DCIN,false) D_ARITH(SBC,a,b,DCIN,true)
+ #undef D_ARITH
+ #define D_TESTL(OP,expr) \
+@@ -447,12 +455,17 @@
+     D_TESTL(TST,a&b) D_TESTL(TEQ,a^b)
+ #undef D_TESTL
+ #define D_TESTA(OP,SUBF,CI) \
+-    L_D_##OP##_I:{const RuntimeValue v=th_addsub32(DR[dop->n],dop->imm,CI,SUBF);D_SETNZCV(v.flags);DN();} \
+-    L_D_##OP##_R:{const RuntimeValue v=th_addsub32(DR[dop->n],DR[dop->m],CI,SUBF);D_SETNZCV(v.flags);DN();} \
++    L_D_##OP##_I:D_TEST_S(DR[dop->n],dop->imm,CI,SUBF) \
++    L_D_##OP##_R:D_TEST_S(DR[dop->n],DR[dop->m],CI,SUBF) \
+     L_D_##OP##_SH:{uint32_t c_;const uint32_t b=d_shift(DR[dop->m],dop->x,dop->imm,DCIN,c_);(void)c_; \
+-        const RuntimeValue v=th_addsub32(DR[dop->n],b,CI,SUBF);D_SETNZCV(v.flags);DN();}
++        D_TEST_S(DR[dop->n],b,CI,SUBF)}
+     D_TESTA(CMP,true,1u) D_TESTA(CMN,false,0u)
+ #undef D_TESTA
++#undef D_ARITH_S
++#undef D_TEST_S
++#ifdef D_AWC
++#undef D_AWC
++#endif
+ #define D_SHR(OP,RES,CARRY) \
+     L_D_SHR_##OP:{const uint32_t v=DR[dop->n],s=DR[dop->m]&0xffu;DR[dop->d]=(RES);DN();} \
+     L_D_SHR_##OP##S:{const uint32_t v=DR[dop->n],s=DR[dop->m]&0xffu;const uint32_t r=(RES);const uint32_t c_=(CARRY);DR[dop->d]=r;D_SETNZC(r,c_);DN();}
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 3503834e95..00a676bcb3 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -57,6 +57,20 @@ inline RuntimeValue th_addsub32(uint32_t lhs,uint32_t rhs,uint64_t carry_in,bool
+     out.flags=nz(result,32)|(uint32_t(out.carry)<<29)|(uint32_t(out.overflow)<<28);
+     return out;
+ }
++#if OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS
++template<bool Sub> [[gnu::always_inline]] inline uint32_t d_awc_fixed(uint32_t x,uint32_t y,uint32_t& r) {
++    uint64_t f;
++    if constexpr(Sub) asm("subs %w0, %w2, %w3\n\tmrs %1, nzcv":"=&r"(r),"=&r"(f):"r"(x),"r"(y):"cc");
++    else asm("adds %w0, %w2, %w3\n\tmrs %1, nzcv":"=&r"(r),"=&r"(f):"r"(x),"r"(y):"cc");
++    return uint32_t(f);
++}
++template<bool Sub> [[gnu::always_inline]] inline uint32_t d_awc_carry(uint32_t x,uint32_t y,uint32_t c,uint32_t& r) {
++    uint64_t f;const uint64_t in=uint64_t(c&1u)<<29;
++    if constexpr(Sub) asm("msr nzcv, %4\n\tsbcs %w0, %w2, %w3\n\tmrs %1, nzcv":"=&r"(r),"=&r"(f):"r"(x),"r"(y),"r"(in):"cc");
++    else asm("msr nzcv, %4\n\tadcs %w0, %w2, %w3\n\tmrs %1, nzcv":"=&r"(r),"=&r"(f):"r"(x),"r"(y),"r"(in):"cc");
++    return uint32_t(f);
++}
++#endif
+ inline RuntimeValue th_addsub64(uint64_t x,uint64_t y,uint64_t z,bool sub) {
+     RuntimeValue out;
+     const unsigned __int128 sum=(unsigned __int128)x+(sub?~y:y)+(z&1);

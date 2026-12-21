@@ -1,0 +1,66 @@
+diff --git a/vita3k/modules/SceSas/sas_voice.h b/vita3k/modules/SceSas/sas_voice.h
+new file mode 100644
+index 0000000000..85a5e42dec
+--- /dev/null
++++ b/vita3k/modules/SceSas/sas_voice.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++namespace sas {
++class AdpcmVoice {
++    const uint8_t *source{};
++    size_t block_count{}, block{}, loop_start{};
++    unsigned index{};
++    int previous{}, older{};
++    bool looping{}, have_loop_start{};
++
++public:
++    bool start(const uint8_t *data, size_t size, bool loop) {
++        *this = {};
++        if (!data || !size || size % 16)
++            return false;
++        source = data;
++        block_count = size / 16;
++        looping = loop;
++        return true;
++    }
++    bool next(int16_t &sample) {
++        sample = 0;
++        if (block >= block_count)
++            return false;
++        const uint8_t *bytes = source + block * 16;
++        const unsigned filter = bytes[0] >> 4;
++        const unsigned flag = bytes[1];
++        if (filter > 4 || flag == 7) {
++            block = block_count;
++            return false;
++        }
++        if (!index && flag == 6) {
++            loop_start = block;
++            have_loop_start = true;
++        }
++        constexpr int coeff[][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
++        const int nibble = (bytes[2 + index / 2] >> (4 * (index % 2))) & 15;
++        const int residual = ((nibble < 8 ? nibble : nibble - 16) * 4096) >> (bytes[0] & 15);
++        const int prediction = (previous * coeff[filter][0] + older * coeff[filter][1]) >> 6;
++        older = previous;
++        previous = std::clamp(residual + prediction, -32768, 32767);
++        sample = static_cast<int16_t>(previous);
++        if (++index == 28) {
++            index = 0;
++            if (flag == 1)
++                block = block_count;
++            else if (flag == 3 && looping)
++                block = have_loop_start ? loop_start : block_count;
++            else
++                ++block;
++        }
++        return true;
++    }
++};
++}

@@ -1,0 +1,22 @@
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index 24b8b7182b..2661255c7c 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -550,6 +550,8 @@ static void framebuffer_fetch_barrier(VKContext &context) {
+ 
+ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
+     Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config) {
++    context.vertex_uniform_storage_allocated = false;
++    context.fragment_uniform_storage_allocated = false;
+ #if NWVITA_DIAGNOSTIC_PIPELINE_SKIPS
+     context.state.pipeline_cache.pipeline_skip_diagnostic.request(count == 0 || instance_count == 0);
+ #endif
+@@ -771,8 +773,6 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+     if (maskupdate && count && instance_count && context.record.writing_mask < 0.5f)
+         context.render_target->mask_may_reject = true;
+ 
+-    context.vertex_uniform_storage_allocated = false;
+-    context.fragment_uniform_storage_allocated = false;
+ }
+ 
+ } // namespace renderer::vulkan

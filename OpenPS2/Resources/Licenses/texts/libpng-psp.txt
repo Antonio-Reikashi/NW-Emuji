@@ -1,0 +1,23 @@
+libpng 1.7
+SPDX-License-Identifier: Libpng
+© Glenn Randers-Pehrson, Andreas Dilger, Guy Eric Schalnat
+http://www.libpng.org/pub/png/libpng.html
+
+----- OpenPlayer/Vendor/ppsspp/ext/libpng17/png.h (notice at the top of the file) -----
+/* png.h - header file for PNG reference library
+ *
+ * libpng version 1.7.0beta90, August 28, 2017
+ *
+ * Copyright (c) 1998-2002,2004,2006-2017 Glenn Randers-Pehrson
+ * (Version 0.96 Copyright (c) 1996, 1997 Andreas Dilger)
+ * (Version 0.88 Copyright (c) 1995, 1996 Guy Eric Schalnat, Group 42, Inc.)
+ *
+ * This code is released under the libpng license (See LICENSE, below)
+ *
+ * Authors and maintainers:
+ *   libpng versions 0.71, May 1995, through 0.88, January 1996: Guy Schalnat
+ *   libpng versions 0.89, June 1996, through 0.96, May 1997: Andreas Dilger
+ *   libpng versions 0.97, January 1998, through 1.7.0beta90, August 28, 2017:
+ *     Glenn Randers-Pehrson.
+ *   See also "Contributing Authors", below.
+ */

@@ -1,0 +1,13 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index c5df4301b5..76f01d5268 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -632,7 +632,7 @@ EXPORT(bool, sceAvPlayerIsActive, SceUID player_handle) {
+     const auto player_info = state->find(player_handle);
+     auto lock = lock_player(player_info);
+ 
+-    return lock && !player_info->player.awaiting_start && !player_info->player.video_playing.empty();
++    return lock && !player_info->player.video_playing.empty();
+ }
+ 
+ EXPORT(int, sceAvPlayerJumpToTime) {

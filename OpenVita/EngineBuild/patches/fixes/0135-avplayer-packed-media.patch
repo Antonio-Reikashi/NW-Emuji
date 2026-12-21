@@ -1,0 +1,97 @@
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -27,6 +27,7 @@
+ 
+ #include <util/fs.h>
+ 
++#include <cstdio>
+ #include <string>
+ #include <vector>
+ 
+@@ -43,6 +44,7 @@
+ 
+ bool packed_exists(const fs::path &vita_fs_path, const fs::path &host_path);
+ bool packed_read(const fs::path &vita_fs_path, const fs::path &host_path, std::vector<uint8_t> &buf);
++bool packed_copy(const fs::path &vita_fs_path, const fs::path &host_path, std::FILE *out);
+ 
+ fs::path expand_path(IOState &io, const char *path, const fs::path &vita_fs_path);
+ std::string translate_path(const char *path, VitaIoDevice &device, const IOState::DevicePaths &device_paths);
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -121,6 +121,23 @@
+     return nwpack::read_whole(vita_fs_path, host_path, buf);
+ }
+ 
++bool packed_copy(const fs::path &vita_fs_path, const fs::path &host_path, std::FILE *out) {
++    const auto packed = nwpack::resolve(vita_fs_path, host_path);
++    if (!out || !packed.entry || packed.entry->is_dir())
++        return false;
++    FilePtr in(nwpack::open_stream(packed.pack, *packed.entry), std::fclose);
++    if (!in)
++        return false;
++    std::vector<char> chunk(512 * 1024);
++    for (;;) {
++        const size_t got = std::fread(chunk.data(), 1, chunk.size(), in.get());
++        if (got && std::fwrite(chunk.data(), 1, got, out) != got)
++            return false;
++        if (got < chunk.size())
++            return !std::ferror(in.get());
++    }
++}
++
+ static void packed_stat(const nwpack::Entry &entry, SceIoStat *statp) {
+     const uint64_t ticks = RTC_OFFSET + static_cast<uint64_t>(std::max<int64_t>(entry.mtime, 0)) * VITA_CLOCKS_PER_SEC;
+     statp->st_mode = SCE_S_IRUSR | SCE_S_IRGRP | SCE_S_IROTH;
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -342,6 +342,12 @@
+     return copied && closed && static_cast<int32_t>(*closed) >= 0;
+ }
+ 
++static int32_t refuse_source(const PlayerPtr &player, int32_t error) {
++    if (const auto lock = lock_player(player))
++        player->awaiting_source = false;
++    return error;
++}
++
+ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     const auto player_info = state->find(player_handle);
+@@ -362,12 +368,19 @@
+     std::error_code ec;
+     bool exists = fs::exists(file_path, ec);
+     if (ec)
+-        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++        return refuse_source(player_info, SCE_AVPLAYER_ERROR_INVALID_ARGUMENT);
+     if (!exists && emuenv.io.case_isens_find_enabled) {
+         if (auto found = resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, file_path); !found.empty()) {
+             file_path = std::move(found);
+             exists = true;
+         }
++    }
++    if (!exists && packed_exists(emuenv.vita_fs_path, file_path)) {
++        temporary = std::make_shared<AvPlayerTemporaryFile>();
++        if (!temporary->create(emuenv.cache_path) || !packed_copy(emuenv.vita_fs_path, file_path, temporary->stream) || !temporary->finish())
++            return refuse_source(player_info, SCE_AVPLAYER_ERROR_INVALID_ARGUMENT);
++        file_path = temporary->path;
++        exists = true;
+     }
+     if (!exists && player_info->file_manager.open_file && player_info->file_manager.close_file &&
+         player_info->file_manager.read_file && player_info->file_manager.file_size) {
+@@ -375,7 +388,7 @@
+         temporary = std::make_shared<AvPlayerTemporaryFile>();
+         if (!reading.acquired || !temporary->create(emuenv.cache_path) ||
+             !read_callback_source(emuenv, *thread, player_info, path, *temporary))
+-            return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++            return refuse_source(player_info, SCE_AVPLAYER_ERROR_INVALID_ARGUMENT);
+         file_path = temporary->path;
+     }
+ 
+@@ -398,6 +411,7 @@
+             if (worker)
+                 worker->remove();
+ #endif
++            player_info->awaiting_source = false;
+             return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+         }
+         player_info->awaiting_source = false;
