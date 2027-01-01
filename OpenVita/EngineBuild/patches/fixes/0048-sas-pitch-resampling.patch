@@ -1,0 +1,126 @@
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index 359ec63c4c..03dc3db347 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
+-#include "sas_voice.h"
++#include "sas_resampler.h"
+ #include "sas_envelope.h"
+ #include <algorithm>
+ #include <array>
+@@ -15,19 +15,12 @@ struct MixingVoice {
+     int pitch = 4096;
+     int left = 4096, right = 4096;
+     bool looping = false, started = false, paused = false;
+-    int64_t phase{};
+-    int fetched = -1;
+-    int16_t current{}, next{};
+-    bool have_current{}, have_next{};
++    Resampler resampler;
+ 
+     void trigger() {
+         envelope.key_on();
+         started = decoder.start(data.data(), data.size(), looping);
+-        phase = -8 * 4096;
+-        fetched = -1;
+-        current = next = 0;
+-        have_current = false;
+-        have_next = started && decoder.next(next);
++        resampler = {};
+     }
+     int tick() {
+         if (!started || paused)
+@@ -37,25 +30,11 @@ struct MixingVoice {
+             started = false;
+             return 0;
+         }
+-        const int64_t here = phase;
+-        phase += pitch;
+-        if (here < 0)
++        int sample = 0;
++        if (!resampler.next(decoder, pitch, sample)) {
++            started = false;
+             return 0;
+-        const int64_t index = here >> 12;
+-        while (fetched < index) {
+-            current = next;
+-            have_current = have_next;
+-            have_next = decoder.next(next);
+-            ++fetched;
+-            if (!have_current) {
+-                started = false;
+-                return 0;
+-            }
+         }
+-        phase -= int64_t(fetched) * 4096;
+-        fetched = 0;
+-        const int f = int(here & 4095);
+-        const int sample = (int(current) * (4096 - f) + int(next) * f) >> 12;
+         return (sample * gain) >> 14;
+     }
+ };
+diff --git a/vita3k/modules/SceSas/sas_resampler.h b/vita3k/modules/SceSas/sas_resampler.h
+new file mode 100644
+index 0000000000..82eefce5cf
+--- /dev/null
++++ b/vita3k/modules/SceSas/sas_resampler.h
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include "sas_voice.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <numbers>
++
++namespace sas {
++struct Resampler {
++    static constexpr int unit = 4096;
++    std::array<int16_t,8> history{};
++    unsigned head = 0, drained = 0;
++    int phase = 0;
++
++    static const auto &kernels() {
++        static const auto table = [] {
++            std::array<std::array<int16_t,8>,512> values{};
++            for (size_t row = 0; row < values.size(); ++row) {
++                for (int tap = 0; tap < 8; ++tap) {
++                    const double x = 3.0 - tap + double(row) / values.size();
++                    if (x == 0) { values[row][tap] = 16384; continue; }
++                    const double angle = std::numbers::pi * x;
++                    const double window = std::cos(angle / 8.0);
++                    values[row][tap] = static_cast<int16_t>(16384.0 * std::sin(angle) / angle * window * window);
++                }
++            }
++            return values;
++        }();
++        return table;
++    }
++
++    bool next(AdpcmVoice &decoder, int pitch, int &sample) {
++        while (phase >= unit) {
++            int16_t input = 0;
++            if (!decoder.next(input) && ++drained >= history.size()) {
++                return false;
++            }
++            history[head] = input;
++            head = (head + 1) & 7;
++            phase -= unit;
++        }
++        if (pitch == unit && phase == 0) {
++            sample = history[head];
++        } else {
++            const auto &kernel = kernels()[static_cast<unsigned>(phase) >> 3];
++            int64_t sum = 0;
++            for (unsigned tap = 0; tap < history.size(); ++tap)
++                sum += int(history[(head + tap) & 7]) * kernel[tap];
++            sample = std::clamp(static_cast<int>(sum >> 14), -32768, 32767);
++        }
++        phase += pitch;
++        return true;
++    }
++};
++}

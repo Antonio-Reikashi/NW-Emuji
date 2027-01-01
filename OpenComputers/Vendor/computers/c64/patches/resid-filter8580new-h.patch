@@ -1,0 +1,33 @@
+--- a/vice/src/resid/filter8580new.h
++++ b/vice/src/resid/filter8580new.h
+@@ -25,6 +25,8 @@
+ #include <cassert>
+ #include <cstdlib>
+ 
++#define NW_TABLE __attribute__((section("__DATA,__nwc64_tab,zerofill")))
++
+ namespace reSID
+ {
+ 
+@@ -654,6 +656,7 @@
+     class Randomnoise
+     {
+     private:
++        friend class SID;
+         int buffer[1024];
+ #ifdef __LIBRETRO__
+         mutable int index;
+@@ -663,8 +666,11 @@
+     public:
+         Randomnoise()
+         {
+-            for (int i=0; i<1024; i++)
+-                buffer[i] = rand() % (1<<19);
++            unsigned int seed = 0x2545f491;
++            for (int i=0; i<1024; i++) {
++                seed = seed * 1103515245u + 12345u;
++                buffer[i] = (seed >> 13) % (1<<19);
++            }
+         }
+         int getNoise() const { index = (index + 1) & 0x3ff; return buffer[index]; }
+     };

@@ -1,0 +1,52 @@
+diff --git a/vita3k/shader/include/shader/spirv_recompiler.h b/vita3k/shader/include/shader/spirv_recompiler.h
+index b90c4ac27d..129e1ae701 100644
+--- a/vita3k/shader/include/shader/spirv_recompiler.h
++++ b/vita3k/shader/include/shader/spirv_recompiler.h
+@@ -31,7 +31,7 @@ namespace shader {
+ static constexpr int COLOR_ATTACHMENT_TEXTURE_SLOT_IMAGE = 0;
+ static constexpr int MASK_TEXTURE_SLOT_IMAGE = 1;
+ static constexpr int COLOR_ATTACHMENT_RAW_TEXTURE_SLOT_IMAGE = 3;
+-static constexpr uint32_t CURRENT_VERSION = 17;
++static constexpr uint32_t CURRENT_VERSION = 18;
+ // fragment shader using the rendering surface as a storage image (because of shader interlock) have a line
+ // layout (constant_id = GAMMA_CORRECTION_SPECIALIZATIO_ID) const bool is_srgb = false;
+ // Setting this constant to true performs gamma correction in the shader
+diff --git a/vita3k/shader/include/shader/usse_translator_types.h b/vita3k/shader/include/shader/usse_translator_types.h
+index adec7d3442..0c4a2013c6 100644
+--- a/vita3k/shader/include/shader/usse_translator_types.h
++++ b/vita3k/shader/include/shader/usse_translator_types.h
+@@ -124,6 +124,7 @@ struct NonDependentTextureQueryCallInfo {
+ 
+     DataType component_type;
+     uint8_t component_count;
++    uint8_t dest_registers = 4;
+ };
+ 
+ using NonDependentTextureQueryCallInfos = std::vector<NonDependentTextureQueryCallInfo>;
+diff --git a/vita3k/shader/src/spirv_recompiler.cpp b/vita3k/shader/src/spirv_recompiler.cpp
+index 8c0fbeac1a..9dfe438633 100644
+--- a/vita3k/shader/src/spirv_recompiler.cpp
++++ b/vita3k/shader/src/spirv_recompiler.cpp
+@@ -635,6 +635,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
+             // Size of this extra pa occupied
+             // Force this to be PRIVATE
+             const auto size = ((descriptor->size >> 6) & 3) + 1;
++            tex_query_info.dest_registers = static_cast<uint8_t>(size);
+             tex_query_info.dest_offset = pa_offset;
+ 
+             tex_query_info.coord_index = tex_coord_index;
+diff --git a/vita3k/shader/src/translator/texture.cpp b/vita3k/shader/src/translator/texture.cpp
+index d2b39e48c6..86d932a13d 100644
+--- a/vita3k/shader/src/translator/texture.cpp
++++ b/vita3k/shader/src/translator/texture.cpp
+@@ -184,7 +184,9 @@ void shader::usse::USSETranslatorVisitor::do_texture_queries(const NonDependentT
+         spv::Id fetch_result = do_fetch_texture(m_b.createLoad(texture_query.sampler, spv::NoPrecision), texture_query.sampler_index, texture_query.dim, coord_inst, store_op.type, proj ? 4 : 0, 0);
+         store_op.num = texture_query.dest_offset;
+ 
+-        const Imm4 mask = (1U << texture_query.component_count) - 1;
++        const uint32_t per_register = 4 / get_data_type_size(store_op.type);
++        const uint32_t stored = std::min<uint32_t>(texture_query.component_count, texture_query.dest_registers * per_register);
++        const Imm4 mask = (1U << stored) - 1;
+ 
+         store(store_op, fetch_result, mask);
+     }

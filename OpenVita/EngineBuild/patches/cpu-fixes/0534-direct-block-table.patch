@@ -1,0 +1,11 @@
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -671,7 +671,7 @@
+     std::unique_ptr<TargetSlot[],FreePages> target_cache;
+     static bool target_cache_default() noexcept;
+     struct PrivateLookup { uint64_t key = 0, generation = 0; const PrivateOwner* owner = nullptr; };
+-    static constexpr unsigned private_lookup_bits = 13;
++    static constexpr unsigned private_lookup_bits = 16;
+     static size_t private_lookup_slot(uint64_t key) noexcept { return size_t(((key^(key>>29))*0x9E3779B97F4A7C15ull)>>(64-private_lookup_bits)); }
+     std::unique_ptr<PrivateLookup[],FreePages> private_lookup{zero_pages<PrivateLookup>(size_t(1)<<private_lookup_bits)};
+     std::vector<PrivateOwner> private_retired;

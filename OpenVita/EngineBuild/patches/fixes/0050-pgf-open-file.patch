@@ -1,0 +1,124 @@
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+index 58017e6b3c..a314fc9249 100644
+--- a/vita3k/modules/ScePgf/pgf_service.inc
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -5,6 +5,7 @@
+ 
+ #include <emuenv/state.h>
+ #include <kernel/state.h>
++#include <io/functions.h>
+ #include <mem/functions.h>
+ #include <algorithm>
+ #include <cmath>
+@@ -122,6 +123,31 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+     }
+     return 0;
+ }
++constexpr uint32_t pgf_max_bytes = 64U * 1024U * 1024U;
++constexpr char pgf_file_call[] = "sceFontOpenUserFile";
++
++Address pgf_publish(EmuEnvState &env, PgfState &state, Address lib, PgfLibrary &owner,
++    std::vector<uint8_t> bytes, ErrorOut error) {
++    pgf::Face face;
++    if (!face.open(std::move(bytes))) {
++        pgf_status(env.mem, error, PgfInvalidData);
++        return 0;
++    }
++    const Address id = alloc(env.mem, sizeof(uint32_t), "ScePgfFont");
++    if (id) {
++        state.fonts.emplace(id, PgfFont{lib, std::move(face)});
++        ++owner.open;
++    }
++    pgf_status(env.mem, error, id ? PgfOK : PgfNoMemory);
++    return id;
++}
++
++struct PgfFile {
++    IOState &io;
++    SceUID fd;
++    ~PgfFile() { if (fd >= 0) close_file(io, fd, pgf_file_call); }
++};
++
+ }
+ 
+ LIBRARY_INIT(ScePgf) {
+@@ -149,24 +175,18 @@ EXPORT(Address, sceFontOpenUserMemory, Address lib, Ptr<const uint8_t> data, Sce
+     const std::lock_guard lock(s.mutex);
+     auto owner = s.libraries.find(lib);
+     PgfError status = PgfOK;
+-    Address id = 0;
+     if (owner == s.libraries.end()) status = PgfInvalidLib;
+     else if (!data || !size || !is_valid_addr_len(emuenv.mem, data.address(), size)) status = PgfInvalidArg;
+-    else if (size > 64U * 1024U * 1024U) status = PgfInvalidData;
++    else if (size > pgf_max_bytes) status = PgfInvalidData;
+     else if (owner->second.open >= owner->second.max_fonts) status = PgfTooMany;
+     else {
+         const auto *first = data.get(emuenv.mem);
+-        pgf::Face face;
+-        if (!face.open(std::vector<uint8_t>(first, first + size))) status = PgfInvalidData;
+-        else if (!(id = alloc(emuenv.mem, sizeof(uint32_t), "ScePgfFont"))) status = PgfNoMemory;
+-        else {
+-            s.fonts.emplace(id, PgfFont{lib, std::move(face)});
+-            ++owner->second.open;
+-        }
++        return pgf_publish(emuenv, s, lib, owner->second, {first, first + size}, error);
+     }
+     pgf_status(emuenv.mem, error, status);
+-    return id;
++    return 0;
+ }
++
+ EXPORT(int, sceFontClose, Address font) {
+     auto &s = *emuenv.kernel.obj_store.get<PgfState>();
+     const std::lock_guard lock(s.mutex);
+@@ -309,4 +329,49 @@ EXPORT(int, sceFontGetFontInfoByIndexNumber, Address lib, Ptr<SceFontStyle> styl
+     return int(status == PgfOK ? PgfInvalidArg : status);
+ }
+ EXPORT(Address, sceFontOpen, Address lib, int index, int mode, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, 0); }
+-EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfFileOpen, 0); }
++EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode, ErrorOut error) {
++    if (!pgf_error_ok(emuenv.mem, error))
++        return 0;
++    auto fail = [&](PgfError code) -> Address {
++        pgf_status(emuenv.mem, error, code);
++        return 0;
++    };
++    auto &state = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(state.mutex);
++    auto owner = state.libraries.find(lib);
++    if (owner == state.libraries.end())
++        return fail(PgfInvalidLib);
++    if (mode != 1 || !name)
++        return fail(PgfInvalidArg);
++    if (owner->second.open >= owner->second.max_fonts)
++        return fail(PgfTooMany);
++
++    std::string path;
++    for (unsigned i = 0; i < 1024; ++i) {
++        const uint64_t address = uint64_t(name.address()) + i;
++        if (address > UINT32_MAX || !is_valid_addr_len(emuenv.mem, Address(address), 1))
++            return fail(PgfInvalidArg);
++        const char c = *Ptr<const char>(Address(address)).get(emuenv.mem);
++        if (!c)
++            break;
++        path += c;
++    }
++    if (path.size() == 1024)
++        return fail(PgfInvalidArg);
++    PgfFile file{emuenv.io, open_file(emuenv.io, path.c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, pgf_file_call)};
++    if (file.fd < 0)
++        return fail(PgfFileOpen);
++    const auto length = seek_file(file.fd, 0, SCE_SEEK_END, emuenv.io, pgf_file_call);
++    if (length <= 0 || uint64_t(length) > pgf_max_bytes ||
++        seek_file(file.fd, 0, SCE_SEEK_SET, emuenv.io, pgf_file_call) != 0)
++        return fail(PgfInvalidData);
++    std::vector<uint8_t> bytes(static_cast<size_t>(length));
++    size_t read = 0;
++    while (read < bytes.size()) {
++        const int n = read_file(bytes.data() + read, emuenv.io, file.fd, SceSize(bytes.size() - read), pgf_file_call);
++        if (n <= 0 || size_t(n) > bytes.size() - read)
++            return fail(PgfInvalidData);
++        read += n;
++    }
++    return pgf_publish(emuenv, state, lib, owner->second, std::move(bytes), error);
++}

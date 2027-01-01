@@ -1,0 +1,99 @@
+diff --git a/Source/Core/DiscIO/DirectoryBlob.cpp b/Source/Core/DiscIO/DirectoryBlob.cpp
+index 85161888b9..740b443b77 100644
+--- a/Source/Core/DiscIO/DirectoryBlob.cpp
++++ b/Source/Core/DiscIO/DirectoryBlob.cpp
+@@ -550,8 +550,12 @@ bool DirectoryBlobReader::EncryptPartitionData(u64 offset, u64 size, u8* buffer,
+   if (!m_encrypted)
+     return it->second.GetContents().Read(offset, size, buffer, this);
+ 
++#ifdef NW_DECRYPTED_ONLY
++  return false;
++#else
+   return m_encryption_cache.EncryptGroups(offset, size, buffer, partition_data_offset,
+                                           partition_data_decrypted_size, it->second.GetKey());
++#endif
+ }
+ 
+ BlobType DirectoryBlobReader::GetBlobType() const
+diff --git a/Source/Core/DiscIO/VolumeWii.cpp b/Source/Core/DiscIO/VolumeWii.cpp
+index f3bce0c363..01b52191c9 100644
+--- a/Source/Core/DiscIO/VolumeWii.cpp
++++ b/Source/Core/DiscIO/VolumeWii.cpp
+@@ -589,6 +589,7 @@ bool VolumeWii::HashGroup(const std::array<u8, BLOCK_DATA_SIZE> in[BLOCKS_PER_GR
+   return success;
+ }
+ 
++#ifndef NW_DECRYPTED_ONLY
+ bool VolumeWii::EncryptGroup(
+     u64 offset, u64 partition_data_offset, u64 partition_data_decrypted_size,
+     const std::array<u8, AES_KEY_SIZE>& key, BlobReader* blob,
+@@ -652,6 +653,7 @@ bool VolumeWii::EncryptGroup(
+ 
+   return true;
+ }
++#endif
+ 
+ bool VolumeWii::NWNeedsTitleKey() const
+ {
+diff --git a/Source/Core/DiscIO/VolumeWii.h b/Source/Core/DiscIO/VolumeWii.h
+index bc05db0bf3..10a24a521e 100644
+--- a/Source/Core/DiscIO/VolumeWii.h
++++ b/Source/Core/DiscIO/VolumeWii.h
+@@ -100,11 +100,13 @@ public:
+                         HashBlock out[BLOCKS_PER_GROUP],
+                         const std::function<bool(size_t block)>& read_function = {});
+ 
++#ifndef NW_DECRYPTED_ONLY
+   static bool EncryptGroup(u64 offset, u64 partition_data_offset, u64 partition_data_decrypted_size,
+                            const std::array<u8, AES_KEY_SIZE>& key, BlobReader* blob,
+                            std::array<u8, GROUP_TOTAL_SIZE>* out,
+                            const std::function<void(HashBlock hash_blocks[BLOCKS_PER_GROUP])>&
+                                hash_exception_callback = {});
++#endif
+ 
+   bool NWNeedsTitleKey() const;
+ #ifndef NW_DECRYPTED_ONLY
+diff --git a/Source/Core/DiscIO/WIABlob.cpp b/Source/Core/DiscIO/WIABlob.cpp
+index 5fad56dddf..79de5bbbc9 100644
+--- a/Source/Core/DiscIO/WIABlob.cpp
++++ b/Source/Core/DiscIO/WIABlob.cpp
+@@ -380,6 +380,9 @@ bool WIARVZFileReader<RVZ>::Read(u64 offset, u64 size, u8* out_ptr)
+         m_exception_list_last_group_index = std::numeric_limits<u64>::max();
+         Common::ScopeGuard guard([this] { m_write_to_exception_list = false; });
+ 
++#ifdef NW_DECRYPTED_ONLY
++        return false;
++#else
+         bool hash_exception_error = false;
+         if (!m_encryption_cache.EncryptGroups(
+                 offset - partition_data_offset, bytes_to_read, out_ptr, partition_data_offset,
+@@ -396,6 +399,7 @@ bool WIARVZFileReader<RVZ>::Read(u64 offset, u64 size, u8* out_ptr)
+         }
+         if (hash_exception_error)
+           return false;
++#endif
+ 
+         offset += bytes_to_read;
+         size -= bytes_to_read;
+diff --git a/Source/Core/DiscIO/WiiEncryptionCache.cpp b/Source/Core/DiscIO/WiiEncryptionCache.cpp
+index 4af07ba065..ab22682d37 100644
+--- a/Source/Core/DiscIO/WiiEncryptionCache.cpp
++++ b/Source/Core/DiscIO/WiiEncryptionCache.cpp
+@@ -26,6 +26,9 @@ WiiEncryptionCache::EncryptGroup(u64 offset, u64 partition_data_offset,
+                                  u64 partition_data_decrypted_size, const Key& key,
+                                  const HashExceptionCallback& hash_exception_callback)
+ {
++#ifdef NW_DECRYPTED_ONLY
++  return nullptr;
++#else
+   // Only allocate memory if this function actually ends up getting called
+   if (!m_cache)
+   {
+@@ -63,6 +66,7 @@ WiiEncryptionCache::EncryptGroup(u64 offset, u64 partition_data_offset,
+   }
+ 
+   return m_cache.get();
++#endif
+ }
+ 
+ bool WiiEncryptionCache::EncryptGroups(u64 offset, u64 size, u8* out_ptr, u64 partition_data_offset,

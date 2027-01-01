@@ -1,0 +1,138 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/surface_cache.h b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+index 48ae61793b..340199ad6d 100644
+--- a/vita3k/renderer/include/renderer/vulkan/surface_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+@@ -146,6 +146,8 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
+ 
+     // used when texture viewport is not enabled
+     std::vector<DepthSurfaceView> read_surfaces;
++
++    bool memory_zeroed = false;
+ };
+ 
+ // result when looking in the surface cache for a texture
+@@ -213,6 +215,8 @@ public:
+     std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport);
+ 
+     SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
++    bool transfer_reaches_depth_stencil(Address address, uint32_t size) const;
++    void depth_stencil_memory_zeroed(Address address, uint32_t size);
+     std::optional<TextureLookupResult> retrieve_depth_stencil_as_texture(const SceGxmTexture &texture, TextureViewport *texture_viewport);
+ 
+     Framebuffer &retrieve_framebuffer_handle(MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
+diff --git a/vita3k/renderer/src/transfer.cpp b/vita3k/renderer/src/transfer.cpp
+index 64170c98b6..b029043f84 100644
+--- a/vita3k/renderer/src/transfer.cpp
++++ b/vita3k/renderer/src/transfer.cpp
+@@ -195,6 +195,43 @@ static void perform_transfer_copy_mode(MemState &mem, const SceGxmTransferImage
+     }
+ }
+ 
++static std::pair<Address, uint32_t> transfer_rows(const SceGxmTransferImage &image) {
++    if (image.stride <= 0)
++        return { 0, 0 };
++    const uint32_t stride = static_cast<uint32_t>(image.stride);
++    return { image.address.address() + image.y * stride, image.height * stride };
++}
++
++static bool all_zero(const uint8_t *data, uint32_t size) {
++    uint64_t any = 0;
++    uint32_t i = 0;
++    for (; i + 8 <= size; i += 8) {
++        uint64_t word;
++        memcpy(&word, data + i, 8);
++        any |= word;
++    }
++    for (; i < size; i++)
++        any |= data[i];
++    return any == 0;
++}
++
++static void pass_transfer_to_depth_stencil(State &renderer, const MemState &mem, const SceGxmTransferImage &dest, const SceGxmTransferImage *source, uint32_t fill_value) {
++    if (renderer.current_backend != Backend::Vulkan)
++        return;
++    auto &surface_cache = static_cast<vulkan::VKState &>(renderer).surface_cache;
++    const auto [dest_address, dest_size] = transfer_rows(dest);
++    if (!dest_size || !surface_cache.transfer_reaches_depth_stencil(dest_address, dest_size))
++        return;
++    if (source) {
++        const auto [source_address, source_size] = transfer_rows(*source);
++        if (!source_size || !all_zero(Ptr<const uint8_t>(source_address).get(mem), source_size))
++            return;
++    } else if (fill_value != 0) {
++        return;
++    }
++    surface_cache.depth_stencil_memory_zeroed(dest_address, dest_size);
++}
++
+ COMMAND(handle_transfer_copy) {
+     TRACY_FUNC_COMMANDS(handle_transfer_copy);
+     const uint32_t colorKeyValue = helper.pop<uint32_t>();
+@@ -226,6 +263,9 @@ COMMAND(handle_transfer_copy) {
+         LOG_ERROR_ONCE("Transfer copy with non-zero key mask not handled for format 0x{:0X}", fmt::underlying(src_fmt));
+     }
+ 
++    if (colorKeyMode == SCE_GXM_TRANSFER_COLORKEY_NONE)
++        pass_transfer_to_depth_stencil(renderer, mem, images[1], &images[0], 0);
++
+     vulkan::CallbackRequestFunction copy_operation = [=, &mem]() {
+         const SceGxmTransferImage &src = images[0];
+         const SceGxmTransferImage &dst = images[1];
+@@ -424,6 +464,7 @@ COMMAND(handle_transfer_fill) {
+     }
+ 
+     // TODO: handle case where dest is a cached surface
++    pass_transfer_to_depth_stencil(renderer, mem, *dest, nullptr, fill_color);
+ 
+     delete dest;
+ }
+diff --git a/vita3k/renderer/src/vulkan/surface_cache.cpp b/vita3k/renderer/src/vulkan/surface_cache.cpp
+index 7a2b5aa025..407c021e79 100644
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -1001,6 +1001,17 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
+     }
+ }
+ 
++bool VKSurfaceCache::transfer_reaches_depth_stencil(Address address, uint32_t size) const {
++    const auto it = depth_address_lookup.lower_bound(address);
++    return it != depth_address_lookup.end() && it->first < static_cast<uint64_t>(address) + size;
++}
++
++void VKSurfaceCache::depth_stencil_memory_zeroed(Address address, uint32_t size) {
++    const uint64_t end = static_cast<uint64_t>(address) + size;
++    for (auto it = depth_address_lookup.lower_bound(address); it != depth_address_lookup.end() && it->first < end; ++it)
++        it->second->memory_zeroed = true;
++}
++
+ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height) {
+     // when writing we use the render target size which is already upscaled
+     int32_t memory_width = static_cast<int32_t>(width / state.effective_res_multiplier);
+@@ -1036,6 +1047,19 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
+             || cached_info->stride_samples != depth_stencil->get_stride()
+             || cached_info->tiling != tiling;
+ 
++        if (!need_remake && cached_info->memory_zeroed) {
++            cached_info->memory_zeroed = false;
++            VKContext *context = reinterpret_cast<VKContext *>(state.context);
++            vkutil::Image &image = cached_info->texture;
++            image.transition_to(context->prerender_cmd, vkutil::ImageLayout::TransferDst, vkutil::ds_subresource_range);
++            const vk::ClearDepthStencilValue clear_value{
++                .depth = 1.0,
++                .stencil = 0
++            };
++            context->prerender_cmd.clearDepthStencilImage(image.image, vk::ImageLayout::eTransferDstOptimal, clear_value, vkutil::ds_subresource_range);
++            image.transition_to(context->prerender_cmd, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
++        }
++
+         if (!need_remake)
+             return {
+                 cached_info->texture.view,
+@@ -1062,6 +1086,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
+         stencil_address_lookup[depth_stencil->stencil_data.address()] = cached_info;
+ 
+     cached_info->surface = *depth_stencil;
++    cached_info->memory_zeroed = false;
+     cached_info->memory_width = memory_width;
+     cached_info->memory_height = memory_height;
+     cached_info->multisample_mode = target->multisample_mode;

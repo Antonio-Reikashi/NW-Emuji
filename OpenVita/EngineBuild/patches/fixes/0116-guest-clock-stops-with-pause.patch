@@ -1,0 +1,457 @@
+diff --git a/vita3k/ctrl/src/ctrl.cpp b/vita3k/ctrl/src/ctrl.cpp
+index c91e03a1e6..c445628d05 100644
+--- a/vita3k/ctrl/src/ctrl.cpp
++++ b/vita3k/ctrl/src/ctrl.cpp
+@@ -402,9 +402,7 @@ int ctrl_get(const SceUID thread_id, EmuEnvState &emuenv, int port, SceCtrlData2
+         state.last_vcount[port] = vblank_count;
+     }
+ 
+-    std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
+-    uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(ts.time_since_epoch()).count();
+-    pData->timeStamp = timestamp;
++    pData->timeStamp = GuestClock::microseconds();
+     retrieve_ctrl_data(emuenv, port, is_v2, negative, from_ext, pData->buttons, pData->lx, pData->ly, pData->rx, pData->ry);
+ 
+     for (int i = 1; i < nb_returned_data; i++) {
+diff --git a/vita3k/display/src/display.cpp b/vita3k/display/src/display.cpp
+index a53a043ff7..fd37408c51 100644
+--- a/vita3k/display/src/display.cpp
++++ b/vita3k/display/src/display.cpp
+@@ -48,8 +48,12 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+         emuenv.kernel.invalidate_jit_cache(address, size);
+     };
+ 
++    uint64_t paused_refreshes = 0;
+     while (!display.abort.load()) {
+-        {
++        if (GuestClock::stopped()) {
++            if (++paused_refreshes % 2 == 0)
++                emuenv.renderer->should_display = true;
++        } else {
+             // Before the count goes up, so a read that waited for this vblank gets its samples
+             if (!nwvita::official::native_input_vsync(emuenv)) {
+                 touch_vsync_update(emuenv);
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index b75ae85098..849750e144 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -161,7 +161,9 @@ struct KernelState {
+ 
+     uint64_t start_tick;
+     SceRtcTick base_tick;
+-    // Returns the process time at a time of the host clock that timers count with
++    uint64_t process_start = 0;
++    uint64_t process_time() const;
++    // Returns the process time at a time of the guest clock that timers count with
+     uint64_t process_time_at(uint64_t clock_time) const;
+     Ptr<SceProcessParam> process_param;
+     Ptr<void> client_vtable = Ptr<void>(0);
+diff --git a/vita3k/kernel/include/kernel/sync_primitives.h b/vita3k/kernel/include/kernel/sync_primitives.h
+index 13f3ab9ab2..c65d4d11b9 100644
+--- a/vita3k/kernel/include/kernel/sync_primitives.h
++++ b/vita3k/kernel/include/kernel/sync_primitives.h
+@@ -205,6 +205,7 @@ public:
+     void arm(Timer &timer, uint64_t deadline);
+     void disarm(Timer &timer);
+     bool take_due(Timer &timer, uint64_t cutoff);
++    void clock_changed();
+ 
+ private:
+     void run();
+diff --git a/vita3k/kernel/include/kernel/thread/wait.h b/vita3k/kernel/include/kernel/thread/wait.h
+index df52eb050e..88c6ed04fe 100644
+--- a/vita3k/kernel/include/kernel/thread/wait.h
++++ b/vita3k/kernel/include/kernel/thread/wait.h
+@@ -20,8 +20,22 @@
+ #include <kernel/types.h>
+ 
+ #include <chrono>
++#include <cstdint>
+ 
+-using Deadline = std::chrono::steady_clock::time_point;
++struct GuestClock {
++    using duration = std::chrono::steady_clock::duration;
++    using rep = duration::rep;
++    using period = duration::period;
++    using time_point = std::chrono::time_point<GuestClock>;
++    static constexpr bool is_steady = false;
++
++    static time_point now();
++    static uint64_t microseconds();
++    static bool set_stopped(bool stopped);
++    static bool stopped();
++};
++
++using Deadline = GuestClock::time_point;
+ 
+ // What a waiting thread is blocked on, as sceKernelGetThreadInfo reports it.
+ struct WaitTarget {
+@@ -66,12 +80,12 @@ constexpr SceUInt32 wait_type(SceUInt32 type, bool callbacks) {
+ inline Deadline deadline_from(const SceUInt32 *timeout) {
+     if (!timeout)
+         return Deadline::max();
+-    return std::chrono::steady_clock::now() + std::chrono::microseconds(*timeout);
++    return GuestClock::now() + std::chrono::microseconds(*timeout);
+ }
+ 
+ // Returns the microseconds left before the deadline, 0 once it passed.
+ inline SceUInt32 time_left_until(Deadline deadline) {
+-    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
++    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - GuestClock::now()).count();
+     return left > 0 ? static_cast<SceUInt32>(left) : 0;
+ }
+ 
+diff --git a/vita3k/kernel/src/kernel.cpp b/vita3k/kernel/src/kernel.cpp
+index 33e385fe75..b6e6e2d2ca 100644
+--- a/vita3k/kernel/src/kernel.cpp
++++ b/vita3k/kernel/src/kernel.cpp
+@@ -35,6 +35,40 @@
+ 
+ #include <utility>
+ 
++namespace {
++std::mutex guest_clock_mutex;
++std::chrono::steady_clock::duration guest_clock_skipped{};
++std::chrono::steady_clock::time_point guest_clock_stopped_at{};
++std::atomic<bool> guest_clock_is_stopped{ false };
++}
++
++GuestClock::time_point GuestClock::now() {
++    const std::lock_guard<std::mutex> lock(guest_clock_mutex);
++    const auto host = guest_clock_is_stopped.load(std::memory_order_relaxed) ? guest_clock_stopped_at : std::chrono::steady_clock::now();
++    return time_point((host - guest_clock_skipped).time_since_epoch());
++}
++
++uint64_t GuestClock::microseconds() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(now().time_since_epoch()).count();
++}
++
++bool GuestClock::set_stopped(bool stopped) {
++    const std::lock_guard<std::mutex> lock(guest_clock_mutex);
++    if (guest_clock_is_stopped.load(std::memory_order_relaxed) == stopped)
++        return false;
++    const auto host = std::chrono::steady_clock::now();
++    if (stopped)
++        guest_clock_stopped_at = host;
++    else
++        guest_clock_skipped += host - guest_clock_stopped_at;
++    guest_clock_is_stopped.store(stopped, std::memory_order_release);
++    return true;
++}
++
++bool GuestClock::stopped() {
++    return guest_clock_is_stopped.load(std::memory_order_acquire);
++}
++
+ int CorenumAllocator::new_corenum() {
+     const std::lock_guard<std::mutex> guard(lock);
+ 
+@@ -100,6 +134,8 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
+     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
+     start_tick = rtc_get_ticks(rtc_base_ticks());
+     base_tick = { rtc_base_ticks() };
++    GuestClock::set_stopped(false);
++    process_start = GuestClock::microseconds();
+     this->call_import = call_import;
+     this->cpu_opt = cpu_opt;
+ 
+@@ -145,9 +181,12 @@ void KernelState::invalidate_jit_cache(Address start, size_t length) {
+     }
+ }
+ 
++uint64_t KernelState::process_time() const {
++    return GuestClock::microseconds() - process_start;
++}
++
+ uint64_t KernelState::process_time_at(uint64_t clock_time) const {
+-    // The process started at the host clock time start_tick - base_tick.tick
+-    return clock_time - (start_tick - base_tick.tick);
++    return clock_time - process_start;
+ }
+ 
+ ThreadStateRef KernelState::get_thread(SceUID thread_id) {
+@@ -250,13 +289,19 @@ bool KernelState::unregister_thread_event_handler(ThreadEventHandler &handler) {
+ }
+ 
+ void KernelState::set_threads_paused(bool paused) {
+-    const std::lock_guard<std::mutex> lock(mutex);
+-    if (threads_paused == paused)
+-        return;
+-    // Set before the threads see it, so a thread that checks its holds meanwhile already sees it
+-    threads_paused = paused;
+-    for (auto &[_, thread] : threads)
+-        thread->pause_changed();
++    bool clock_changed;
++    {
++        const std::lock_guard<std::mutex> lock(mutex);
++        clock_changed = GuestClock::set_stopped(paused && pause_exempt.load() == 0);
++        if (threads_paused == paused && !clock_changed)
++            return;
++        // Set before the threads see it, so a thread that checks its holds meanwhile already sees it
++        threads_paused = paused;
++        for (auto &[_, thread] : threads)
++            thread->pause_changed();
++    }
++    if (clock_changed)
++        timers.clock_changed();
+ }
+ 
+ void KernelState::set_threads_suspended(bool suspended) {
+@@ -315,6 +360,7 @@ void KernelState::deinit(MemState &mem) {
+     next_uid = 1;
+ 
+     threads_paused = false;
++    GuestClock::set_stopped(false);
+     process_exiting = false;
+ }
+ 
+diff --git a/vita3k/kernel/src/sync_primitives.cpp b/vita3k/kernel/src/sync_primitives.cpp
+index 120685e364..855c6d75ff 100644
+--- a/vita3k/kernel/src/sync_primitives.cpp
++++ b/vita3k/kernel/src/sync_primitives.cpp
+@@ -110,7 +110,7 @@ SceInt32 Waitable::run_wait_callbacks(std::unique_lock<std::mutex> &lock, Thread
+ 
+ SceInt32 Waitable::wait(std::unique_lock<std::mutex> &lock, ThreadState &thread, SceUInt32 type, const WaitRequest &request, Deadline deadline, SceUInt32 *timeout) {
+     const bool callbacks = type & SCE_KERNEL_WAITTYPE_CB_BIT;
+-    if (std::chrono::steady_clock::now() >= deadline) {
++    if (GuestClock::now() >= deadline) {
+         writeback_timeout(timeout, deadline);
+         return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+     }
+@@ -473,7 +473,7 @@ SceInt32 Event::wait_multiple(ThreadState &thread, std::span<Event *const> event
+             writeback_timeout(timeout, deadline);
+             return *over == SCE_KERNEL_OK ? result : *over;
+         }
+-        if (std::chrono::steady_clock::now() >= deadline) {
++        if (GuestClock::now() >= deadline) {
+             stop_watching();
+             writeback_timeout(timeout, deadline);
+             return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+@@ -556,9 +556,7 @@ SceInt32 Event::info(SceKernelEventInfo &info) {
+ // *********
+ 
+ inline uint64_t timer_clock() {
+-    return std::chrono::duration_cast<std::chrono::microseconds>(
+-        std::chrono::high_resolution_clock::now().time_since_epoch())
+-        .count();
++    return GuestClock::microseconds();
+ }
+ 
+ Timer::Timer(TimerService &timers, SceUInt32 attr, const char *name, SceUID creator)
+@@ -621,6 +619,11 @@ void TimerService::disarm(Timer &timer) {
+     unlink(timer);
+ }
+ 
++void TimerService::clock_changed() {
++    { const std::lock_guard<std::mutex> guard(mutex); }
++    wake.notify_one();
++}
++
+ bool TimerService::take_due(Timer &timer, uint64_t cutoff) {
+     const std::lock_guard<std::mutex> guard(mutex);
+     if (!timer.linked() || timer.deadline > cutoff)
+@@ -641,7 +644,7 @@ void TimerService::unlink(Timer &timer) {
+ void TimerService::run() {
+     std::unique_lock<std::mutex> lock(mutex);
+     while (!stopping) {
+-        if (timers.empty()) {
++        if (timers.empty() || GuestClock::stopped()) {
+             wake.wait(lock);
+             continue;
+         }
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 1bc9214aa8..1f802775ad 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -615,7 +615,7 @@ SceInt32 ThreadState::wait_for_thread_end(ThreadState &waiter, SceInt32 *exit_st
+ SceInt32 ThreadState::wait(WaitTarget target, Deadline deadline) {
+     std::unique_lock<std::mutex> lock(thread_mutex);
+     // A callback already pending ends a wait with callbacks at once, unless the deadline passed
+-    if (!wait_result && (target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && callback_pending && std::chrono::steady_clock::now() < deadline)
++    if (!wait_result && (target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && callback_pending && GuestClock::now() < deadline)
+         wait_result = SCE_KERNEL_ERROR_NOTIFY_CALLBACK;
+     return sleep(lock, target, deadline);
+ }
+@@ -626,8 +626,18 @@ SceInt32 ThreadState::sleep(std::unique_lock<std::mutex> &lock, WaitTarget targe
+     update_status(ThreadStatus::waiting);
+     if (deadline == Deadline::max())
+         cv.wait(lock, woken);
+-    else
+-        cv.wait_until(lock, deadline, woken);
++    else {
++        while (!woken()) {
++            if (GuestClock::stopped()) {
++                cv.wait(lock, [&] { return woken() || !GuestClock::stopped(); });
++                continue;
++            }
++            const auto left = deadline - GuestClock::now();
++            if (left <= left.zero())
++                break;
++            cv.wait_for(lock, left, [&] { return woken() || GuestClock::stopped(); });
++        }
++    }
+     // Before the call writes its result to the registers. A thread something holds goes on to its
+     // holds, which keep it from its callbacks and its code.
+     update_status(ThreadStatus::running);
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 76f01d5268..dd31d549b1 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -225,9 +225,7 @@ enum SceAvPlayerState {
+ };
+ 
+ static inline uint64_t current_time() {
+-    return std::chrono::duration_cast<std::chrono::microseconds>(
+-        std::chrono::steady_clock::now().time_since_epoch())
+-        .count();
++    return GuestClock::microseconds();
+ }
+ 
+ static Ptr<uint8_t> get_buffer(const PlayerPtr &player, MediaType media_type,
+diff --git a/vita3k/modules/SceDriverUser/SceMotion.cpp b/vita3k/modules/SceDriverUser/SceMotion.cpp
+index 371ae3035b..d9ab97486b 100644
+--- a/vita3k/modules/SceDriverUser/SceMotion.cpp
++++ b/vita3k/modules/SceDriverUser/SceMotion.cpp
+@@ -18,6 +18,7 @@
+ #include <module/module.h>
+ 
+ #include <ctrl/state.h>
++#include <kernel/thread/wait.h>
+ #include <motion/functions.h>
+ #include <motion/motion.h>
+ 
+@@ -96,8 +97,7 @@ EXPORT(int, sceMotionGetSensorState, SceMotionSensorState *sensorState, int numR
+         memset(sensorState, 0, sizeof(*sensorState));
+         sensorState->accelerometer.z = -1.0;
+ 
+-        std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
+-        uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(ts.time_since_epoch()).count();
++        const uint64_t timestamp = GuestClock::microseconds();
+         sensorState->timestamp = timestamp;
+         sensorState->hostTimestamp = timestamp;
+ 
+@@ -144,8 +144,7 @@ EXPORT(int, sceMotionGetState, SceMotionState *motionState) {
+         // put some default values
+         memset(motionState, 0, sizeof(SceMotionState));
+ 
+-        std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
+-        uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(ts.time_since_epoch()).count();
++        const uint64_t timestamp = GuestClock::microseconds();
+         motionState->timestamp = timestamp;
+         motionState->hostTimestamp = timestamp;
+ 
+diff --git a/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp b/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp
+index e87f8ff23d..cc0db4da0a 100644
+--- a/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp
++++ b/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp
+@@ -34,9 +34,7 @@
+ TRACY_MODULE_NAME(SceThreadmgr);
+ 
+ inline static uint64_t get_current_time() {
+-    return std::chrono::duration_cast<std::chrono::microseconds>(
+-        std::chrono::high_resolution_clock::now().time_since_epoch())
+-        .count();
++    return GuestClock::microseconds();
+ }
+ 
+ // Copies the start of full to info, as many bytes as the size the game set in info asks for, with
+@@ -1603,7 +1601,7 @@ static int delay_thread(KernelState &kernel, SceUID thread_id, SceUInt delay_us)
+     // Shorter delays last 200 microseconds
+     delay_us = std::max(delay_us, 200u);
+     const ThreadStateRef thread = kernel.get_thread(thread_id);
+-    const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
++    const Deadline deadline = GuestClock::now() + std::chrono::microseconds(delay_us);
+     return thread->delay_until(deadline, false);
+ }
+ 
+@@ -1614,7 +1612,7 @@ static int delay_thread_cb(KernelState &kernel, SceUID thread_id, SceUInt delay_
+ 
+     delay_us = std::max(delay_us, 200u);
+     // Time spent in callbacks counts toward the delay
+-    const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
++    const Deadline deadline = GuestClock::now() + std::chrono::microseconds(delay_us);
+     const ThreadStateRef thread = kernel.get_thread(thread_id);
+     return thread->delay_until(deadline, true);
+ }
+diff --git a/vita3k/modules/SceLibKernel/SceLibKernel.cpp b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+index 6b319a5ccf..dbc283b785 100644
+--- a/vita3k/modules/SceLibKernel/SceLibKernel.cpp
++++ b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+@@ -1433,18 +1433,18 @@ EXPORT(int, sceKernelGetProcessTime, SceUInt64 *time) {
+     TRACY_FUNC(sceKernelGetProcessTime, time);
+     if (!time)
+         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+-    *time = rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick;
++    *time = emuenv.kernel.process_time();
+     return 0;
+ }
+ 
+ EXPORT(SceUInt32, sceKernelGetProcessTimeLow) {
+     TRACY_FUNC(sceKernelGetProcessTimeLow);
+-    return static_cast<SceUInt32>(rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick);
++    return static_cast<SceUInt32>(emuenv.kernel.process_time());
+ }
+ 
+ EXPORT(SceUInt64, sceKernelGetProcessTimeWide) {
+     TRACY_FUNC(sceKernelGetProcessTimeWide);
+-    return rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick;
++    return emuenv.kernel.process_time();
+ }
+ 
+ EXPORT(int, sceKernelGetRWLockInfo, SceUID rwlockId, SceKernelRWLockInfo *info) {
+diff --git a/vita3k/modules/SceNetCtl/SceNetCtl.cpp b/vita3k/modules/SceNetCtl/SceNetCtl.cpp
+index 89e9b0116a..05ca2c4f03 100644
+--- a/vita3k/modules/SceNetCtl/SceNetCtl.cpp
++++ b/vita3k/modules/SceNetCtl/SceNetCtl.cpp
+@@ -312,9 +312,9 @@ static void adhoc_thread(EmuEnvState &emuenv, int thread_id) {
+         // Interval for sending our peer info to the network set to 1 second, expressed in microseconds
+         constexpr uint64_t SEND_INTERVAL_USEC = 1'000'000;
+ 
+-        uint64_t lastSendTicks = rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick - SEND_INTERVAL_USEC;
++        uint64_t lastSendTicks = emuenv.kernel.process_time() - SEND_INTERVAL_USEC;
+         while (emuenv.netctl.adhocCondVarReady.load()) {
+-            const uint64_t currentTicks = rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick;
++            const uint64_t currentTicks = emuenv.kernel.process_time();
+             std::erase_if(emuenv.netctl.adhocPeers, [&](const SceNetCtlAdhocPeerInfo &peer) {
+                 return currentTicks - peer.lastRecv > TIMEOUT_USEC;
+             });
+diff --git a/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp b/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp
+index 6dcc4ceb3f..8c2a99e9f7 100644
+--- a/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp
++++ b/vita3k/modules/SceProcessmgr/SceProcessmgr.cpp
+@@ -182,7 +182,7 @@ EXPORT(int, sceKernelIsGameBudget) {
+ 
+ EXPORT(VitaTime, sceKernelLibcClock) {
+     TRACY_FUNC(sceKernelLibcClock);
+-    return static_cast<VitaTime>(rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick);
++    return static_cast<VitaTime>(emuenv.kernel.process_time());
+ }
+ 
+ EXPORT(int, sceKernelLibcGettimeofday, VitaTimeval *timeAddr, VitaTimezone *tzAddr) {
+diff --git a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+index 78d6f9e785..c389aa4e4f 100644
+--- a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
++++ b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+@@ -115,7 +115,7 @@ LIBRARY_INIT(SceSystemGesture) {
+ }
+ 
+ static uint64_t now_us() {
+-    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    return GuestClock::microseconds();
+ }
+ 
+ static bool inside(const SceSystemGestureRectangle &rect, const SceSystemGestureVector2 &p) {
+diff --git a/vita3k/touch/src/touch.cpp b/vita3k/touch/src/touch.cpp
+index 30cd69cd13..2c5b0fdb23 100644
+--- a/vita3k/touch/src/touch.cpp
++++ b/vita3k/touch/src/touch.cpp
+@@ -91,8 +91,7 @@ static SceTouchData recover_touchpad_events(const EmuEnvState &emuenv) {
+ 
+ void touch_vsync_update(EmuEnvState &emuenv) {
+     auto &touch = emuenv.touch;
+-    std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();
+-    uint64_t timestamp = std::chrono::duration_cast<std::chrono::microseconds>(ts.time_since_epoch()).count();
++    const uint64_t timestamp = GuestClock::microseconds();
+ 
+     // disable mouse support on android because the touchscreen is considered as a mouse, and this creates a mess
+ #ifdef __ANDROID__

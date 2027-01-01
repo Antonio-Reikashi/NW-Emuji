@@ -1,0 +1,133 @@
+diff --git a/vita3k/modules/ScePgf/pgf_bitmap.h b/vita3k/modules/ScePgf/pgf_bitmap.h
+index c9679fb3d1..0a1af417b7 100644
+--- a/vita3k/modules/ScePgf/pgf_bitmap.h
++++ b/vita3k/modules/ScePgf/pgf_bitmap.h
+@@ -17,6 +17,7 @@ struct Metrics {
+     uint32_t char_count, shadow_count;
+     uint8_t bpp;
+     uint32_t first_code;
++    std::array<char, 64> family;
+ };
+ struct Glyph {
+     int width{}, height{}, left{}, top{};
+@@ -144,7 +145,8 @@ class Face {
+         info = { int32_t(le(p + 244)), int32_t(le(p + 248)), int32_t(le(p + 212)), int32_t(le(p + 216)),
+             int32_t(le(p + 220)), int32_t(le(p + 224)), int32_t(le(p + 228)), int32_t(le(p + 232)),
+             int32_t(le(p + 236)), int32_t(le(p + 240)), le16(p + 252), le16(p + 254),
+-            glyph_count, shadow_count, p[34], le16(p + 182) };
++            glyph_count, shadow_count, p[34], le16(p + 182), {} };
++        std::memcpy(info.family.data(), p + 53, info.family.size() - 1);
+         return true;
+     }
+ public:
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+index 01f92aa36a..2c2105c7af 100644
+--- a/vita3k/modules/ScePgf/pgf_service.inc
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -15,6 +15,8 @@
+ #include <cstring>
+ #include <map>
+ #include <mutex>
++#include <string>
++#include <string_view>
+ 
+ namespace {
+ enum PgfError : uint32_t {
+@@ -32,6 +34,7 @@ struct PgfLibrary {
+ struct PgfFont {
+     Address owner;
+     pgf::Face face;
++    SceFontStyle style;
+ };
+ struct PgfState {
+     std::mutex mutex;
+@@ -137,8 +140,17 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+ constexpr uint32_t pgf_max_bytes = 64U * 1024U * 1024U;
+ constexpr char pgf_file_call[] = "ScePgf";
+ 
++SceFontStyle pgf_user_style(const pgf::Face &face, std::string_view path) {
++    SceFontStyle style{};
++    const auto family = face.metrics().family;
++    std::copy_n(family.begin(), sizeof(style.fontName), style.fontName);
++    const auto file = path.substr(path.find_last_of("/:") + 1);
++    file.copy(style.fontFileName, sizeof(style.fontFileName) - 1);
++    return style;
++}
++
+ Address pgf_publish(EmuEnvState &env, PgfState &state, Address lib, PgfLibrary &owner,
+-    std::vector<uint8_t> bytes, ErrorOut error) {
++    std::vector<uint8_t> bytes, ErrorOut error, const SceFontStyle *system, std::string_view path) {
+     pgf::Face face;
+     if (!face.open(std::move(bytes))) {
+         pgf_status(env.mem, error, PgfInvalidData);
+@@ -146,7 +158,8 @@ Address pgf_publish(EmuEnvState &env, PgfState &state, Address lib, PgfLibrary &
+     }
+     const Address id = alloc(env.mem, sizeof(uint32_t), "ScePgfFont");
+     if (id) {
+-        state.fonts.emplace(id, PgfFont{lib, std::move(face)});
++        const SceFontStyle style = system ? *system : pgf_user_style(face, path);
++        state.fonts.emplace(id, PgfFont{lib, std::move(face), style});
+         ++owner.open;
+     }
+     pgf_status(env.mem, error, id ? PgfOK : PgfNoMemory);
+@@ -159,7 +172,8 @@ struct PgfFile {
+     ~PgfFile() { if (fd >= 0) close_file(io, fd, pgf_file_call); }
+ };
+ 
+-Address pgf_open_path(EmuEnvState &emuenv, PgfState &state, Address lib, PgfLibrary &owner, const char *path, ErrorOut error) {
++Address pgf_open_path(EmuEnvState &emuenv, PgfState &state, Address lib, PgfLibrary &owner, const char *path,
++    ErrorOut error, const SceFontStyle *system) {
+     auto fail = [&](PgfError code) -> Address {
+         pgf_status(emuenv.mem, error, code);
+         return 0;
+@@ -179,7 +193,7 @@ Address pgf_open_path(EmuEnvState &emuenv, PgfState &state, Address lib, PgfLibr
+             return fail(PgfInvalidData);
+         read += n;
+     }
+-    return pgf_publish(emuenv, state, lib, owner, std::move(bytes), error);
++    return pgf_publish(emuenv, state, lib, owner, std::move(bytes), error, system, path);
+ }
+ 
+ }
+@@ -215,7 +229,7 @@ EXPORT(Address, sceFontOpenUserMemory, Address lib, Ptr<const uint8_t> data, Sce
+     else if (owner->second.open >= owner->second.max_fonts) status = PgfTooMany;
+     else {
+         const auto *first = data.get(emuenv.mem);
+-        return pgf_publish(emuenv, s, lib, owner->second, {first, first + size}, error);
++        return pgf_publish(emuenv, s, lib, owner->second, {first, first + size}, error, nullptr, {});
+     }
+     pgf_status(emuenv.mem, error, status);
+     return 0;
+@@ -295,6 +309,7 @@ EXPORT(int, sceFontGetFontInfo, Address font, Ptr<SceFontInfo> result) {
+     info.charMapLength = m.char_count;
+     info.shadowMapLength = m.shadow_count;
+     info.BPP = m.bpp;
++    info.fontStyle = it->second.style;
+     *result.get(emuenv.mem) = info;
+     return 0;
+ }
+@@ -494,8 +509,9 @@ EXPORT(Address, sceFontOpen, Address lib, int index, int, ErrorOut error) {
+         pgf_status(emuenv.mem, error, status);
+         return 0;
+     }
+-    const auto path = std::string("sa0:/data/font/pgf/") + pgf_catalog()[index].fontFileName;
+-    return pgf_open_path(emuenv, state, lib, owner->second, path.c_str(), error);
++    const auto &entry = pgf_catalog()[index];
++    const auto path = std::string("sa0:/data/font/pgf/") + entry.fontFileName;
++    return pgf_open_path(emuenv, state, lib, owner->second, path.c_str(), error, &entry);
+ }
+ EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode, ErrorOut error) {
+     if (!pgf_error_ok(emuenv.mem, error))
+@@ -526,5 +542,11 @@ EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode
+     }
+     if (path.size() == 1024)
+         return fail(PgfInvalidArg);
+-    return pgf_open_path(emuenv, state, lib, owner->second, path.c_str(), error);
++    const SceFontStyle *system = nullptr;
++    for (const auto &entry : pgf_catalog()) {
++        const std::string name = entry.fontFileName;
++        if (path == "sa0:/data/font/pgf/" + name || path == "sa0:data/font/pgf/" + name)
++            system = &entry;
++    }
++    return pgf_open_path(emuenv, state, lib, owner->second, path.c_str(), error, system);
+ }

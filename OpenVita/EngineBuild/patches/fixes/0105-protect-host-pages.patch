@@ -1,0 +1,102 @@
+diff --git a/vita3k/mem/include/mem/host_pages.h b/vita3k/mem/include/mem/host_pages.h
+new file mode 100644
+index 0000000000..a83cf50a33
+--- /dev/null
++++ b/vita3k/mem/include/mem/host_pages.h
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++template <typename Tree>
++std::pair<uint32_t, uint32_t> host_page_span(const Tree &tree, uint32_t vaddr, uint32_t page, std::vector<uint32_t> &starts) {
++    uint64_t lo = vaddr / page * page, hi = lo + page;
++    for (bool grew = true; grew;) {
++        grew = false;
++        starts.clear();
++        for (auto it = tree.lower_bound(uint32_t(hi - 1)); it != tree.end() && uint64_t(it->first) + it->second.size > lo; ++it) {
++            starts.push_back(it->first);
++            const uint64_t first = uint64_t(it->first) / page * page;
++            const uint64_t last = (uint64_t(it->first) + it->second.size + page - 1) / page * page;
++            if (first < lo) {
++                lo = first;
++                grew = true;
++            }
++            if (last > hi) {
++                hi = last;
++                grew = true;
++            }
++        }
++    }
++    return { uint32_t(lo), uint32_t(hi - lo) };
++}
+diff --git a/vita3k/mem/src/mem.cpp b/vita3k/mem/src/mem.cpp
+index cec360340e..754bb1b6a2 100644
+--- a/vita3k/mem/src/mem.cpp
++++ b/vita3k/mem/src/mem.cpp
+@@ -15,6 +15,8 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <mem/host_pages.h>
++#include <vector>
+ #include <mem/functions.h>
+ #include <mem/state.h>
+ 
+@@ -283,6 +285,22 @@ void protect_inner(MemState &state, Address addr, uint32_t size, const MemPerm p
+ #endif
+ }
+ 
++static bool release_host_pages(MemState &state, Address vaddr, bool write) {
++    std::vector<Address> starts;
++    const auto [begin, size] = host_page_span(state.protect_tree, vaddr, state.host_page_size, starts);
++    if (starts.empty())
++        return false;
++    for (const Address start : starts) {
++        auto it = state.protect_tree.find(start);
++        const bool hit = vaddr >= start && vaddr < start + it->second.size;
++        for (auto &[block_addr, block] : it->second.blocks)
++            block.callback(vaddr, write || !hit);
++        state.protect_tree.erase(it);
++    }
++    unprotect_inner(state, begin, size);
++    return true;
++}
++
+ static thread_local std::function<void()> after_access_violation;
+ void set_after_access_violation(std::function<void()> hook) { after_access_violation = std::move(hook); }
+ static bool handle_access_violation_locked(MemState &state, uint8_t *addr, bool write) noexcept;
+@@ -325,30 +343,11 @@ static bool handle_access_violation_locked(MemState &state, uint8_t *addr, bool
+         fmt::print("Access: {}\n", log_hex(vaddr));
+     }
+ 
+-    auto it = state.protect_tree.lower_bound(vaddr);
+-    if (it == state.protect_tree.end()) {
++    if (!release_host_pages(state, vaddr, write)) {
+         // HACK: keep going
+         unprotect_inner(state, align_down(vaddr, state.host_page_size), state.host_page_size);
+         LOG_CRITICAL("Unhandled write protected region was valid. Address=0x{:X}", vaddr);
+-        return true;
+     }
+-
+-    ProtectSegmentInfo &info = it->second;
+-    if (vaddr < it->first || vaddr >= it->first + info.size) {
+-        // HACK: keep going
+-        unprotect_inner(state, align_down(vaddr, state.host_page_size), state.host_page_size);
+-        LOG_CRITICAL("Unhandled write protected region was valid. Address=0x{:X}", vaddr);
+-        return true;
+-    }
+-
+-    Address previous_beg = it->first;
+-    for (auto &[block_addr, block] : info.blocks) {
+-        block.callback(vaddr, write);
+-    }
+-
+-    unprotect_inner(state, it->first, info.size);
+-    state.protect_tree.erase(it);
+-
+     return true;
+ }
+ 

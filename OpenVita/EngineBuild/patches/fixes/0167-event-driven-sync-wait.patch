@@ -1,0 +1,151 @@
+diff --git a/vita3k/app/src/app.cpp b/vita3k/app/src/app.cpp
+index 46487c1..a25945b 100644
+--- a/vita3k/app/src/app.cpp
++++ b/vita3k/app/src/app.cpp
+@@ -15,6 +15,7 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <NWOfficialRuntimeHooks.h>
+ #include <app/functions.h>
+ 
+ #include <camera/camera.h>
+@@ -369,8 +370,10 @@ void request_in_process_launch(EmuEnvState &emuenv, AppLaunchRequest request) {
+         request.app_path = emuenv.io.app_path;
+ 
+     emuenv.post_app_launch_request(std::move(request));
+-    if (emuenv.renderer)
++    if (emuenv.renderer) {
+         emuenv.renderer->should_display = true;
++        nwvita::official::native_queue_wake(*emuenv.renderer);
++    }
+ }
+ 
+ } // namespace app
+diff --git a/vita3k/app/src/session_controller.cpp b/vita3k/app/src/session_controller.cpp
+index 2d03961..427cd13 100644
+--- a/vita3k/app/src/session_controller.cpp
++++ b/vita3k/app/src/session_controller.cpp
+@@ -15,6 +15,7 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <NWOfficialRuntimeHooks.h>
+ #include <app/functions.h>
+ #include <app/session_controller.h>
+ 
+@@ -266,6 +267,7 @@ void AppSessionController::apply_runtime_state_locked() {
+     emuenv.ctrl.overlay_input_intercepted.store(overlay_intercepted, std::memory_order_relaxed);
+ 
+     emuenv.renderer->paused.store(paused, std::memory_order_relaxed);
++    nwvita::official::native_queue_wake(*emuenv.renderer);
+ }
+ 
+ void AppSessionController::set_phase(const AppSessionPhase next_phase) {
+diff --git a/vita3k/display/src/display.cpp b/vita3k/display/src/display.cpp
+index daaa313..3ee1aed 100644
+--- a/vita3k/display/src/display.cpp
++++ b/vita3k/display/src/display.cpp
+@@ -54,8 +54,10 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+     int64_t fast_due_ns = 0;
+     while (!display.abort.load()) {
+         if (GuestClock::stopped()) {
+-            if (++paused_refreshes % 2 == 0)
++            if (++paused_refreshes % 2 == 0) {
+                 emuenv.renderer->should_display = true;
++                nwvita::official::native_queue_wake(*emuenv.renderer);
++            }
+         } else {
+             // Before the count goes up, so a read that waited for this vblank gets its samples
+             if (!nwvita::official::native_input_vsync(emuenv)) {
+@@ -80,6 +82,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+                         if (emuenv.common_dialog.status == SCE_COMMON_DIALOG_STATUS_RUNNING)
+                             nwvita::official::record_ui_frame(emuenv);
+                         emuenv.renderer->should_display = true;
++                        nwvita::official::native_queue_wake(*emuenv.renderer);
+                     }
+             }
+ 
+@@ -228,6 +231,7 @@ void update_prediction(EmuEnvState &emuenv, DisplayFrameInfo &frame) {
+     display.next_rendered_frame = frame;
+     nwvita::official::record_guest_frame(emuenv);
+     emuenv.renderer->should_display = true;
++    nwvita::official::native_queue_wake(*emuenv.renderer);
+     return;
+ #endif
+     Address sync_object = display.current_sync_object;
+diff --git a/vita3k/kernel/src/sync_primitives.cpp b/vita3k/kernel/src/sync_primitives.cpp
+index 7b50f15..80c9032 100644
+--- a/vita3k/kernel/src/sync_primitives.cpp
++++ b/vita3k/kernel/src/sync_primitives.cpp
+@@ -1551,7 +1551,7 @@ void Condvar::rest_refused_wait(std::unique_lock<std::mutex> &guard) {
+     last = this;
+     if (!off && streak >= 32) {
+         resting++;
+-        refused.wait_for(guard, std::chrono::microseconds(500));
++        refused.wait_for(guard, std::chrono::microseconds(streak < 40 ? 500 : streak < 48 ? 1000 : 2000));
+         resting--;
+     }
+     ended = std::chrono::steady_clock::now();
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+index 5dcd9cb..64a2956 100644
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -1364,6 +1364,7 @@ void invalidate_sync_objects(GxmState &gxm) {
+             sync_object->being_deleted = true;
+         }
+         sync_object->cond.notify_all();
++        nwvita::official::native_sync_done(*sync_object);
+     }
+ }
+ 
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index 82189e0..5d6bcea 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -75,12 +75,15 @@ bool is_cmd_ready(MemState &mem, CommandList &command_list) {
+     return sync->timestamp_current >= timestamp;
+ }
+ 
+-static renderer::SyncWaitResult wait_cmd(MemState &mem, CommandList &command_list) {
++static renderer::SyncWaitResult wait_cmd(State &state, MemState &mem, CommandList &command_list) {
+     // we assume here that the cmd starts with a WaitSyncObject
+ 
+     SceGxmSyncObject *sync = reinterpret_cast<Ptr<SceGxmSyncObject> *>(&command_list.first->data[0])->get(mem);
+     const uint32_t timestamp = *reinterpret_cast<uint32_t *>(&command_list.first->data[sizeof(uint32_t)]);
+ 
++    if (nwvita::official::native_sync_wait(state, *sync, timestamp))
++        return renderer::wishlist(sync, timestamp, 0);
++
+     // wait 500 micro seconds and then return in case should_display is set to true
+     return renderer::wishlist(sync, timestamp, 500);
+ }
+@@ -168,7 +171,7 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
+ 
+             renderer::SyncWaitResult wait_result = renderer::SyncWaitResult::TimedOut;
+             if (cmd_list)
+-                wait_result = wait_cmd(mem, *cmd_list);
++                wait_result = wait_cmd(state, mem, *cmd_list);
+             if (!cmd_list || wait_result != renderer::SyncWaitResult::Ready) {
+                 if (wait_result == renderer::SyncWaitResult::Shutdown)
+                     return;
+diff --git a/vita3k/renderer/src/sync.cpp b/vita3k/renderer/src/sync.cpp
+index d1b1a18..5dd2f61 100644
+--- a/vita3k/renderer/src/sync.cpp
++++ b/vita3k/renderer/src/sync.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include <renderer/functions.h>
+ #include <NWOfficialGraphics.h>
++#include <NWOfficialRuntimeHooks.h>
+ #include <util/tracy.h>
+ 
+ namespace renderer {
+@@ -173,6 +174,7 @@ void subject_done(SceGxmSyncObject *sync_object, const uint32_t timestamp) {
+     }
+     // maybe notify_one is enough
+     sync_object->cond.notify_all();
++    nwvita::official::native_sync_done(*sync_object);
+ }
+ 
+ void submit_command_list(State &state, renderer::Context *context, CommandList &command_list) {

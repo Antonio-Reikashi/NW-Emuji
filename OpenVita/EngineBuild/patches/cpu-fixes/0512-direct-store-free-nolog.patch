@@ -1,0 +1,177 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index f5460dc0e5..68d2582274 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -100,6 +100,12 @@
+ #if OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS && !defined(__aarch64__)
+ #error Host flags need an AArch64 host
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_NOLOG
++#define OPENVITA_CPU_OPT_DIRECT_NOLOG (OPENVITA_CPU_OPT_DIRECT_ARM && !OPENVITA_CPU_DIRECT_SELFCHECK)
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG && OPENVITA_CPU_DIRECT_SELFCHECK
++#error The direct self-check compares against the access log
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define OPENVITA_CPU_OPT_DIRECT_LIFT OPENVITA_CPU_OPT_DIRECT_NEON25
+ #endif
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 28281ff9f0..37ef5a886c 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -549,6 +549,27 @@ bool DirectBuilder::lift(const std::string& f,const std::vector<uint32_t>& a) {
+ }
+ #endif
+ 
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++void d_drop_log(std::vector<DirectOp>& ops,const void* const* table) {
++    static const auto maps=[&]{
++        std::unordered_map<const void*,const void*> to_nolog;std::unordered_map<const void*,bool> memory;
++        const auto pair=[&](unsigned from,unsigned to,unsigned count){for(unsigned i=0;i<count;i++){to_nolog[table[from+i]]=table[to+i];memory[table[from+i]]=true;}};
++        pair(TH_D_LDU8_O,TH_D_LDU8_O_NL,5);pair(TH_D_LDS8_O,TH_D_LDS8_O_NL,5);pair(TH_D_LDU16_O,TH_D_LDU16_O_NL,5);
++        pair(TH_D_LDS16_O,TH_D_LDS16_O_NL,5);pair(TH_D_LDW_O,TH_D_LDW_O_NL,5);
++        pair(TH_D_LDRD_O,TH_D_LDRD_O_NL,1);pair(TH_D_LDRD_PRE,TH_D_LDRD_PRE_NL,1);pair(TH_D_LDRD_POST,TH_D_LDRD_POST_NL,1);pair(TH_D_LDRD_A,TH_D_LDRD_A_NL,1);
++        pair(TH_D_LDM,TH_D_LDM_NL,1);
++        pair(TH_D_VLDW_O,TH_D_VLDW_O_NL,1);pair(TH_D_VLDW_IAW,TH_D_VLDW_IAW_NL,1);pair(TH_D_VLDW_DBW,TH_D_VLDW_DBW_NL,1);pair(TH_D_VLDW_A,TH_D_VLDW_A_NL,1);
++        for(unsigned id:{TH_D_STB_O,TH_D_STB_R,TH_D_STB_PRE,TH_D_STB_POST,TH_D_STH_O,TH_D_STH_R,TH_D_STH_PRE,TH_D_STH_POST,
++                         TH_D_STW_O,TH_D_STW_R,TH_D_STW_PRE,TH_D_STW_POST,TH_D_STRD_O,TH_D_STRD_PRE,TH_D_STRD_POST,TH_D_STM,
++                         TH_D_VSTW_O,TH_D_VSTW_IAW,TH_D_VSTW_DBW,TH_D_VST1,TH_D_VST1G,TH_D_VST1LANE,
++                         TH_D_VLD1,TH_D_VLD1G,TH_D_VLD1DUP,TH_D_VLD1LANE})memory[table[id]]=true;
++        return std::make_pair(std::move(to_nolog),std::move(memory));
++    }();
++    for(const auto& o:ops)if(maps.second.count(o.h)&&!maps.first.count(o.h))return;
++    for(auto& o:ops)if(const auto it=maps.first.find(o.h);it!=maps.first.end())o.h=it->second;
++}
++#endif
++
+ bool DirectBuilder::vfp(const std::string& f,const std::vector<uint32_t>& a) {
+     if(a.empty()||a[0]==15)return false;
+     const auto xreg=[](bool sz,unsigned V,unsigned D)->unsigned{return sz?2*((D<<4)|V):((V<<1)|D);};
+@@ -986,6 +1007,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+         if(!island){reject(e->fn);return;}
+     }
+     if(b.accesses>direct_log.size()){reject("log-capacity");return;}
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++    if(b.accesses)d_drop_log(b.ops,table);
++#endif
+     if(reinterpret_cast<uintptr_t>(scratch.data())!=frame){reject("frame-moved");return;}
+     bool upper=false;
+     for(const auto& op:p.ops)if(op.opcode==O::A32UpdateUpperLocationDescriptor)upper=true;
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 1ad3fdd832..0eefb0a986 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -509,6 +509,21 @@
+     D_LDF(U8,uint8_t,1,uint32_t(v)) D_LDF(S8,uint8_t,1,uint32_t(int32_t(int8_t(v)))) D_LDF(U16,uint16_t,2,uint32_t(v))
+     D_LDF(S16,uint16_t,2,uint32_t(int32_t(int16_t(v)))) D_LDF(W,uint32_t,4,uint32_t(v))
+ #undef D_LDF
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++#pragma push_macro("D_LOG")
++#undef D_LOG
++#define D_LOG(k_,a_,n_,v_) do{(void)(v_);}while(0)
++#define D_LDF(SZ,T,N_,EXT) \
++    L_D_LD##SZ##_O_NL:{const uint64_t v=D_LOAD(T,N_,DR[dop->n]+dop->imm);DR[dop->d]=EXT;DN();} \
++    L_D_LD##SZ##_R_NL:{const uint64_t v=D_LOAD(T,N_,DR[dop->n]+(DR[dop->m]<<dop->x));DR[dop->d]=EXT;DN();} \
++    L_D_LD##SZ##_PRE_NL:{const uint32_t ad=DR[dop->n]+dop->imm;const uint64_t v=D_LOAD(T,N_,ad);DR[dop->n]=ad;DR[dop->d]=EXT;DN();} \
++    L_D_LD##SZ##_POST_NL:{const uint32_t ad=DR[dop->n];const uint64_t v=D_LOAD(T,N_,ad);DR[dop->n]=ad+dop->imm;DR[dop->d]=EXT;DN();} \
++    L_D_LD##SZ##_A_NL:{const uint64_t v=D_LOAD(T,N_,dop->imm);DR[dop->d]=EXT;DN();}
++    D_LDF(U8,uint8_t,1,uint32_t(v)) D_LDF(S8,uint8_t,1,uint32_t(int32_t(int8_t(v)))) D_LDF(U16,uint16_t,2,uint32_t(v))
++    D_LDF(S16,uint16_t,2,uint32_t(int32_t(int16_t(v)))) D_LDF(W,uint32_t,4,uint32_t(v))
++#undef D_LDF
++#pragma pop_macro("D_LOG")
++#endif
+ #define D_STF(SZ,T,N_) \
+     L_D_ST##SZ##_O:D_STORE(T,N_,DR[dop->n]+dop->imm,DR[dop->d]);DN(); \
+     L_D_ST##SZ##_R:D_STORE(T,N_,DR[dop->n]+(DR[dop->m]<<dop->x),DR[dop->d]);DN(); \
+@@ -520,6 +535,16 @@
+     L_D_LDRD_PRE:{const uint32_t ad=DR[dop->n]+dop->imm;const uint64_t v=D_LOAD(uint64_t,8,ad);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DR[dop->n]=ad;DN();}
+     L_D_LDRD_POST:{const uint32_t ad=DR[dop->n];const uint64_t v=D_LOAD(uint64_t,8,ad);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DR[dop->n]=ad+dop->imm;DN();}
+     L_D_LDRD_A:{const uint64_t v=D_LOAD(uint64_t,8,dop->imm);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DN();}
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++#pragma push_macro("D_LOG")
++#undef D_LOG
++#define D_LOG(k_,a_,n_,v_) do{(void)(v_);}while(0)
++    L_D_LDRD_O_NL:{const uint64_t v=D_LOAD(uint64_t,8,DR[dop->n]+dop->imm);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DN();}
++    L_D_LDRD_PRE_NL:{const uint32_t ad=DR[dop->n]+dop->imm;const uint64_t v=D_LOAD(uint64_t,8,ad);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DR[dop->n]=ad;DN();}
++    L_D_LDRD_POST_NL:{const uint32_t ad=DR[dop->n];const uint64_t v=D_LOAD(uint64_t,8,ad);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DR[dop->n]=ad+dop->imm;DN();}
++    L_D_LDRD_A_NL:{const uint64_t v=D_LOAD(uint64_t,8,dop->imm);DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DN();}
++#pragma pop_macro("D_LOG")
++#endif
+     L_D_STRD_O:D_STORE(uint64_t,8,DR[dop->n]+dop->imm,uint64_t(DR[dop->d])|(uint64_t(DR[dop->m])<<32));DN();
+     L_D_STRD_PRE:{const uint32_t ad=DR[dop->n]+dop->imm;D_STORE(uint64_t,8,ad,uint64_t(DR[dop->d])|(uint64_t(DR[dop->m])<<32));DR[dop->n]=ad;DN();}
+     L_D_STRD_POST:{const uint32_t ad=DR[dop->n];D_STORE(uint64_t,8,ad,uint64_t(DR[dop->d])|(uint64_t(DR[dop->m])<<32));DR[dop->n]=ad+dop->imm;DN();}
+@@ -540,6 +565,29 @@
+         if(list&0x8000u){const uint32_t v=uint32_t(D_LOAD(uint32_t,4,ad));D_BXWRITEPC(v);}
+         DN();
+     }
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++#pragma push_macro("D_LOG")
++#undef D_LOG
++#define D_LOG(k_,a_,n_,v_) do{(void)(v_);}while(0)
++    L_D_LDM_NL:{
++        const uint32_t list=dop->imm,count=uint32_t(std::popcount(list)),base=DR[dop->n];
++        uint32_t ad=(dop->x&2)?base-4*count:base;
++        const uint32_t wb=(dop->x&2)?ad:base+4*count;
++#if OPENVITA_CPU_OPT_DIRECT_VBULK
++        if(count>1&&((ad&0xfffu)+4*count)<=0x1000u&&D_PAGE(ad,4)) {
++            for(uint32_t l=list&0x7fffu;l;l&=l-1){const uint64_t v_=D_LD(uint32_t,ad);D_LOG('r',ad,4,v_);DR[unsigned(std::countr_zero(l))]=uint32_t(v_);ad+=4;}
++            if(dop->x&1)DR[dop->n]=wb;
++            if(list&0x8000u){const uint64_t v_=D_LD(uint32_t,ad);D_LOG('r',ad,4,v_);D_BXWRITEPC(uint32_t(v_));}
++            DN();
++        }
++#endif
++        for(uint32_t l=list&0x7fffu;l;l&=l-1){DR[unsigned(std::countr_zero(l))]=uint32_t(D_LOAD(uint32_t,4,ad));ad+=4;}
++        if(dop->x&1)DR[dop->n]=wb;
++        if(list&0x8000u){const uint32_t v=uint32_t(D_LOAD(uint32_t,4,ad));D_BXWRITEPC(v);}
++        DN();
++    }
++#pragma pop_macro("D_LOG")
++#endif
+     L_D_STM:{
+         const uint32_t list=dop->imm,count=uint32_t(std::popcount(list)),base=DR[dop->n];
+         uint32_t ad=(dop->x&2)?base-4*count:base;
+@@ -571,6 +619,16 @@
+     L_D_VLDW_IAW:{const uint32_t ad=DR[dop->n];DR[dop->n]=ad+dop->imm;D_VLOOP_LD(ad)} DN();
+     L_D_VLDW_DBW:{const uint32_t ad=DR[dop->n]-dop->imm;DR[dop->n]=ad;D_VLOOP_LD(ad)} DN();
+     L_D_VLDW_A:D_VLOOP_LD(dop->imm) DN();
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++#pragma push_macro("D_LOG")
++#undef D_LOG
++#define D_LOG(k_,a_,n_,v_) do{(void)(v_);}while(0)
++    L_D_VLDW_O_NL:D_VLOOP_LD(DR[dop->n]+dop->imm) DN();
++    L_D_VLDW_IAW_NL:{const uint32_t ad=DR[dop->n];DR[dop->n]=ad+dop->imm;D_VLOOP_LD(ad)} DN();
++    L_D_VLDW_DBW_NL:{const uint32_t ad=DR[dop->n]-dop->imm;DR[dop->n]=ad;D_VLOOP_LD(ad)} DN();
++    L_D_VLDW_A_NL:D_VLOOP_LD(dop->imm) DN();
++#pragma pop_macro("D_LOG")
++#endif
+     L_D_VSTW_O:D_VLOOP_ST(DR[dop->n]+dop->imm) DN();
+     L_D_VSTW_IAW:{const uint32_t ad=DR[dop->n];DR[dop->n]=ad+dop->imm;D_VLOOP_ST(ad)} DN();
+     L_D_VSTW_DBW:{const uint32_t ad=DR[dop->n]-dop->imm;DR[dop->n]=ad;D_VLOOP_ST(ad)} DN();
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index 70352d8049..fb85759369 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -11,6 +11,14 @@
+ #else
+ #define TH_DX_NEON25
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG
++#define TH_DXLD_NL(sz) X(D_LD##sz##_O_NL) X(D_LD##sz##_R_NL) X(D_LD##sz##_PRE_NL) X(D_LD##sz##_POST_NL) X(D_LD##sz##_A_NL)
++#define TH_DX_NOLOG TH_DXLD_NL(U8) TH_DXLD_NL(S8) TH_DXLD_NL(U16) TH_DXLD_NL(S16) TH_DXLD_NL(W) \
++    X(D_LDRD_O_NL) X(D_LDRD_PRE_NL) X(D_LDRD_POST_NL) X(D_LDRD_A_NL) X(D_LDM_NL) \
++    X(D_VLDW_O_NL) X(D_VLDW_IAW_NL) X(D_VLDW_DBW_NL) X(D_VLDW_A_NL)
++#else
++#define TH_DX_NOLOG
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define TH_DX_LIFT X(D_VCMPZF) X(D_VCEQI) X(D_VPADDI) X(D_VPADDL) X(D_VCNT) X(D_VMOVN) X(D_NFP_MINMAX) \
+     X(D_VCVT_FI) X(D_VCVT_IF) X(D_MRC)
+@@ -36,7 +44,7 @@
+     X(D_NFP_ADD) X(D_NFP_SUB) X(D_NFP_MUL) X(D_NFP_MLA) X(D_NFP_MLS) X(D_NFPS_MUL) X(D_NFPS_MLA) X(D_NFPS_MLS) \
+     X(D_VCONST) X(D_VDUPS) X(D_VEXT) X(D_VSRI) X(D_VSLI) X(D_VTRN) X(D_VMOV_DRR) X(D_VMOV_RRD) \
+     X(D_VAND) X(D_VORR) X(D_VEOR) X(D_VBIC) X(D_VORN) X(D_VBSL) X(D_VBIT) X(D_VBIF) \
+-    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT
++    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG
+ inline uint32_t d_shift(uint32_t v,unsigned type,unsigned amount,uint32_t carry_in,uint32_t& carry_out) {
+     switch(type) {
+     case 0:

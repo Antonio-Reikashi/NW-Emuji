@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "name": "Nihon-go Games Wayfinder",
+  "slogan": "Find your way through Japanese",
+  "requiredPlatforms": [
+    "ios",
+    "android",
+    "windows",
+    "macos"
+  ],
+  "appearanceModes": [
+    "system",
+    "light",
+    "dark"
+  ],
+  "colors": {
+    "ink": {
+      "light": "342640",
+      "dark": "F2ECFA"
+    },
+    "secondary": {
+      "light": "71617E",
+      "dark": "B9ABC9"
+    },
+    "violet": {
+      "light": "6F4DA1",
+      "dark": "C3A8F0"
+    },
+    "buttonFill": {
+      "light": "6F4DA1",
+      "dark": "B99AE9"
+    },
+    "buttonInk": {
+      "light": "FFFFFF",
+      "dark": "21152F"
+    },
+    "lilac": {
+      "light": "E1D4F5",
+      "dark": "352746"
+    },
+    "paper": {
+      "light": "FAF8FC",
+      "dark": "13101B"
+    },
+    "surface": {
+      "light": "FFFFFF",
+      "dark": "231C30"
+    },
+    "edge": {
+      "light": "FFFFFF",
+      "dark": "463654"
+    },
+    "mint": {
+      "light": "CCE8D9",
+      "dark": "24473F"
+    },
+    "peach": {
+      "light": "FCDBC9",
+      "dark": "422C36"
+    },
+    "imageWell": {
+      "light": "EEE9F2",
+      "dark": "191522"
+    }
+  }
+}

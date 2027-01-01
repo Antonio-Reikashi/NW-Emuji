@@ -1,0 +1,12 @@
+Sources of the PSP engine's built-in system fonts (OpenPlayer/Vendor/ppsspp/assets/flash0/font/*.pgf).
+
+NotoSansJP-Regular.otf, NotoSansJP-Medium.otf, NotoSansJP-Bold.otf: notofonts/noto-cjk SubsetOTF/JP 2.004, unmodified.
+NotoSansKR.ttf: Google Fonts variable Noto Sans KR 2.004, unmodified.
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Licensed under the SIL Open Font License 1.1: OFL-NotoSansJP.txt, OFL-NotoSansKR.txt.
+
+OpenPlayer/Tools/make_pgf_fonts.swift rasterizes them into 4-bit PGF bitmaps (jpn0 from Medium, kr0 from the
+variable font at weight 400, ltn0-ltn15 from Regular and Bold, italic by a 0.21 slant; glyphs taller or wider than
+the system fonts' glyph box are drawn smaller). The PGF files are a
+modified version of these fonts, also under the SIL Open Font License 1.1, and are named "Emuji Sans" so they
+use neither Reserved Font Name nor trademark of the originals.

@@ -1,0 +1,91 @@
+diff --git a/vita3k/interface.cpp b/vita3k/interface.cpp
+index 3e54e67..ff64f85 100644
+--- a/vita3k/interface.cpp
++++ b/vita3k/interface.cpp
+@@ -548,6 +548,8 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
+                     lib_load_list.emplace_back(fmt::format("app0:sce_module/{}", module_name_file));
+                 else if (fs::exists(emuenv.vita_fs_path / "vs0/sys/external" / module_name_file))
+                     lib_load_list.emplace_back(fmt::format("vs0:sys/external/{}", module_name_file));
++                else if (load_from_app && !shared_system_modules(emuenv.vita_fs_path, module_name_file).empty())
++                    lib_load_list.emplace_back(fmt::format("app0:sce_module/{}", module_name_file));
+             }
+ 
+             if (module_id != SCE_SYSMODULE_INVALID)
+diff --git a/vita3k/io/include/io/functions.h b/vita3k/io/include/io/functions.h
+index f61f08f..057910a 100644
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -44,6 +44,7 @@ fs::path resolve_case_insensitive(IOState &io, const fs::path &root, const fs::p
+ 
+ bool packed_exists(const fs::path &vita_fs_path, const fs::path &host_path);
+ bool packed_read(const fs::path &vita_fs_path, const fs::path &host_path, std::vector<uint8_t> &buf);
++std::vector<fs::path> shared_system_modules(const fs::path &vita_fs_path, const std::string &file_name);
+ bool packed_copy(const fs::path &vita_fs_path, const fs::path &host_path, std::FILE *out);
+ 
+ fs::path expand_path(IOState &io, const char *path, const fs::path &vita_fs_path);
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index f443ec7..7fd6030 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -121,6 +121,36 @@ bool packed_read(const fs::path &vita_fs_path, const fs::path &host_path, std::v
+     return nwpack::read_whole(vita_fs_path, host_path, buf);
+ }
+ 
++std::vector<fs::path> shared_system_modules(const fs::path &vita_fs_path, const std::string &file_name) {
++    static constexpr std::array<std::string_view, 5> names{ "libc.suprx", "libfios2.suprx", "libult.suprx", "libface.suprx", "libsmart.suprx" };
++    if (std::ranges::find(names, file_name) == names.end())
++        return {};
++
++    std::vector<std::pair<uint64_t, fs::path>> found;
++    std::error_code ec;
++    for (fs::directory_iterator it(vita_fs_path / "ux0/app", ec), end; !ec && it != end; it.increment(ec)) {
++        const auto module_path = it->path() / "sce_module" / file_name;
++        std::error_code file_error;
++        if (const auto size = fs::file_size(module_path, file_error); !file_error) {
++            found.emplace_back(size, module_path);
++            continue;
++        }
++        const auto pack_path = it->path() / nwpack::pack_name(it->path().filename().string());
++        if (!fs::exists(pack_path, file_error))
++            continue;
++        const auto pack = nwpack::Pack::open(pack_path);
++        const auto entry = pack ? pack->find("sce_module/" + file_name) : nullptr;
++        if (entry && !entry->is_dir())
++            found.emplace_back(entry->size, module_path);
++    }
++    std::ranges::sort(found, [](const auto &a, const auto &b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
++
++    std::vector<fs::path> paths;
++    for (auto &[size, path] : found)
++        paths.push_back(std::move(path));
++    return paths;
++}
++
+ bool packed_copy(const fs::path &vita_fs_path, const fs::path &host_path, std::FILE *out) {
+     const auto packed = nwpack::resolve(vita_fs_path, host_path);
+     if (!out || !packed.entry || packed.entry->is_dir())
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 19ab2e7..30becc7 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -367,6 +367,20 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+     vfs::FileBuffer module_buffer;
+     const bool packed = !fs::exists(system_path) && packed_read(emuenv.vita_fs_path, system_path, module_buffer);
+     if (!packed) {
++        if (module_path.starts_with("app0:sce_module/") && !fs::exists(system_path)
++            && (!emuenv.io.case_isens_find_enabled || resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, system_path).empty())) {
++            for (const auto &shared : shared_system_modules(emuenv.vita_fs_path, fs::path(module_path).filename().string())) {
++                vfs::FileBuffer data;
++                if (!fs_utils::read_data(shared, data) && !packed_read(emuenv.vita_fs_path, shared, data))
++                    continue;
++                data = plain_self_or_empty(data);
++                if (data.empty())
++                    continue;
++                LOG_INFO("Using {} for the missing {}", shared, module_path);
++                return load_module_data(data.data());
++            }
++        }
++
+         if (emuenv.io.case_isens_find_enabled && !fs::exists(system_path)) {
+             auto found = resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, system_path);
+             if (found.empty()) {

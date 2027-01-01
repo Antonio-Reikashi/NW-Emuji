@@ -1,0 +1,172 @@
+diff --git a/ps1/cpu/cpu.cpp b/ps1/cpu/cpu.cpp
+index 6b6c5a5733..3714ff338b 100644
+--- a/ps1/cpu/cpu.cpp
++++ b/ps1/cpu/cpu.cpp
+@@ -14,6 +14,9 @@ CPU cpu;
+ #if NW_IDLE_SKIP
+ #include "nw-idle.cpp"
+ #endif
++#if NW_TRACE
++#include "nw-trace.cpp"
++#endif
+ #include "delay-slots.cpp"
+ #include "write-queue.cpp"
+ #include "memory.cpp"
+@@ -101,6 +104,9 @@ auto CPU::main() -> void {
+ #endif
+ #if NW_IDLE_SKIP
+     if(unlikely(nwIdle.tracing)) nwIdleTrace(instruction);
++#endif
++#if NW_TRACE
++    if(unlikely(nwTrace.on)) nwTraceStep(ipu.pc);
+ #endif
+     instructionPrologue(instruction);
+     decoderEXECUTE();
+diff --git a/ps1/cpu/cpu.hpp b/ps1/cpu/cpu.hpp
+index 07f66528e9..10cb627b39 100644
+--- a/ps1/cpu/cpu.hpp
++++ b/ps1/cpu/cpu.hpp
+@@ -119,6 +119,15 @@ struct CPU : Thread {
+   auto nwIdleRead(u32 physical) -> u32;
+   auto nwIdleWrite(u32 physical, u32 data) -> void;
+   auto nwIdleArrive(u32 tail) -> void;
++#if NW_TRACE
++  alwaysinline auto nwTraceStep(u32 pc) -> void {
++    nwTrace.pc = pc; nwTrace.loads = nwTrace.reads;
++    if(unlikely(nwTrace.filter[(pc >> 7) & 255] >> ((pc >> 2) & 31) & 1)) nwTraceHit(pc);
++  }
++  auto nwTraceHit(u32 pc) -> void;
++  auto nwTraceLoad(u32 address, u32 data, u32 size) -> void;
++  auto nwTraceRegs(u32* out) -> void { for(u32 i = 0; i < 15; i++) out[i] = ipu.r[2 + i]; }
++#endif
+ 
+   struct Pipeline {
+     u32 address = 0;
+diff --git a/ps1/cpu/interpreter-ipu.cpp b/ps1/cpu/interpreter-ipu.cpp
+index f2ef0ca8ea..baa41b076a 100644
+--- a/ps1/cpu/interpreter-ipu.cpp
++++ b/ps1/cpu/interpreter-ipu.cpp
+@@ -111,22 +111,34 @@ auto CPU::JR(cu32& rs) -> void {
+ 
+ alwaysinline auto CPU::LB(u32& rt, cu32& rs, s16 imm) -> void {
+   auto data = read<Byte>(rs + imm);
++#if NW_TRACE
++  if(unlikely(nwTrace.loads)) nwTraceLoad(rs + imm, data, 1);
++#endif
+   load(rt, s8(data));
+ }
+ 
+ alwaysinline auto CPU::LBU(u32& rt, cu32& rs, s16 imm) -> void {
+   auto data = read<Byte>(rs + imm);
++#if NW_TRACE
++  if(unlikely(nwTrace.loads)) nwTraceLoad(rs + imm, data, 1);
++#endif
+   load(rt, u8(data));
+ }
+ 
+ alwaysinline auto CPU::LH(u32& rt, cu32& rs, s16 imm) -> void {
+   auto data = read<Half>(rs + imm);
++#if NW_TRACE
++  if(unlikely(nwTrace.loads)) nwTraceLoad(rs + imm, data, 2);
++#endif
+   if(unlikely(exception())) return;
+   load(rt, s16(data));
+ }
+ 
+ alwaysinline auto CPU::LHU(u32& rt, cu32& rs, s16 imm) -> void {
+   auto data = read<Half>(rs + imm);
++#if NW_TRACE
++  if(unlikely(nwTrace.loads)) nwTraceLoad(rs + imm, data, 2);
++#endif
+   if(unlikely(exception())) return;
+   load(rt, u16(data));
+ }
+@@ -137,6 +149,9 @@ auto CPU::LUI(u32& rt, u16 imm) -> void {
+ 
+ alwaysinline auto CPU::LW(u32& rt, cu32& rs, s16 imm) -> void {
+   auto data = read<Word>(rs + imm);
++#if NW_TRACE
++  if(unlikely(nwTrace.loads)) nwTraceLoad(rs + imm, data, 4);
++#endif
+   if(unlikely(exception())) return;
+   load(rt, s32(data));
+ }
+diff --git a/ps1/cpu/nw-trace.cpp b/ps1/cpu/nw-trace.cpp
+new file mode 100644
+index 0000000000..0f05a65139
+--- /dev/null
++++ b/ps1/cpu/nw-trace.cpp
+@@ -0,0 +1,37 @@
++NWTrace nwTrace;
++
++static auto nwTraceAppend() -> NWTraceRecord* {
++  constexpr u32 N = 8192;
++  u32 index = (nwTrace.head + nwTrace.count) % N;
++  if(nwTrace.count == N) {
++    nwTrace.head = (nwTrace.head + 1) % N; nwTrace.dropped++;
++    if(nwTrace.pending == (s32)index) nwTrace.pending = -1;
++  } else nwTrace.count++;
++  NWTraceRecord* r = &nwTrace.ring[index];
++  memset(r, 0, sizeof *r);
++  return r;
++}
++
++auto CPU::nwTraceHit(u32 pc) -> void {
++  u32 at = pc & 0x1fff'ffff;
++  for(u32 i = 0; i < 8; i++) if(nwTrace.hook[i] && (nwTrace.hook[i] & 0x1fff'ffff) == at) {
++    NWTraceRecord* r = nwTraceAppend();
++    r->kind = 2; r->pc = pc; nwTraceRegs(r->regs);
++    nwTrace.pending = (s32)(r - nwTrace.ring);
++    nwTrace.loads |= 2;
++    return;
++  }
++}
++
++auto CPU::nwTraceLoad(u32 address, u32 data, u32 size) -> void {
++  if(nwTrace.loads & 2) {
++    nwTrace.loads &= ~2u;
++    if(nwTrace.pending >= 0) { NWTraceRecord* r = &nwTrace.ring[nwTrace.pending]; r->addr = address; r->value = data; r->size = size; }
++    nwTrace.pending = -1;
++  }
++  if(!nwTrace.reads) return;
++  u32 at = address & 0x1fff'ffff;
++  if(at < nwTrace.lo || at > nwTrace.hi) return;
++  NWTraceRecord* r = nwTraceAppend();
++  r->kind = 1; r->pc = nwTrace.pc; r->addr = address; r->value = data; r->size = size; nwTraceRegs(r->regs);
++}
+diff --git a/ps1/cpu/nw-trace.hpp b/ps1/cpu/nw-trace.hpp
+new file mode 100644
+index 0000000000..1312e4b5e4
+--- /dev/null
++++ b/ps1/cpu/nw-trace.hpp
+@@ -0,0 +1,16 @@
++struct NWTraceRecord { u32 kind, pc, addr, value, size, regs[15]; };
++static_assert(sizeof(NWTraceRecord) == 80, "trace record is 80 bytes");
++
++struct NWTrace {
++  u32 on = 0;
++  u32 loads = 0;
++  u32 reads = 0, lo = 0, hi = 0;
++  u32 hook[8] = {};
++  u32 hooks = 0;
++  u32 filter[256] = {};
++  u32 pc = 0;
++  s32 pending = -1;
++  u32 head = 0, count = 0, dropped = 0;
++  NWTraceRecord ring[8192];
++};
++extern NWTrace nwTrace;
+diff --git a/ps1/ps1.hpp b/ps1/ps1.hpp
+index aa2c2ae3aa..0dd238ccb1 100644
+--- a/ps1/ps1.hpp
++++ b/ps1/ps1.hpp
+@@ -27,6 +27,9 @@ namespace ares::PlayStation {
+   };
+ 
+   #include <ps1/accuracy.hpp>
++#if NW_TRACE
++  #include <ps1/cpu/nw-trace.hpp>
++#endif
+ #if NW_SLEEP
+   inline auto nwNow() -> u64;
+ #endif

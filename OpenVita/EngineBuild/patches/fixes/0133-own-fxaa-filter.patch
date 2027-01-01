@@ -1,0 +1,304 @@
+diff --git a/vita3k/shaders-builtin/opengl/render_main_fxaa.frag b/vita3k/shaders-builtin/opengl/render_main_fxaa.frag
+index 4d59b2d8e9..f05ce47658 100644
+--- a/vita3k/shaders-builtin/opengl/render_main_fxaa.frag
++++ b/vita3k/shaders-builtin/opengl/render_main_fxaa.frag
+@@ -1,5 +1,5 @@
+-// Vita3K emulator project
+-// Code adapted from http://horde3d.org/wiki/index.php?title=Shading_Technique_-_FXAA
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ uniform sampler2D fb;
+ uniform vec2 inv_frame_size;
+@@ -7,55 +7,43 @@ in vec2 uv_frag;
+ 
+ out vec3 color_frag;
+ 
+-void main( void ) {
+-        //gl_FragColor.xyz = texture(buf0,texCoords).xyz;
+-        //return;
+-
+-        float FXAA_SPAN_MAX = 8.0;
+-        float FXAA_REDUCE_MUL = 1.0/8.0;
+-        float FXAA_REDUCE_MIN = 1.0/128.0;
+-
+-        vec3 rgbNW=texture(fb,uv_frag+(vec2(-1.0,-1.0)*inv_frame_size)).xyz;
+-        vec3 rgbNE=texture(fb,uv_frag+(vec2(1.0,-1.0)*inv_frame_size)).xyz;
+-        vec3 rgbSW=texture(fb,uv_frag+(vec2(-1.0,1.0)*inv_frame_size)).xyz;
+-        vec3 rgbSE=texture(fb,uv_frag+(vec2(1.0,1.0)*inv_frame_size)).xyz;
+-        vec3 rgbM=texture(fb,uv_frag).xyz;
+-
+-        vec3 luma=vec3(0.299, 0.587, 0.114);
+-        float lumaNW = dot(rgbNW, luma);
+-        float lumaNE = dot(rgbNE, luma);
+-        float lumaSW = dot(rgbSW, luma);
+-        float lumaSE = dot(rgbSE, luma);
+-        float lumaM  = dot(rgbM,  luma);
+-
+-        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+-        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+-
+-        vec2 dir;
+-        dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+-        dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+-
+-        float dirReduce = max(
+-                (lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * FXAA_REDUCE_MUL),
+-                FXAA_REDUCE_MIN);
+-
+-        float rcpDirMin = 1.0/(min(abs(dir.x), abs(dir.y)) + dirReduce);
+-
+-        dir = min(vec2( FXAA_SPAN_MAX,  FXAA_SPAN_MAX),
+-                  max(vec2(-FXAA_SPAN_MAX, -FXAA_SPAN_MAX),
+-                  dir * rcpDirMin)) * inv_frame_size;
+-
+-        vec3 rgbA = (1.0/2.0) * (
+-                texture(fb, uv_frag.xy + dir * (1.0/3.0 - 0.5)).xyz +
+-                texture(fb, uv_frag.xy + dir * (2.0/3.0 - 0.5)).xyz);
+-        vec3 rgbB = rgbA * (1.0/2.0) + (1.0/4.0) * (
+-                texture(fb, uv_frag.xy + dir * (0.0/3.0 - 0.5)).xyz +
+-                texture(fb, uv_frag.xy + dir * (3.0/3.0 - 0.5)).xyz);
+-        float lumaB = dot(rgbB, luma);
+-
+-        if((lumaB < lumaMin) || (lumaB > lumaMax)){
+-                color_frag.xyz=rgbA;
+-        }else{
+-                color_frag.xyz=rgbB;
+-        }
++const vec3 LUMA_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
++const float MIN_CONTRAST = 1.0 / 24.0;
++const float MIN_RELATIVE_CONTRAST = 1.0 / 8.0;
++const float MAX_SPAN = 8.0;
++const float MIN_SPAN_SCALE = 1.0 / 128.0;
++
++float luma(vec3 color) {
++    return dot(color, LUMA_WEIGHTS);
++}
++
++vec3 tap(vec2 offset) {
++    return texture(fb, uv_frag + offset).rgb;
++}
++
++void main() {
++    vec2 texel = inv_frame_size;
++    vec3 centre = tap(vec2(0.0));
++    float lc = luma(centre);
++    float ltl = luma(tap(vec2(-texel.x, -texel.y)));
++    float ltr = luma(tap(vec2(texel.x, -texel.y)));
++    float lbl = luma(tap(vec2(-texel.x, texel.y)));
++    float lbr = luma(tap(vec2(texel.x, texel.y)));
++
++    float darkest = min(lc, min(min(ltl, ltr), min(lbl, lbr)));
++    float brightest = max(lc, max(max(ltl, ltr), max(lbl, lbr)));
++    if (brightest - darkest < max(MIN_CONTRAST, brightest * MIN_RELATIVE_CONTRAST)) {
++        color_frag = centre;
++        return;
++    }
++
++    vec2 gradient = vec2((ltr + lbr) - (ltl + lbl), (lbl + lbr) - (ltl + ltr));
++    vec2 along = vec2(gradient.y, -gradient.x);
++    float bias = max((ltl + ltr + lbl + lbr) / 32.0, MIN_SPAN_SCALE);
++    vec2 span = clamp(along / (min(abs(along.x), abs(along.y)) + bias), -MAX_SPAN, MAX_SPAN) * texel;
++
++    vec3 inner = 0.5 * (tap(span * (-1.0 / 6.0)) + tap(span * (1.0 / 6.0)));
++    vec3 outer = 0.5 * inner + 0.25 * (tap(span * -0.5) + tap(span * 0.5));
++    float outer_luma = luma(outer);
++    color_frag = (outer_luma < darkest || outer_luma > brightest) ? inner : outer;
+ }
+diff --git a/vita3k/shaders-builtin/vulkan/render_main_fxaa.frag b/vita3k/shaders-builtin/vulkan/render_main_fxaa.frag
+index 2c8f3aabef..30515a8dcb 100644
+--- a/vita3k/shaders-builtin/vulkan/render_main_fxaa.frag
++++ b/vita3k/shaders-builtin/vulkan/render_main_fxaa.frag
+@@ -1,5 +1,5 @@
+-// Vita3K emulator project
+-// Code adapted from http://horde3d.org/wiki/index.php?title=Shading_Technique_-_FXAA
++// SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #version 450
+ 
+@@ -8,59 +8,47 @@ layout(binding = 0) uniform sampler2D fb;
+ 
+ layout(location = 0) out vec3 color_frag;
+ 
+-layout ( push_constant ) uniform constants {
++layout(push_constant) uniform constants {
+     vec2 inv_frame_size;
+ } pc;
+ 
+-void main( void ) {
+-        //gl_FragColor.xyz = texture2D(buf0,texCoords).xyz;
+-        //return;
++const vec3 LUMA_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
++const float MIN_CONTRAST = 1.0 / 24.0;
++const float MIN_RELATIVE_CONTRAST = 1.0 / 8.0;
++const float MAX_SPAN = 8.0;
++const float MIN_SPAN_SCALE = 1.0 / 128.0;
+ 
+-        float FXAA_SPAN_MAX = 8.0;
+-        float FXAA_REDUCE_MUL = 1.0/8.0;
+-        float FXAA_REDUCE_MIN = 1.0/128.0;
+-
+-        vec3 rgbNW=texture(fb,uv_frag+(vec2(-1.0,-1.0)*pc.inv_frame_size)).xyz;
+-        vec3 rgbNE=texture(fb,uv_frag+(vec2(1.0,-1.0)*pc.inv_frame_size)).xyz;
+-        vec3 rgbSW=texture(fb,uv_frag+(vec2(-1.0,1.0)*pc.inv_frame_size)).xyz;
+-        vec3 rgbSE=texture(fb,uv_frag+(vec2(1.0,1.0)*pc.inv_frame_size)).xyz;
+-        vec3 rgbM=texture(fb,uv_frag).xyz;
+-
+-        vec3 luma=vec3(0.299, 0.587, 0.114);
+-        float lumaNW = dot(rgbNW, luma);
+-        float lumaNE = dot(rgbNE, luma);
+-        float lumaSW = dot(rgbSW, luma);
+-        float lumaSE = dot(rgbSE, luma);
+-        float lumaM  = dot(rgbM,  luma);
+-
+-        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+-        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+-
+-        vec2 dir;
+-        dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+-        dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+-
+-        float dirReduce = max(
+-                (lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * FXAA_REDUCE_MUL),
+-                FXAA_REDUCE_MIN);
+-
+-        float rcpDirMin = 1.0/(min(abs(dir.x), abs(dir.y)) + dirReduce);
+-
+-        dir = min(vec2( FXAA_SPAN_MAX,  FXAA_SPAN_MAX),
+-                  max(vec2(-FXAA_SPAN_MAX, -FXAA_SPAN_MAX),
+-                  dir * rcpDirMin)) * pc.inv_frame_size;
++float luma(vec3 color) {
++    return dot(color, LUMA_WEIGHTS);
++}
+ 
+-        vec3 rgbA = (1.0/2.0) * (
+-                texture(fb, uv_frag.xy + dir * (1.0/3.0 - 0.5)).xyz +
+-                texture(fb, uv_frag.xy + dir * (2.0/3.0 - 0.5)).xyz);
+-        vec3 rgbB = rgbA * (1.0/2.0) + (1.0/4.0) * (
+-                texture(fb, uv_frag.xy + dir * (0.0/3.0 - 0.5)).xyz +
+-                texture(fb, uv_frag.xy + dir * (3.0/3.0 - 0.5)).xyz);
+-        float lumaB = dot(rgbB, luma);
++vec3 tap(vec2 offset) {
++    return texture(fb, uv_frag + offset).rgb;
++}
+ 
+-        if((lumaB < lumaMin) || (lumaB > lumaMax)){
+-                color_frag.xyz=rgbA;
+-        }else{
+-                color_frag.xyz=rgbB;
+-        }
++void main() {
++    vec2 texel = pc.inv_frame_size;
++    vec3 centre = tap(vec2(0.0));
++    float lc = luma(centre);
++    float ltl = luma(tap(vec2(-texel.x, -texel.y)));
++    float ltr = luma(tap(vec2(texel.x, -texel.y)));
++    float lbl = luma(tap(vec2(-texel.x, texel.y)));
++    float lbr = luma(tap(vec2(texel.x, texel.y)));
++
++    float darkest = min(lc, min(min(ltl, ltr), min(lbl, lbr)));
++    float brightest = max(lc, max(max(ltl, ltr), max(lbl, lbr)));
++    if (brightest - darkest < max(MIN_CONTRAST, brightest * MIN_RELATIVE_CONTRAST)) {
++        color_frag = centre;
++        return;
++    }
++
++    vec2 gradient = vec2((ltr + lbr) - (ltl + lbl), (lbl + lbr) - (ltl + ltr));
++    vec2 along = vec2(gradient.y, -gradient.x);
++    float bias = max((ltl + ltr + lbl + lbr) / 32.0, MIN_SPAN_SCALE);
++    vec2 span = clamp(along / (min(abs(along.x), abs(along.y)) + bias), -MAX_SPAN, MAX_SPAN) * texel;
++
++    vec3 inner = 0.5 * (tap(span * (-1.0 / 6.0)) + tap(span * (1.0 / 6.0)));
++    vec3 outer = 0.5 * inner + 0.25 * (tap(span * -0.5) + tap(span * 0.5));
++    float outer_luma = luma(outer);
++    color_frag = (outer_luma < darkest || outer_luma > brightest) ? inner : outer;
+ }
+diff --git a/vita3k/shaders-builtin/vulkan/render_main_fxaa.frag.spv b/vita3k/shaders-builtin/vulkan/render_main_fxaa.frag.spv
+index 51b981067ab1006fd6eb46e987d2a53967af992d..8be8215b24c321929dfd592b407f188bf1b60787 100644
+GIT binary patch
+literal 5600
+zcmZ9P3zSw>6~`~kHv`H$AJo!_kti1+m8fV6h*XeKQf5XE;hSM*7@Y@w^D&t{1c{;t
+zE=wzWPcKQW%;;fOD)zvPQY*?#iyqSZWwmOxR;_-&d(URh%w21<_y52D`<#8wJ@<S}
+z%fxw;ief@BrI=j&v#6d~#YC6_uC4T|*Iu}G@lbQq;?qulx{B#VODR+{qnK3G@LGSp
+zcfdqDwi}y?PM!&fS{St`?xv^}HrKbpOd;2|wZDGyaQBk4iPap9?;PwKY?QdQn1yfF
+zw;(xHNvWBMAMEZP>S~HxiaFr!jw)v#TZcDvH|jm5b^*BAb$M4G-Z>ZII|m1bn)QL^
+z5OEuw%K7vTl!g6W8-{wX=&Hs(1%69sHTDwX&aQ!Gqs-NcGtAW+^?tm4oQ3a8+Gmc-
+zEi>2bD|=cqCRZ!YAA?(pwWYREYA+m<s}&cG!7atbYCEcNFBy}o6&uIkmVzxpTaCMU
+zOs-a3Iu5&Eo9d0rx`vwc(OL|HI~u(`o0~G#Ui!YvcU5h7sk;WQr%~V3%RUj7YZ$@T
+z`vwPk65fOF=&if`WqvPyXiL33N1lQG;NF3OuIdcbiUZ)$eXbP`jKc@PgIk+N^be2A
+z9~y&Oi$_Dh!P8gua5&SfrU%cIXUQk<Nfj)yIW<13dH0?n&-xlx6z6H4NgnIntI!{V
+zQf)hREqLSOiQ4dUvDxVTe#GYIf+yqUw07`Oc=Ph=rzPxI>Zjw?%B!D|u>3->wZ~%j
+z?_Iw<@NwYvvzM+2d_4I2N3LDA2(@F)#;j3i?g?~p0^YGEVEGgH1Xge&33c}M#3YhC
+zJK@+D^K;>?wQuv{c1+H7&c{2ScgY;acCXc1y9n>T$XP2sC2_}r7ZcCL9LqI|pN9EZ
+z??q?5<Ha7FM(neQ_bPunCZ}0*Cf>cVC+ApR^8CZ&7~&Nr8pW%?(Svn6u$ymMuq@`>
+zS?QM_%gNY9>^yJBdlsC_wTX8pF6wRp^PCs>)(W2!_^t}?3%swwD+AwC;Un+=UNC*#
+z5&8QneB``5Sn9VO!4FmSclw?lBer*YK7+mUT>8#@<o*rQigzuZN$=@cn`hd)Hn4f`
+z+Q9C)cWq$x-nW6xd*24Oeocned*?=8{n`wx_uh@X`inBG-g`Il>MzN#`i&V@-;rVU
+zn=`E5`!~i@-!~3>|3=<=@7WxWWZ3#W8CLHd8+zy4pJDR{#$oT+Tz@db>b+wlFFurE
+z=l70{yz?DScqMP$@9Y_v-=^Q+GR}bC)~T5Ma!!cnL2T^1_q#ibTE|?9&BEl(dsgHe
+zr<$`mKju6a{>Q;uzqNC)DVV%@&yk#c+4s4abNkIYo;546bFnKEJ}+@m^DMA6tFWkf
+zHnDuvJcn3r9rL)>)tKYR+sB&3#TuUrc8&7p&&SKfI-W=DI^@lJ-sPgF=M#@##|z-(
+zLvumW<bAJ$laIb%NGun9zlhjz<ek^=L@xS%F|mEioA<ksi@sk%Y~S+c{qE$Vr<W3s
+z?|VI*eDw4(V!5b!Ik7eQI$i;mkG@|?Y@NLG`n}3U-y4YSTi*Oeyj=8MC${g6n0dc{
+zx#*#jczoZR;N(Nol{BmHaZb94<)hCYV(a9cXER<d`s^jPPkHl~;^m^x%ZTk$-h2mM
+zF6Qee_RI$!DC1E)2=<*!<x6VAZ^0&D^D(vNqxMzA?nB@PvGYak5OLJ1H6OWVmU9lZ
+zk=vT(>{qR8@lG@s^SzolU(4lXZZ!WIaK4r+!1i-8rq+Cn^;+V5Ew2OTYk565YSo&L
+ze&3MgoI`EouFP`wtJbv)<ITnV+lb`?Zzp!WJJP*%74bGqJ~VG6wq|G2yop$DCl>R+
+znK=61L9FIB^t<qH!5ml3zv$_0c%T1p&zXBGCg*RpvGY#CUyUunT*vN&|H~}u)JK2s
+zAa?%)zmwQK-JbfrmROB^Xs#>cQT#5j?<H#9O{_*f_U1jrj%6;!xt=(GpYH|dbH5L)
+zMm}oZU&f>O17Q1)xj#s(Mn2~L5V2#Ki*NYD#P(#)J-P-j7x%zNh~@Ho;G<yq(0nXu
+zR^X$*j}yzsJ@^S?xtR9`V#kqp-VwZ9)PJ&!NAZo|e0?{8)yPN9&BXcse+sNlJ~W>u
+z&iD2+V0H4l(!2gFvHUGqoXyV>$JsQ0D`ww&@a7zU8vgUx2o`(ug@p6H`68VBRBo*{
+z{FgAtu3_e)_BP@XEZ_StgXN?4cH*ct7yW)E@$>PHuP*lBtHk!bJ+1d^#Omea{oFw;
+zuemR-?M}?~nG4<B#CIhN?(5)v$)@sGpS9n>>~kUJIM%6)efuWy0?hkC{kJe{<lX1J
+zi3|O=!E#q8{db7v?#0v}z{|yN(RYbwVe&D?_lWZ`?gz`=hdIUrc)1wk`^1hR@7{U8
+z`~Y)obM_+lLrnf2%yIT7&UwxM2$Ku_j}xapdix1+-rG;Xat~pS`7mBCdV7S}-sEG9
+zpAqL{{2VM7eH|i}i!pvd>==izSl=&+9ot;=`zvDk2eHuon%H%iv%iCQxmfdWh~>;3
+z#*3ZT^Z#3H3MOy<(ZpG6{&$#M;NKJXVe#AW2Vynyq4^_mUh^mLFm^k0?!x~WQzL&v
+z;{HPHSmvVdzY_bd0{@NJb*!Va$MAp0tP8sleiHZ}DQCSku4{MV{rx!;^KVVp=h}Ua
+z!j__&j6WLlH)<+A<~}Cz*QL70gXLyp|3fQ|aqYo(=`#a!-0Aq4nBzVU@3<%8pM=dx
+xcpCmBtUbf?h^_Non}0H<M*d>B`S_<`j$`fuR^a?k#pE>~zyFDty_&Pv{{u+k06qW!
+
+literal 5520
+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
+IiGzv%1Exme9RL6T
+

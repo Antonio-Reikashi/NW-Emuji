@@ -1,0 +1,74 @@
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -221,6 +221,34 @@
+ #endif
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+ #pragma GCC visibility push(hidden)
++inline void spin_pause() noexcept {
++#if defined(__aarch64__)
++    __asm__ volatile("isb");
++#endif
++}
++class MonitorLock {
++    std::mutex mutex;
++    std::atomic<bool> held{false};
++public:
++    bool try_lock() noexcept {
++        if (!mutex.try_lock()) return false;
++        held.store(true, std::memory_order_relaxed);
++        return true;
++    }
++    [[gnu::noinline]] void lock() {
++        if (try_lock()) return;
++        for (unsigned attempt = 0; attempt < 64; ++attempt) {
++            spin_pause();
++            if (!held.load(std::memory_order_relaxed) && try_lock()) return;
++        }
++        mutex.lock();
++        held.store(true, std::memory_order_relaxed);
++    }
++    [[gnu::noinline]] void unlock() noexcept {
++        held.store(false, std::memory_order_relaxed);
++        mutex.unlock();
++    }
++};
+ struct StoreMonitor {
+     static inline std::atomic<uint32_t> active{0};
+     static inline std::atomic<uint16_t> armed[4096]{};
+@@ -245,7 +273,8 @@
+         }
+ 
+         [[gnu::noinline]] static void lock_contended(std::atomic<unsigned> &state) noexcept {
+-            for (unsigned attempt = 0; attempt < 8; ++attempt) {
++            for (unsigned attempt = 0; attempt < 64; ++attempt) {
++                spin_pause();
+                 unsigned expected = free;
+                 if (state.load(std::memory_order_relaxed) == free &&
+                     state.compare_exchange_weak(expected, held,
+--- a/src/native_output.h
++++ b/src/native_output.h
+@@ -32,8 +32,8 @@
+ #endif
+ }
+ 
+-template<class State, class Valid, class Prepare, class Note>
+-bool commit(State& mem, std::mutex& monitor, uint32_t dst, const uint8_t* source,
++template<class State, class Monitor, class Valid, class Prepare, class Note>
++bool commit(State& mem, Monitor& monitor, uint32_t dst, const uint8_t* source,
+             uint32_t size, uint32_t sum, uint32_t adler,
+             Valid valid, Prepare prepare, Note note) {
+     constexpr uint64_t limit = uint64_t{1} << 32;
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -307,7 +307,11 @@
+     } reservation;
+ #if OPENVITA_CPU_OPT_GLOBAL_MONITOR
+     struct GlobalMonitor {
++#if OPENVITA_CPU_OPT_STRICT_MONITOR
++        official_cpu::MonitorLock lock;
++#else
+         std::mutex lock;
++#endif
+         uint32_t generation[4096]={};
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+         OfficialInterpreterCPU* cpus = nullptr;

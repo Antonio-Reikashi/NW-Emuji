@@ -1,0 +1,60 @@
+diff --git a/vita3k/modules/ScePgf/pgf_bitmap.h b/vita3k/modules/ScePgf/pgf_bitmap.h
+index 8a8989bb71..22d0e675ca 100644
+--- a/vita3k/modules/ScePgf/pgf_bitmap.h
++++ b/vita3k/modules/ScePgf/pgf_bitmap.h
+@@ -29,6 +29,7 @@ class Face {
+     std::vector<uint8_t> data;
+     size_t map{}, pointers{}, records{};
+     std::array<size_t, 4> tables{};
++    std::vector<uint16_t> record_limits;
+     uint32_t map_count{}, glyph_count{};
+     unsigned map_bits{}, ptr_bits{};
+     Metrics info{};
+@@ -81,22 +82,30 @@ class Face {
+         records = pointers + packed_size(glyph_count, ptr_bits);
+         if (records >= data.size())
+             return false;
+-        std::vector<size_t> starts;
++        std::vector<std::pair<size_t, uint32_t>> starts;
+         starts.reserve(glyph_count);
+         for (uint32_t i = 0; i < glyph_count; ++i) {
+             const uint64_t relative = uint64_t(table_entry(p + pointers, ptr_bits, i)) * 4;
+             if (relative + 2 > data.size() - records)
+                 return false;
+-            starts.push_back(records + size_t(relative));
++            starts.emplace_back(records + size_t(relative), i);
+         }
+         std::sort(starts.begin(), starts.end());
+-        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+-        for (size_t i = 0; i < starts.size(); ++i) {
+-            const size_t start = starts[i];
+-            const size_t end = i + 1 == starts.size() ? data.size() : starts[i + 1];
+-            const unsigned length = le16(p + start) & 0x3fff;
+-            if (length < 8 || length > end - start)
++        record_limits.resize(glyph_count);
++        for (size_t i = 0; i < starts.size();) {
++            const size_t start = starts[i].first;
++            size_t next = i + 1;
++            while (next < starts.size() && starts[next].first == start)
++                ++next;
++            const size_t end = next < starts.size() ? starts[next].first : data.size();
++            const size_t span = end - start;
++            const unsigned declared = le16(p + start) & 0x3fff;
++            if (declared < 8 || span < 8 ||
++                (declared > span && (next == starts.size() || declared - span > 3)))
+                 return false;
++            const auto usable = static_cast<uint16_t>(std::min<size_t>(declared, span));
++            for (; i < next; ++i)
++                record_limits[starts[i].second] = usable;
+         }
+         info = { int32_t(le(p + 244)), int32_t(le(p + 248)), int32_t(le(p + 212)), int32_t(le(p + 216)),
+             int32_t(le(p + 220)), int32_t(le(p + 224)), int32_t(le(p + 228)), int32_t(le(p + 232)),
+@@ -123,7 +132,7 @@ public:
+             return false;
+         const uint8_t *record = data.data() + records +
+             size_t(table_entry(data.data() + pointers, ptr_bits, index)) * 4;
+-        const size_t limit = (le16(record) & 0x3fff) * 8;
++        const size_t limit = size_t(record_limits[index]) * 8;
+         size_t pos = 14;
+         auto get = [&](unsigned count) {
+             const uint32_t val = bits(record, pos, count);

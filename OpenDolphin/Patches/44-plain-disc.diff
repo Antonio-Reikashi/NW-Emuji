@@ -1,0 +1,52 @@
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -546,6 +546,38 @@
+   if (canceled)
+     return NWD_CONVERT_CANCELED;
+   return NWD_CONVERT_WRITE_FAILED;
++}
++
++int64_t nwd_plain_size(const char* path)
++{
++  if (!path)
++    return 0;
++  const std::unique_ptr<DiscIO::BlobReader> blob = DiscIO::CreateBlobReader(path);
++  if (!blob || blob->GetBlobType() == DiscIO::BlobType::PLAIN ||
++      blob->GetDataSizeType() != DiscIO::DataSizeType::Accurate)
++    return 0;
++  const std::unique_ptr<DiscIO::VolumeDisc> volume = DiscIO::CreateDisc(path);
++  if (!volume || volume->GetVolumeType() != DiscIO::Platform::GameCubeDisc)
++    return 0;
++  return static_cast<int64_t>(blob->GetDataSize());
++}
++
++int nwd_convert_plain(const char* src, const char* dst, nwd_progress_fn progress, void* user)
++{
++  if (!dst || nwd_plain_size(src) <= 0)
++    return NWD_CONVERT_UNSUPPORTED;
++  const std::unique_ptr<DiscIO::BlobReader> blob = DiscIO::CreateBlobReader(src);
++  if (!blob)
++    return NWD_CONVERT_READ_FAILED;
++  bool canceled = false;
++  const auto callback = [&](const std::string&, float fraction) {
++    if (progress && !progress(user, fraction))
++      canceled = true;
++    return !canceled;
++  };
++  if (DiscIO::ConvertToPlain(blob.get(), src, dst, callback))
++    return NWD_CONVERT_OK;
++  return canceled ? NWD_CONVERT_CANCELED : NWD_CONVERT_WRITE_FAILED;
+ }
+ 
+ int nwd_hash_disc(const char* path, uint64_t length, uint8_t sha1[20], uint64_t* hashed,
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -236,6 +236,8 @@
+ NWD_API int nwd_can_convert_rvz(const char* path);
+ NWD_API int nwd_convert_rvz(const char* src, const char* dst, int level, uint32_t chunk_size,
+                             nwd_progress_fn progress, void* user);
++NWD_API int64_t nwd_plain_size(const char* path);
++NWD_API int nwd_convert_plain(const char* src, const char* dst, nwd_progress_fn progress, void* user);
+ NWD_API int nwd_hash_disc(const char* path, uint64_t length, uint8_t sha1[20], uint64_t* hashed,
+                           nwd_progress_fn progress, void* user);
+ 

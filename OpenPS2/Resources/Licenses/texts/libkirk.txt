@@ -1,0 +1,39 @@
+KIRK engine (libkirk)
+SPDX-License-Identifier: GPL-3.0-or-later
+© Draan and contributors
+https://github.com/hrydgard/ppsspp/tree/master/ext/libkirk
+
+----- OpenPlayer/Vendor/ppsspp/ext/libkirk/kirk_engine.c (notice at the top of the file) -----
+/*
+  Draan proudly presents:
+  
+  With huge help from community:
+  coyotebean, Davee, hitchhikr, kgsws, liquidzigong, Mathieulh, Proxima, SilverSpring
+  
+  ******************** KIRK-ENGINE ********************
+  An Open-Source implementation of KIRK (PSP crypto engine) algorithms and keys.
+  Includes also additional routines for hash forging.
+  
+  ********************
+  
+  This program is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+----- OpenPlayer/Vendor/ppsspp/ext/libkirk/amctrl.c (notice at the top of the file) -----
+/*
+ *  amctrl.c  -- Reverse engineering of amctrl.prx
+ *               written by tpu.
+ */
+amctrl.c carries no licence notice of its own, in PPSSPP or in this tree. It is distributed as part of
+PPSSPP's ext/libkirk, which PPSSPP ships under its GPL-2.0-or-later licence (OpenPlayer/Vendor/ppsspp/LICENSE.TXT).

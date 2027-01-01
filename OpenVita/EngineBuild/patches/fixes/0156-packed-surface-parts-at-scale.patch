@@ -1,0 +1,14 @@
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -796,7 +796,10 @@
+     // for swizzled textures this is different
+     const uint32_t data_delta = address - ite->first;
+     uint32_t start_sourced_line = static_cast<uint32_t>((data_delta / stride_bytes) * state.effective_res_multiplier);
+-    uint32_t start_x = static_cast<uint32_t>((data_delta % stride_bytes) / bytes_per_pixel_requested * state.effective_res_multiplier);
++    const uint32_t texels_per_stored_pixel = std::max(bytes_per_pixel_in_store / bytes_per_pixel_requested, 1u);
++    const uint32_t start_texel = (data_delta % stride_bytes) / bytes_per_pixel_requested;
++    const uint32_t start_x = static_cast<uint32_t>((start_texel / texels_per_stored_pixel) * state.effective_res_multiplier) * texels_per_stored_pixel
++        + start_texel % texels_per_stored_pixel;
+ 
+     if (static_cast<uint16_t>(start_sourced_line + height) > info.height)
+         LOG_WARN_ONCE("Trying to use texture partially in the surface cache");

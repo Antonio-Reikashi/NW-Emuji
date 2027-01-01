@@ -1,0 +1,74 @@
+--- a/vice/src/sid/resid.cc
++++ b/vice/src/sid/resid.cc
+@@ -47,6 +47,10 @@
+ 
+ extern log_t sound_log;
+ 
++int nw_sid_write(struct sound_s *sid, struct snapshot_s *s);
++int nw_sid_read(struct sound_s *sid, struct snapshot_s *s);
++#include "snapshot.h"
++
+ } // extern "C"
+ 
+ #include "resid/sid.h"
+@@ -433,8 +437,60 @@
+     state.voice_mask = (reg4)sid_state->voice_mask;
+ 
+     psid->sid->write_state((const reSID::SID::State)state);
++}
++
++} // extern "C"
++
++struct nw_writer
++{
++    snapshot_module_t *m;
++    bool ok;
++    template <class T> void item(T& value, int mask)
++    {
++        ok = ok && snapshot_module_write_dword(m, (uint32_t)value) >= 0;
++    }
++};
++
++struct nw_reader
++{
++    snapshot_module_t *m;
++    bool ok;
++    template <class T> void item(T& value, int mask)
++    {
++        uint32_t raw;
++        ok = ok && snapshot_module_read_dword(m, &raw) >= 0;
++        if (ok) {
++            value = (T)(raw & (uint32_t)mask);
++        }
++    }
++};
++
++extern "C" {
++
++int nw_sid_write(struct sound_s *sid, struct snapshot_s *s)
++{
++    nw_writer w = { snapshot_module_create(s, "NWSID", 1, 0), true };
++    if (!w.m || !sid || !sid->sid) {
++        return -1;
++    }
++    sid->sid->visit(w);
++    return snapshot_module_close(w.m) >= 0 && w.ok ? 0 : -1;
+ }
+ 
++int nw_sid_read(struct sound_s *sid, struct snapshot_s *s)
++{
++    uint8_t major, minor;
++    nw_reader r = { snapshot_module_open(s, "NWSID", &major, &minor), true };
++    if (!r.m) {
++        return 0;
++    }
++    if (major == 1 && sid && sid->sid) {
++        sid->sid->visit(r);
++    }
++    snapshot_module_close(r.m);
++    return r.ok ? 0 : -1;
++}
++
+ sid_engine_t resid_hooks =
+ {
+     resid_open,

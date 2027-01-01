@@ -1,0 +1,93 @@
+diff --git a/vita3k/io/include/io/functions.h b/vita3k/io/include/io/functions.h
+index d45f469..f61f08f 100644
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -87,4 +87,4 @@ SceUID create_overlay(IOState &io, const SceFiosProcessOverlay &input, SceUID pr
+ int get_overlay_info(IOState &io, SceUID id, SceFiosProcessOverlay &out);
+ int modify_overlay(IOState &io, SceUID id, const SceFiosProcessOverlay &input);
+ int remove_overlay(IOState &io, SceUID id);
+-std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_order = 0, const SceUInt32 max_order = 0x7F);
++std::string resolve_path(IOState &io, const char *input, bool for_write, const fs::path &vita_fs_path, const SceUInt32 min_order = 0, const SceUInt32 max_order = 0x7F);
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index 40911ca..f443ec7 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -1366,12 +1366,51 @@ int remove_overlay(IOState &io, SceUID id) {
+     return 0;
+ }
+ 
+-std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_order, const SceUInt32 max_order) {
+-    std::lock_guard<std::mutex> lock(io.overlay_mutex);
++static bool overlay_file_exists(IOState &io, const std::string &path, const fs::path &vita_fs_path) {
++    auto device = device::get_device(path);
++    const auto translated_path = translate_path(path.c_str(), device, io.device_paths);
++    const auto file_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio);
++    std::error_code error_code;
++    if (fs::exists(file_path, error_code) || nwpack::resolve(vita_fs_path, file_path).entry)
++        return true;
++    return io.case_isens_find_enabled && !resolve_case_insensitive(io, vita_fs_path, file_path).empty();
++}
++
++static bool overlay_file_is_newer(IOState &io, const std::string &path, const std::string &other, const fs::path &vita_fs_path) {
++    SceIoStat path_stat;
++    SceIoStat other_stat;
++    if (stat_file(io, path.c_str(), &path_stat, vita_fs_path, __func__) < 0 || stat_file(io, other.c_str(), &other_stat, vita_fs_path, __func__) < 0)
++        return true;
++    const auto key = [](const SceDateTime &t) {
++        return std::make_tuple(t.year, t.month, t.day, t.hour, t.minute, t.second, t.microsecond);
++    };
++    return key(path_stat.st_mtime) > key(other_stat.st_mtime);
++}
++
++static bool overlay_applies(IOState &io, SceFiosOverlayType type, const std::string &src, const std::string &dst, bool for_write, const fs::path &vita_fs_path) {
++    if (type == SCE_FIOS_OVERLAY_TYPE_OPAQUE)
++        return true;
++    if (for_write)
++        return type == SCE_FIOS_OVERLAY_TYPE_WRITABLE;
++    if (device::get_device(src) == VitaIoDevice::_INVALID)
++        return true;
++    if (!overlay_file_exists(io, src, vita_fs_path))
++        return false;
++    if (type != SCE_FIOS_OVERLAY_TYPE_NEWER || device::get_device(dst) == VitaIoDevice::_INVALID || !overlay_file_exists(io, dst, vita_fs_path))
++        return true;
++    return overlay_file_is_newer(io, src, dst, vita_fs_path);
++}
++
++std::string resolve_path(IOState &io, const char *input, const bool for_write, const fs::path &vita_fs_path, const SceUInt32 min_order, const SceUInt32 max_order) {
++    std::vector<FiosOverlay> overlays;
++    {
++        const std::lock_guard lock(io.overlay_mutex);
++        overlays = io.overlays;
++    }
+ 
+     std::string curr_path = input;
+ 
+-    for (const auto &overlay : io.overlays) {
++    for (const auto &overlay : overlays) {
+         if (overlay.order < min_order || overlay.order > max_order)
+             continue;
+ 
+@@ -1383,7 +1422,9 @@ std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_ord
+             continue;
+ 
+         // replace dst with src
+-        curr_path = overlay.src + curr_path.substr(overlay.dst.size());
++        std::string replaced = overlay.src + curr_path.substr(overlay.dst.size());
++        if (overlay_applies(io, overlay.type, replaced, curr_path, for_write, vita_fs_path))
++            curr_path = std::move(replaced);
+     }
+ 
+     return curr_path;
+diff --git a/vita3k/modules/SceDriverUser/SceFios2User.cpp b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+index 1a27326..f8f96fc 100644
+--- a/vita3k/modules/SceDriverUser/SceFios2User.cpp
++++ b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+@@ -129,7 +129,7 @@ EXPORT(int, sceFiosOverlayResolveWithRangeSync02, SceUID processId, SceFiosOverl
+         return SCE_ERROR_ERRNO_EINVAL;
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     const auto first_order = thread && thread->fios_application_overlays_disabled ? std::max(min_order, 0x80u) : min_order;
+-    const std::string resolved = resolve_path(emuenv.io, pInPath, first_order, max_order);
++    const std::string resolved = resolve_path(emuenv.io, pInPath, resolveFlag == SCE_FIOS_OVERLAY_RESOLVE_FOR_WRITE, emuenv.vita_fs_path, first_order, max_order);
+     if (resolved.size() >= maxPath)
+         return SCE_ERROR_ERRNO_ENAMETOOLONG;
+     memcpy(pOutPath, resolved.c_str(), resolved.size() + 1);

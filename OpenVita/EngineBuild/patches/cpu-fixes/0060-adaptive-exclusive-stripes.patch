@@ -1,0 +1,80 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 0f9c6014ac..075dc67cfb 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -142,20 +142,64 @@ struct StoreMonitor {
+     static inline void (*on_store)(uint32_t address, unsigned bytes) = nullptr;
+     static unsigned slot(uint32_t address) noexcept {const uint32_t g=address>>5;return (g^(g>>12))&4095u;}
+     class GranuleGuard {
+-        static inline std::array<std::mutex, 4096> stripes{};
+-        std::unique_lock<std::mutex> first;
+-        std::unique_lock<std::mutex> second;
++        static constexpr unsigned free = 0;
++        static constexpr unsigned held = 1;
++        static constexpr unsigned contended = 2;
++        static constexpr unsigned no_second = 4096;
++        static inline std::array<std::atomic<unsigned>, no_second> stripes{};
++        unsigned first;
++        unsigned second = no_second;
++
++        static void lock(unsigned index) noexcept {
++            auto &state = stripes[index];
++            unsigned expected = free;
++            if (state.compare_exchange_strong(expected, held,
++                    std::memory_order_acquire, std::memory_order_relaxed))
++                return;
++            lock_contended(state);
++        }
++
++        [[gnu::noinline]] static void lock_contended(std::atomic<unsigned> &state) noexcept {
++            for (unsigned attempt = 0; attempt < 8; ++attempt) {
++                unsigned expected = free;
++                if (state.load(std::memory_order_relaxed) == free &&
++                    state.compare_exchange_weak(expected, held,
++                        std::memory_order_acquire, std::memory_order_relaxed))
++                    return;
++            }
++            while (state.exchange(contended, std::memory_order_acquire) != free)
++                state.wait(contended, std::memory_order_relaxed);
++        }
++
++        static void unlock(unsigned index) noexcept {
++            auto &state = stripes[index];
++            if (state.exchange(free, std::memory_order_release) == contended)
++                state.notify_one();
++        }
+ 
+     public:
+-        GranuleGuard(uint32_t address, unsigned bytes) {
+-            unsigned start = slot(address);
+-            unsigned end = slot(address + bytes - 1);
+-            if (start > end)
+-                std::swap(start, end);
+-            first = std::unique_lock(stripes[start]);
+-            if (start != end)
+-                second = std::unique_lock(stripes[end]);
++        GranuleGuard(uint32_t address, unsigned bytes) noexcept : first(slot(address)) {
++            if ((address & 31u) + bytes > 32u) {
++                const unsigned end = slot(address + bytes - 1);
++                if (first != end) {
++                    second = end;
++                    if (first > second)
++                        std::swap(first, second);
++                }
++            }
++            lock(first);
++            if (second != no_second)
++                lock(second);
+         }
++
++        ~GranuleGuard() {
++            if (second != no_second)
++                unlock(second);
++            unlock(first);
++        }
++
++        GranuleGuard(const GranuleGuard &) = delete;
++        GranuleGuard &operator=(const GranuleGuard &) = delete;
+     };
+     static void note(uint32_t address, unsigned bytes) noexcept {
+         if(__builtin_expect(active.load(std::memory_order_relaxed)==0,1))return;

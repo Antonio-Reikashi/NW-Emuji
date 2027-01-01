@@ -1,0 +1,31 @@
+diff --git a/vita3k/shader/include/shader/spirv_recompiler.h b/vita3k/shader/include/shader/spirv_recompiler.h
+index 129e1ae701..a10570b2f4 100644
+--- a/vita3k/shader/include/shader/spirv_recompiler.h
++++ b/vita3k/shader/include/shader/spirv_recompiler.h
+@@ -31,7 +31,7 @@ namespace shader {
+ static constexpr int COLOR_ATTACHMENT_TEXTURE_SLOT_IMAGE = 0;
+ static constexpr int MASK_TEXTURE_SLOT_IMAGE = 1;
+ static constexpr int COLOR_ATTACHMENT_RAW_TEXTURE_SLOT_IMAGE = 3;
+-static constexpr uint32_t CURRENT_VERSION = 18;
++static constexpr uint32_t CURRENT_VERSION = 19;
+ // fragment shader using the rendering surface as a storage image (because of shader interlock) have a line
+ // layout (constant_id = GAMMA_CORRECTION_SPECIALIZATIO_ID) const bool is_srgb = false;
+ // Setting this constant to true performs gamma correction in the shader
+diff --git a/vita3k/shader/src/usse_utilities.cpp b/vita3k/shader/src/usse_utilities.cpp
+index f5903739d5..bd58d0e1d4 100644
+--- a/vita3k/shader/src/usse_utilities.cpp
++++ b/vita3k/shader/src/usse_utilities.cpp
+@@ -491,6 +491,13 @@ static spv::Function *make_f16_pack_func(spv::Builder &b, const SpirvUtilFunctio
+     f16_pack_func->addParamPrecision(0, spv::DecorationRelaxedPrecision);
+     spv::Id extracted = f16_pack_func->getParamId(0);
+ 
++    const spv::Id half_max = b.makeFloatConstant(65504.0f);
++    const spv::Id upper = b.makeCompositeConstant(type_f32_v2, { half_max, half_max });
++    const spv::Id lower = b.createUnaryOp(spv::OpFNegate, type_f32_v2, upper);
++    const spv::Id limited = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450FClamp, { extracted, lower, upper });
++    const spv::Id nan = b.createUnaryOp(spv::OpIsNan, b.makeVectorType(b.makeBoolType(), 2), extracted);
++    extracted = b.createTriOp(spv::OpSelect, type_f32_v2, nan, extracted, limited);
++
+     // use packHalf2x16
+     extracted = b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted });
+     extracted = b.createUnaryOp(spv::OpBitcast, type_f32, extracted);

@@ -1,0 +1,518 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 43ec1d44cb..e390c06893 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -29,6 +29,7 @@ struct AVFormatContext;
+ struct AVCodecParserContext;
+ struct AVCodec;
+ struct SwrContext;
++struct SwsContext;
+ 
+ union DecoderSize {
+     struct {
+@@ -251,6 +252,12 @@ struct PlayerState {
+     AVCodecContext *video_context{};
+     AVCodecContext *audio_context{};
+     SwrContext *audio_converter{};
++    SwsContext *video_converter{};
++    AVFrame *nv12_frame{};
++    DecoderSize last_video_size{};
++    bool input_eof = false;
++    bool audio_finished = true;
++    bool video_finished = true;
+     int32_t video_stream_id = -1;
+     int32_t audio_stream_id = -1;
+ 
+@@ -280,12 +287,13 @@ struct PlayerState {
+     void free_video();
+     void switch_video(const std::string &path);
+ 
+-    bool next_packet(int32_t stream_id);
++    bool receive_frame(bool audio, AVFrame &frame);
++    int send_next_packet(int32_t stream_id);
+ 
+     std::vector<int16_t> receive_audio();
+     std::vector<uint8_t> receive_video();
+ 
+-    void queue(const std::string &path);
++    bool queue(const std::string &path);
+ 
+     ~PlayerState();
+ };
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index bc4988523c..ba9669a2f9 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -25,10 +25,11 @@
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+ #include <libavformat/avformat.h>
++#include <libavutil/imgutils.h>
++#include <libswscale/swscale.h>
+ }
+ 
+ #include <algorithm>
+-#include <cassert>
+ 
+ bool PlayerState::has_audio_track() const {
+     return audio_context && avcodec_is_open(audio_context);
+@@ -77,8 +78,15 @@ void PlayerState::pop_video() {
+ }
+ 
+ void PlayerState::free_video() {
+-    if (video_context)
+-        avcodec_free_context(&video_context);
++    avcodec_free_context(&video_context);
++    sws_freeContext(video_converter);
++    video_converter = nullptr;
++    av_frame_free(&nv12_frame);
++    last_video_size = {};
++    last_timestamp = 0;
++    audio_stream_id = video_stream_id = -1;
++    audio_finished = video_finished = true;
++    input_eof = false;
+ 
+     swr_free(&audio_converter);
+     last_channels = 0;
+@@ -107,171 +115,164 @@ void PlayerState::free_video() {
+ 
+ void PlayerState::switch_video(const std::string &path) {
+     free_video();
+-    video_playing = path;
+-
+-    int error = avformat_open_input(&format, path.c_str(), nullptr, nullptr);
+-    assert(error == 0);
+-
+-    // Load stream info.
+-    error = avformat_find_stream_info(format, nullptr);
+-    assert(error >= 0);
+-
+-    video_stream_id = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+-    audio_stream_id = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+-
+-    if (video_stream_id >= 0) {
+-        AVStream *video_stream = format->streams[video_stream_id];
+-        const AVCodec *video_codec = avcodec_find_decoder(video_stream->codecpar->codec_id);
+-        video_context = avcodec_alloc_context3(video_codec);
+-        avcodec_parameters_to_context(video_context, video_stream->codecpar);
+-        avcodec_open2(video_context, video_codec, nullptr);
++    if (avformat_open_input(&format, path.c_str(), nullptr, nullptr) < 0 ||
++        avformat_find_stream_info(format, nullptr) < 0) {
++        LOG_WARN("Cannot open AvPlayer source '{}'.", path);
++        free_video();
++        return;
+     }
+ 
+-    if (audio_stream_id >= 0) {
+-        AVStream *audio_stream = format->streams[audio_stream_id];
+-        const AVCodec *audio_codec = avcodec_find_decoder(audio_stream->codecpar->codec_id);
+-        audio_context = avcodec_alloc_context3(audio_codec);
+-        avcodec_parameters_to_context(audio_context, audio_stream->codecpar);
+-        avcodec_open2(audio_context, audio_codec, nullptr);
++    auto open_track = [&](AVMediaType type, AVCodecContext *&context) -> int {
++        const AVCodec *decoder = nullptr;
++        const int index = av_find_best_stream(format, type, -1, -1, &decoder, 0);
++        if (index < 0)
++            return -1;
++        context = avcodec_alloc_context3(decoder);
++        if (!context || avcodec_parameters_to_context(context, format->streams[index]->codecpar) < 0 ||
++            avcodec_open2(context, decoder, nullptr) < 0) {
++            avcodec_free_context(&context);
++            return -1;
++        }
++        return index;
++    };
++    video_stream_id = open_track(AVMEDIA_TYPE_VIDEO, video_context);
++    audio_stream_id = open_track(AVMEDIA_TYPE_AUDIO, audio_context);
++    video_finished = !video_context;
++    audio_finished = !audio_context;
++    if (audio_finished && video_finished) {
++        free_video();
++        return;
+     }
++    video_playing = path;
+ }
+ 
+-bool PlayerState::next_packet(int32_t stream_id) {
+-    std::queue<AVPacket *> &this_queue = stream_id == video_stream_id ? video_packets : audio_packets;
+-    std::queue<AVPacket *> &other_queue = stream_id != video_stream_id ? video_packets : audio_packets;
+-
+-    while (true) {
+-        if (!this_queue.empty()) {
+-            AVPacket *this_packet = this_queue.front();
+-            this_queue.pop();
+-
+-            if (stream_id == video_stream_id) {
+-                int err = avcodec_send_packet(video_context, this_packet);
+-                assert(err == 0);
+-            }
+-
+-            if (stream_id == audio_stream_id) {
+-                int err = avcodec_send_packet(audio_context, this_packet);
+-                assert(err == 0);
+-            }
+-
+-            av_packet_free(&this_packet);
+-            return true;
+-        }
+-
++int PlayerState::send_next_packet(int32_t stream_id) {
++    auto &pending = stream_id == video_stream_id ? video_packets : audio_packets;
++    auto *decoder = stream_id == video_stream_id ? video_context : audio_context;
++    while (pending.empty() && !input_eof) {
+         AVPacket *packet = av_packet_alloc();
+         if (!packet)
+-            return false;
+-        if (av_read_frame(format, packet) != 0) {
++            return AVERROR(ENOMEM);
++        const int err = av_read_frame(format, packet);
++        if (err < 0) {
+             av_packet_free(&packet);
+-            return false;
++            if (err == AVERROR(EAGAIN))
++                return err;
++            input_eof = true;
++            break;
+         }
++        if (packet->stream_index == video_stream_id && !video_finished)
++            video_packets.push(packet);
++        else if (packet->stream_index == audio_stream_id && !audio_finished)
++            audio_packets.push(packet);
++        else
++            av_packet_free(&packet);
++    }
++    if (pending.empty())
++        return avcodec_send_packet(decoder, nullptr);
+ 
+-        if (packet->stream_index == stream_id) {
+-            this_queue.push(packet);
+-        } else {
+-            other_queue.push(packet);
++    AVPacket *packet = pending.front();
++    const int err = avcodec_send_packet(decoder, packet);
++    if (err != AVERROR(EAGAIN)) {
++        pending.pop();
++        av_packet_free(&packet);
++    }
++    return err;
++}
++
++bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
++    while (!video_playing.empty()) {
++        auto *decoder = audio ? audio_context : video_context;
++        bool &finished = audio ? audio_finished : video_finished;
++        if (!decoder || finished)
++            return false;
++        int err = avcodec_receive_frame(decoder, &frame);
++        if (!err)
++            return true;
++        if (err == AVERROR(EAGAIN)) {
++            err = send_next_packet(audio ? audio_stream_id : video_stream_id);
++            if (err == 0 || err == AVERROR_INVALIDDATA)
++                continue;
++            if (err == AVERROR(EAGAIN))
++                return false;
+         }
++        finished = true;
++        if (!audio_finished || !video_finished)
++            return false;
++        free_video();
++        while (video_playing.empty() && !videos_queue.empty())
++            pop_video();
+     }
++    return false;
+ }
+ 
+ std::vector<int16_t> PlayerState::receive_audio() {
+-    if (audio_stream_id < 0 || !audio_context)
+-        return {};
+-
+-    if (video_playing.empty())
+-        return {};
+-
+     AVFrame *frame = av_frame_alloc();
+-    if (!frame)
+-        return {};
+-
+     std::vector<int16_t> data;
+-    while (true) {
+-        int error = avcodec_receive_frame(audio_context, frame);
+-
+-        if (error == AVERROR(EAGAIN) && next_packet(audio_stream_id))
+-            continue;
+-
+-        if (error != 0) {
+-            if (videos_queue.empty()) {
+-                // Stop playing videos or
+-                video_playing.clear();
+-                break;
+-            } else {
+-                // Play the next video (if there is any).
+-                switch_video(videos_queue.front());
+-                videos_queue.pop();
+-                if (!audio_context)
+-                    break;
+-                continue;
+-            }
+-        }
+-
++    if (frame && receive_frame(true, *frame)) {
+         data = nwvita::avplayer_pcm(audio_converter, *frame);
+         if (!data.empty()) {
+             last_channels = frame->ch_layout.nb_channels;
+             last_sample_count = frame->nb_samples;
+             last_sample_rate = frame->sample_rate;
+         }
+-        break;
+     }
+-
+     av_frame_free(&frame);
+     return data;
+ }
+ 
+ std::vector<uint8_t> PlayerState::receive_video() {
+-    if (video_stream_id < 0)
+-        return {};
+-
+-    if (video_playing.empty())
+-        return {};
+-
+-    AVFrame *frame = av_frame_alloc();
+     std::vector<uint8_t> data;
+-    while (true) {
+-        int error = avcodec_receive_frame(video_context, frame);
+-
+-        if (error == AVERROR(EAGAIN) && next_packet(video_stream_id))
+-            continue;
+-
+-        if (error != 0) {
+-            if (videos_queue.empty()) {
+-                // Stop playing videos or
+-                video_playing.clear();
+-                break;
+-            } else {
+-                // Play the next video (if there is any).
+-                switch_video(videos_queue.front());
+-                videos_queue.pop();
+-                continue;
++    AVFrame *frame = av_frame_alloc();
++    if (!frame || !receive_frame(false, *frame)) {
++        av_frame_free(&frame);
++        return data;
++    }
++    const int w = frame->width, h = frame->height;
++    const int bytes = av_image_get_buffer_size(AV_PIX_FMT_NV12, w, h, 1);
++    AVFrame *src = frame;
++    if (bytes > 0 && frame->format != AV_PIX_FMT_NV12) {
++        src = nullptr;
++        if (nv12_frame && (nv12_frame->width != w || nv12_frame->height != h))
++            av_frame_free(&nv12_frame);
++        if (!nv12_frame) {
++            nv12_frame = av_frame_alloc();
++            if (nv12_frame) {
++                nv12_frame->format = AV_PIX_FMT_NV12;
++                nv12_frame->width = w;
++                nv12_frame->height = h;
++                if (av_frame_get_buffer(nv12_frame, 0) < 0)
++                    av_frame_free(&nv12_frame);
+             }
+         }
+-
+-        last_timestamp = frame->best_effort_timestamp;
+-
+-        data.resize(H264DecoderState::buffer_size(
+-            { { static_cast<uint32_t>(video_context->width), static_cast<uint32_t>(video_context->height) } }));
+-        copy_yuv_data_from_frame(frame, data.data(), frame->width, frame->height, false);
+-
+-        break;
++        video_converter = sws_getCachedContext(video_converter, w, h, static_cast<AVPixelFormat>(frame->format),
++            w, h, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
++        if (video_converter && nv12_frame && sws_scale(video_converter, frame->data, frame->linesize, 0, h,
++                nv12_frame->data, nv12_frame->linesize) == h)
++            src = nv12_frame;
++    }
++    if (bytes > 0 && src) {
++        data.resize(bytes);
++        if (av_image_copy_to_buffer(data.data(), bytes, src->data, src->linesize, AV_PIX_FMT_NV12, w, h, 1) != bytes)
++            data.clear();
++        else {
++            last_video_size = { { static_cast<uint32_t>(w), static_cast<uint32_t>(h) } };
++            last_timestamp = frame->best_effort_timestamp;
++        }
+     }
+-
+     av_frame_free(&frame);
+     return data;
+ }
+ 
+-void PlayerState::queue(const std::string &path) {
+-    if (fs::exists(path)) {
+-        LOG_INFO("Queued video: '{}'.", path);
+-        if (video_playing.empty())
+-            switch_video(path);
+-        else
+-            videos_queue.push(path);
+-    } else {
+-        LOG_INFO("Cannot find video: {}", path);
++bool PlayerState::queue(const std::string &path) {
++    if (!fs::is_regular_file(path))
++        return false;
++    if (video_playing.empty()) {
++        switch_video(path);
++        return !video_playing.empty();
+     }
++    videos_queue.push(path);
++    return true;
+ }
+ 
+ PlayerState::~PlayerState() {
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 4c1659598f..ea9e482505 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -79,11 +79,11 @@ struct PlayerInfoState {
+     constexpr static uint32_t RING_BUFFER_COUNT = 4;
+ 
+     uint32_t video_buffer_ring_index = 0;
+-    uint32_t video_buffer_size = 0;
++    std::array<uint32_t, RING_BUFFER_COUNT> video_buffer_sizes{};
+     std::array<Ptr<uint8_t>, RING_BUFFER_COUNT> video_buffer;
+ 
+     uint32_t audio_buffer_ring_index = 0;
+-    uint32_t audio_buffer_size = 0;
++    std::array<uint32_t, RING_BUFFER_COUNT> audio_buffer_sizes{};
+     std::array<Ptr<uint8_t>, RING_BUFFER_COUNT> audio_buffer;
+ 
+     bool do_loop = false;
+@@ -196,26 +196,23 @@ static inline uint64_t current_time() {
+ 
+ static Ptr<uint8_t> get_buffer(const PlayerPtr &player, MediaType media_type,
+     MemState &mem, uint32_t size, bool new_frame = true) {
+-    uint32_t &buffer_size = media_type == MediaType::VIDEO ? player->video_buffer_size : player->audio_buffer_size;
+-    uint32_t &ring_index = media_type == MediaType::VIDEO ? player->video_buffer_ring_index : player->audio_buffer_ring_index;
++    auto &sizes = media_type == MediaType::VIDEO ? player->video_buffer_sizes : player->audio_buffer_sizes;
++    auto &index = media_type == MediaType::VIDEO ? player->video_buffer_ring_index : player->audio_buffer_ring_index;
+     auto &buffers = media_type == MediaType::VIDEO ? player->video_buffer : player->audio_buffer;
+-
+-    if (buffer_size < size) {
+-        buffer_size = size;
+-        for (uint32_t a = 0; a < PlayerInfoState::RING_BUFFER_COUNT; a++) {
+-            if (buffers[a])
+-                free(mem, buffers[a]);
+-            std::string alloc_name = fmt::format("AvPlayer {} Media Ring {}",
+-                media_type == MediaType::VIDEO ? "Video" : "Audio", a);
+-
+-            buffers[a] = alloc(mem, size, alloc_name.c_str());
+-        }
++    const auto slot = (index + (new_frame ? 1U : 0U)) % PlayerInfoState::RING_BUFFER_COUNT;
++    if (sizes[slot] < size) {
++        const auto name = fmt::format("AvPlayer {} Media Ring {}",
++            media_type == MediaType::VIDEO ? "Video" : "Audio", slot);
++        Ptr<uint8_t> next(alloc(mem, size, name.c_str()));
++        if (!next)
++            return {};
++        if (buffers[slot])
++            free(mem, buffers[slot]);
++        buffers[slot] = next;
++        sizes[slot] = size;
+     }
+-
+-    if (new_frame)
+-        ring_index++;
+-    Ptr<uint8_t> buffer = buffers[ring_index % PlayerInfoState::RING_BUFFER_COUNT];
+-    return buffer;
++    index = slot;
++    return buffers[slot];
+ }
+ 
+ static void run_event_callback(EmuEnvState &emuenv, ThreadState &thread, const PlayerPtr &player_info, uint32_t event_id, uint32_t source_id, Ptr<void> event_data) {
+@@ -281,7 +278,8 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+ 
+     if (!state->find(player_handle))
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    player_info->player.queue(file_path.string());
++    if (!player_info->player.queue(file_path.string()))
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_BUFFERING, 0, Ptr<void>(0)); // may be important for sound
+     if (!state->find(player_handle))
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+@@ -353,7 +351,11 @@ EXPORT(bool, sceAvPlayerGetAudioData, SceUID player_handle, SceAvPlayerFrameInfo
+         if (data.empty())
+             return false;
+ 
+-        buffer = get_buffer(player_info, MediaType::AUDIO, emuenv.mem, static_cast<uint32_t>(data.size()) * sizeof(int16_t), false);
++        if (data.size() > UINT32_MAX / sizeof(int16_t))
++            return false;
++        buffer = get_buffer(player_info, MediaType::AUDIO, emuenv.mem, static_cast<uint32_t>(data.size() * sizeof(int16_t)), true);
++        if (!buffer)
++            return false;
+         std::memcpy(buffer.get(emuenv.mem), data.data(), data.size() * sizeof(int16_t));
+     }
+ 
+@@ -409,38 +411,28 @@ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo
+         return false;
+     }
+ 
++    auto &player = player_info->player;
++    if (player_info->paused && REJECT_DATA_ON_PAUSE)
++        return false;
++    const auto now = current_time();
++    const auto interval = player.get_framerate_microseconds();
+     Ptr<uint8_t> buffer;
+-
+-    DecoderSize size = player_info->player.get_size();
+-
+-    uint64_t framerate = player_info->player.get_framerate_microseconds();
+-
+-    // needs new frame
+-    if (player_info->last_frame_time + framerate < current_time()) {
+-        if (CATCHUP_VIDEO_PLAYBACK)
+-            player_info->last_frame_time += framerate;
+-        else
+-            player_info->last_frame_time = current_time();
+-
+-        if (player_info->paused) {
+-            if (REJECT_DATA_ON_PAUSE)
+-                return false;
+-            else
+-                buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), false);
+-        } else {
+-            buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), true);
+-
+-            std::vector<uint8_t> data = player_info->player.receive_video();
+-            std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
+-            if (!data.empty()) nwvita::official::record_video_decoded(emuenv);
+-        }
++    if (!player_info->paused && (!player.last_video_size.width || now >= player_info->last_frame_time + interval)) {
++        const auto data = player.receive_video();
++        if (data.empty())
++            return false;
++        buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, static_cast<uint32_t>(data.size()));
++        if (!buffer)
++            return false;
++        std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
++        nwvita::official::record_video_decoded(emuenv);
++        player_info->last_frame_time = CATCHUP_VIDEO_PLAYBACK && interval ? player_info->last_frame_time + interval : now;
+     } else {
+-        buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, H264DecoderState::buffer_size(size), false);
++        buffer = player_info->video_buffer[player_info->video_buffer_ring_index];
++        if (!buffer || !player.last_video_size.width)
++            return false;
+     }
+-    // TODO: catch eof error and call
+-    // uint32_t buf = SCE_AVPLAYER_ERROR_MAYBE_EOF;
+-    // run_event_callback(emuenv, thread_id, player_info, SCE_AVPLAYER_STATE_ERROR, 0, &buf);
+-
++    const auto size = player.last_video_size;
+     frame_info->timestamp = player_info->player.last_timestamp;
+     frame_info->stream_details.video.width = size.width;
+     frame_info->stream_details.video.height = size.height;
+@@ -534,7 +526,7 @@ EXPORT(int, sceAvPlayerStart, SceUID player_handle) {
+     const auto player_info = state->find(player_handle);
+     if (!player_info)
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    if (!player_info->player.videos_queue.empty()) {
++    if (player_info->player.video_playing.empty() && !player_info->player.videos_queue.empty()) {
+         player_info->player.pop_video();
+     }
+     const auto thread = emuenv.kernel.get_thread(thread_id);

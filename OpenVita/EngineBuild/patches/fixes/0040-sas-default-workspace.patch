@@ -1,0 +1,67 @@
+diff --git a/vita3k/modules/SceSas/SceSas.cpp b/vita3k/modules/SceSas/SceSas.cpp
+index 7c15e951f0..8132f764bc 100644
+--- a/vita3k/modules/SceSas/SceSas.cpp
++++ b/vita3k/modules/SceSas/SceSas.cpp
+@@ -45,9 +45,25 @@ EXPORT(int, sceSasGetGrain) {
+     return UNIMPLEMENTED();
+ }
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "sas_memory.h"
++#include <emuenv/state.h>
++
++EXPORT(int, sceSasGetNeededMemorySize, Ptr<const uint8_t> options, Ptr<uint32_t> result) {
++    if (result && !is_valid_addr_len(emuenv.mem, result.address(), sizeof(uint32_t)))
++        return sas::invalid_address;
++    int status = sas::default_profile(emuenv.mem, options);
++    if (result) {
++        uint32_t bytes = status ? 0u : sas::default_workspace;
++        std::memcpy(result.get(emuenv.mem), &bytes, sizeof(bytes));
++    }
++    return status;
++}
++#else
+ EXPORT(int, sceSasGetNeededMemorySize) {
+     return UNIMPLEMENTED();
+ }
++#endif
+ 
+ EXPORT(int, sceSasGetOutputmode) {
+     return UNIMPLEMENTED();
+diff --git a/vita3k/modules/SceSas/sas_memory.h b/vita3k/modules/SceSas/sas_memory.h
+new file mode 100644
+index 0000000000..9a50b30bbd
+--- /dev/null
++++ b/vita3k/modules/SceSas/sas_memory.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <mem/functions.h>
++#include <mem/ptr.h>
++#include <cstdint>
++#include <cstring>
++
++namespace sas {
++constexpr uint32_t default_workspace = 0x1b8b4;
++constexpr int invalid_options = static_cast<int>(0x8042001cu);
++constexpr int invalid_address = static_cast<int>(0x80420005u);
++
++inline int default_profile(const MemState &mem, Ptr<const uint8_t> text) {
++    if (!text)
++        return 0;
++    Address address = text.address();
++    for (;;) {
++        if (!is_valid_addr_len(mem, address, 1))
++            return invalid_address;
++        const uint8_t c = *Ptr<const uint8_t>(address).get(mem);
++        if (!c)
++            return 0;
++        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ',' && c != ';')
++            return invalid_options;
++        if (address == UINT32_MAX)
++            return invalid_address;
++        ++address;
++    }
++}
++}

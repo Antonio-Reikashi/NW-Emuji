@@ -1,0 +1,46 @@
+diff --git a/vita3k/modules/ScePvf/ScePvfHLE.cpp b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+index 4a80acddd0..22f2705e7c 100644
+--- a/vita3k/modules/ScePvf/ScePvfHLE.cpp
++++ b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+@@ -46,6 +46,7 @@ enum ScePvfErrorCode : uint32_t {
+     SCE_PVF_ERROR_NOFILE = 0x80460004,
+     SCE_PVF_ERROR_FILEOPEN = 0x80460005,
+     SCE_PVF_ERROR_TOOMANYOPENED = 0x80460009,
++    SCE_PVF_ERROR_NOSUPPORT = 0x8046000E,
+     SCE_PVF_ERROR_NOGLYPH = 0x8046000F,
+ };
+ 
+@@ -833,27 +834,27 @@ EXPORT(int, __scePvfSetFt2LibCHook) {
+ }
+ 
+ EXPORT(int, scePvfGetCharGlyphOutline) {
+-    return UNIMPLEMENTED();
++    return RET_ERROR(SCE_PVF_ERROR_NOSUPPORT);
+ }
+ 
+ EXPORT(int, scePvfGetVertCharGlyphImage) {
+-    return UNIMPLEMENTED();
++    return RET_ERROR(SCE_PVF_ERROR_NOSUPPORT);
+ }
+ 
+ EXPORT(int, scePvfGetVertCharGlyphImage_Clip) {
+-    return UNIMPLEMENTED();
++    return RET_ERROR(SCE_PVF_ERROR_NOSUPPORT);
+ }
+ 
+ EXPORT(int, scePvfGetVertCharGlyphOutline) {
+-    return UNIMPLEMENTED();
++    return RET_ERROR(SCE_PVF_ERROR_NOSUPPORT);
+ }
+ 
+ EXPORT(int, scePvfGetVertCharImageRect) {
+-    return UNIMPLEMENTED();
++    return RET_ERROR(SCE_PVF_ERROR_NOSUPPORT);
+ }
+ 
+ EXPORT(int, scePvfGetVertCharInfo) {
+-    return UNIMPLEMENTED();
++    return RET_ERROR(SCE_PVF_ERROR_NOSUPPORT);
+ }
+ 
+ EXPORT(int, scePvfIsVertElement) {

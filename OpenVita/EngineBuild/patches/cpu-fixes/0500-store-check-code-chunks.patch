@@ -1,0 +1,65 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 075dc67cfb..77c9d754b9 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -669,7 +669,25 @@ private:
+     CodePageIndex code_pages;
+ #endif
+ #if OPENVITA_CPU_OPT_INLINE_INVALIDATE
++#if OPENVITA_CPU_OPT_CODE_PAGE_INDEX
++    [[gnu::always_inline]] bool store_may_hit_code(uint32_t address,size_t length) const noexcept {
++        if(length-1u<8u&&!store_code_exact) {
++            const uint64_t last=uint64_t(address)+length-1u;
++            if(last<=UINT32_MAX) {
++                const uint32_t a=address>>16,b=uint32_t(last>>16);
++                if(!(((store_code_chunks[a>>6]>>(a&63u))|(store_code_chunks[b>>6]>>(b&63u)))&1u))return false;
++            }
++        }
++        return store_may_hit_code_full(address,length);
++    }
++    void note_code_pages(uint32_t start,uint64_t limit,bool available) noexcept {
++        if(!available){store_code_exact=true;return;}
++        for(uint64_t c=start>>16;c<=((limit-1)>>16);c++)store_code_chunks[c>>6]|=uint64_t(1)<<(c&63u);
++    }
++    [[gnu::noinline]] bool store_may_hit_code_full(uint32_t address,size_t length) const noexcept {
++#else
+     bool store_may_hit_code(uint32_t address,size_t length) const noexcept {
++#endif
+         const bool legacy_out=uint64_t(address)>=cached_code_limit||uint64_t(address)+length<=cached_code_min
+ #if OPENVITA_CPU_OPT_CODE_PAGE_INDEX
+             ||code_pages.definitely_disjoint(address,length)
+@@ -687,6 +705,10 @@ private:
+     void terminal(const Dynarmic::IR::Terminal& term);
+     std::unordered_map<uint32_t, PrivatePageEntry> private_page_index;
+     bool private_page_index_ok = true;
++#if OPENVITA_CPU_OPT_INLINE_INVALIDATE && OPENVITA_CPU_OPT_CODE_PAGE_INDEX
++    std::array<uint64_t,1024> store_code_chunks{};
++    bool store_code_exact = false;
++#endif
+ };
+ bool condition_passed(Dynarmic::IR::Cond cond, uint32_t cpsr);
+ }
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 0e4ba1c737..0eb7263a09 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -1196,6 +1196,9 @@ std::shared_ptr<const Program> Engine::translate(bool single_step) {
+ #endif
+ #if OPENVITA_CPU_OPT_CODE_PAGE_INDEX
+     code_pages.mark(p->start,uint64_t(p->end)+4);
++#if OPENVITA_CPU_OPT_INLINE_INVALIDATE
++    note_code_pages(p->start,uint64_t(p->end)+4,code_pages.available());
++#endif
+ #endif
+     cache.emplace(key,p);
+     cached_code_min=std::min(cached_code_min,uint64_t(p->start));
+@@ -1276,6 +1279,9 @@ std::shared_ptr<const Engine::PrivateExecutable> Engine::translate_private(bool
+     auto p=std::make_shared<PrivateExecutable>(compile_program(location));
+ #if OPENVITA_CPU_OPT_CODE_PAGE_INDEX
+     private_code_pages.mark(p->payload.start,uint64_t(p->payload.end)+4);
++#if OPENVITA_CPU_OPT_INLINE_INVALIDATE
++    note_code_pages(p->payload.start,uint64_t(p->payload.end)+4,private_code_pages.available());
++#endif
+ #endif
+ #if OPENVITA_LIGHT_NATIVE_KERNELS
+     if(native_kernels_enabled&&native_kernel_mask&&!single_step)p->native_kernel=match_native_kernel(location.PC(),location.TFlag());

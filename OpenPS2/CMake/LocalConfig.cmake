@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
+# SPDX-License-Identifier: GPL-3.0-or-later
+function(nw_local_team out)
+  set(team "$ENV{NW_TEAM_ID}")
+  set(file "$ENV{HOME}/.config/nwemuji-build/local.json")
+  if(team STREQUAL "" AND EXISTS "${file}")
+    file(READ "${file}" json)
+    string(JSON team ERROR_VARIABLE error GET "${json}" teamId)
+    if(error)
+      set(team "")
+    endif()
+  endif()
+  set(${out} "${team}" PARENT_SCOPE)
+endfunction()
+
+function(nw_require_local_team out purpose)
+  nw_local_team(team)
+  if(team STREQUAL "")
+    message(FATAL_ERROR "${purpose} needs the Apple development team ID: set NW_TEAM_ID or \"teamId\" in "
+                        "~/.config/nwemuji-build/local.json")
+  endif()
+  set(${out} "${team}" PARENT_SCOPE)
+endfunction()

@@ -1,0 +1,52 @@
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index b3d6793b08..a54f12b206 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -330,6 +330,14 @@ public:
+         return *pipeline;
+     }
+ 
++    void MarkRecorded() noexcept {
++        recorded = true;
++    }
++
++    [[nodiscard]] bool IsRecorded() const noexcept {
++        return recorded;
++    }
++
+ private:
+     const Instance& instance;
+     RenderManager& renderpass_cache;
+@@ -342,6 +350,7 @@ private:
+     PipelineInfo info;
+     std::array<Shader*, 3> stages;
+     bool is_pending{};
++    bool recorded{};
+ };
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index a3af4d7bf6..f98c577500 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -421,7 +421,7 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
+     }
+ 
+     GraphicsPipeline* const pipeline = curr_disk_cache->GetPipeline(info);
+-    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
++    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built || pipeline->IsRecorded())) {
+         return false;
+     }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index 9c4bc4085a..a4db0c5e03 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -1499,6 +1499,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+             it_pl.value() = std::make_unique<GraphicsPipeline>(
+                 parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
+                 *parent.pipeline_layout, shaders, &parent.pipeline_workers);
++            it_pl.value()->MarkRecorded();
+ 
+             // The cached shaders are compiled above, so a pipeline that is not built yet was queued
+             NWPacing::counters.prepare_total.fetch_add(1, std::memory_order_relaxed);

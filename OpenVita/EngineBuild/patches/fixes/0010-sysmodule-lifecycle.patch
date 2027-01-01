@@ -1,0 +1,284 @@
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index 199e5e4454..4aebdf4708 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -124,6 +124,7 @@ struct KernelState {
+     void *jni_activity;
+ 
+     SceKernelModuleInfoPtrs loaded_modules;
++    std::map<uint32_t, const std::vector<const char *> *> sysmodule_transitions;
+     LoadedSysmodules loaded_sysmodules;
+     LoadedInternalSysmodules loaded_internal_sysmodules;
+ 
+diff --git a/vita3k/module/src/load_module.cpp b/vita3k/module/src/load_module.cpp
+index b083fd3805..ce9a75eef5 100644
+--- a/vita3k/module/src/load_module.cpp
++++ b/vita3k/module/src/load_module.cpp
+@@ -195,9 +195,7 @@ static std::vector<std::string> init_auto_lle_module_names() {
+ }
+ 
+ bool is_lle_module(const std::string &module_name, EmuEnvState &emuenv) {
+-    static std::vector<std::string> auto_lle_module_names{};
+-    if (auto_lle_module_names.empty())
+-        auto_lle_module_names = init_auto_lle_module_names();
++    static const auto auto_lle_module_names = init_auto_lle_module_names();
+     if (emuenv.cfg.current_config.modules_mode != ModulesMode::AUTOMATIC) {
+         if (std::ranges::contains(emuenv.cfg.current_config.lle_modules, module_name))
+             return true;
+diff --git a/vita3k/modules/SceSysmodule/SceSysmodule.cpp b/vita3k/modules/SceSysmodule/SceSysmodule.cpp
+index a7ced6acaa..3e386d8136 100644
+--- a/vita3k/modules/SceSysmodule/SceSysmodule.cpp
++++ b/vita3k/modules/SceSysmodule/SceSysmodule.cpp
+@@ -173,7 +173,7 @@ static bool is_module_enabled(EmuEnvState &emuenv, SceSysmoduleModuleId module_i
+ 
+ EXPORT(int, sceSysmoduleIsLoaded, SceSysmoduleModuleId module_id) {
+     TRACY_FUNC(sceSysmoduleIsLoaded, module_id);
+-    if (module_id > SYSMODULE_COUNT)
++    if (module_id >= SYSMODULE_COUNT)
+         return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
+ 
+     if (is_module_loaded(emuenv.kernel, module_id))
+@@ -184,8 +184,11 @@ EXPORT(int, sceSysmoduleIsLoaded, SceSysmoduleModuleId module_id) {
+ 
+ EXPORT(int, sceSysmoduleIsLoadedInternal, SceSysmoduleInternalModuleId module_id) {
+     TRACY_FUNC(sceSysmoduleIsLoadedInternal, module_id);
+-    if (static_cast<int>(module_id) >= 0)
++    if (static_cast<int>(module_id) >= 0) {
++        if (module_id >= SYSMODULE_COUNT)
++            return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
+         return CALL_EXPORT(sceSysmoduleIsLoaded, static_cast<SceSysmoduleModuleId>(module_id));
++    }
+ 
+     if (((module_id & 0xFFFF) == 0) || ((module_id & 0xFFFF) > 0x29))
+         return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
+@@ -199,12 +202,10 @@ EXPORT(int, sceSysmoduleIsLoadedInternal, SceSysmoduleInternalModuleId module_id
+ 
+ EXPORT(int, sceSysmoduleLoadModule, SceSysmoduleModuleId module_id) {
+     TRACY_FUNC(sceSysmoduleLoadModule, module_id);
+-    if (module_id > SYSMODULE_COUNT)
++    if (module_id >= SYSMODULE_COUNT)
+         return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
+ 
+     LOG_INFO("Loading module ID: {}", to_debug_str(emuenv.mem, module_id));
+-    if (is_module_loaded(emuenv.kernel, module_id))
+-        return SCE_SYSMODULE_LOADED;
+     if (is_module_enabled(emuenv, module_id)) {
+         if (load_sys_module(emuenv, module_id))
+             return SCE_SYSMODULE_LOADED;
+@@ -212,7 +213,7 @@ EXPORT(int, sceSysmoduleLoadModule, SceSysmoduleModuleId module_id) {
+             return RET_ERROR(SCE_SYSMODULE_ERROR_FATAL);
+     } else {
+         std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+-        emuenv.kernel.loaded_sysmodules[module_id] = {};
++        emuenv.kernel.loaded_sysmodules.try_emplace(module_id);
+         return SCE_SYSMODULE_LOADED;
+     }
+ }
+@@ -223,6 +224,8 @@ EXPORT(int, sceSysmoduleLoadModuleInternal, SceSysmoduleInternalModuleId module_
+ 
+     if (static_cast<int>(module_id) >= 0) {
+         // apparently you can load non-internal modules with this function
++        if (module_id >= SYSMODULE_COUNT)
++            return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
+         return CALL_EXPORT(sceSysmoduleLoadModule, static_cast<SceSysmoduleModuleId>(module_id));
+     }
+ 
+@@ -241,6 +244,8 @@ EXPORT(int, sceSysmoduleLoadModuleInternalWithArg, SceSysmoduleInternalModuleId
+ 
+ EXPORT(int, sceSysmoduleUnloadModule, SceSysmoduleModuleId module_id) {
+     TRACY_FUNC(sceSysmoduleUnloadModule, module_id);
++    if (module_id >= SYSMODULE_COUNT)
++        return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
+ 
+     if (is_module_enabled(emuenv, module_id)) {
+         return unload_sys_module(emuenv, module_id);
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 4cb2a7a05c..efb3015416 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -318,6 +318,8 @@ uint32_t start_module(EmuEnvState &emuenv, const SceKernelModuleInfo &module, Sc
+         SceInt32 affinity = SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT;
+         // module_start is always called from new thread
+         const ThreadStateRef module_thread = emuenv.kernel.create_thread(emuenv.mem, module_name, module_start, priority, affinity, stack_size, 0);
++        if (!module_thread)
++            return SCE_KERNEL_START_FAILED;
+ 
+         const uint32_t ret = module_thread->start_and_wait(args, argp.cast<void>());
+         module_thread->remove();
+@@ -342,6 +344,8 @@ uint32_t stop_module(EmuEnvState &emuenv, const SceKernelModuleInfo &module, Sce
+         SceInt32 affinity = SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT;
+         // module_stop is always called from new thread
+         const ThreadStateRef module_thread = emuenv.kernel.create_thread(emuenv.mem, module_name, module_stop, priority, affinity, stack_size, 0);
++        if (!module_thread)
++            return SCE_KERNEL_STOP_FAIL;
+ 
+         const uint32_t ret = module_thread->start_and_wait(args, argp.cast<void>());
+         module_thread->remove();
+@@ -354,13 +358,75 @@ uint32_t stop_module(EmuEnvState &emuenv, const SceKernelModuleInfo &module, Sce
+     return 0;
+ }
+ 
++namespace {
++class SysmoduleTransition {
++    KernelState &kernel;
++    const uint32_t id;
++    bool acquired = false;
++
++public:
++    SysmoduleTransition(KernelState &kernel, uint32_t id, const std::vector<const char *> &paths)
++        : kernel(kernel), id(id) {
++        const std::lock_guard lock(kernel.mutex);
++        for (const auto &[active_id, active_paths] : kernel.sysmodule_transitions) {
++            if (active_id == id)
++                return;
++            for (const char *name : paths) {
++                if (std::ranges::any_of(*active_paths, [name](const char *active) { return strcmp(active, name) == 0; }))
++                    return;
++            }
++        }
++        kernel.sysmodule_transitions.emplace(id, &paths);
++        acquired = true;
++    }
++
++    SysmoduleTransition(const SysmoduleTransition &) = delete;
++    explicit operator bool() const { return acquired; }
++
++    ~SysmoduleTransition() {
++        if (acquired) {
++            const std::lock_guard lock(kernel.mutex);
++            kernel.sysmodule_transitions.erase(id);
++        }
++    }
++};
++
++bool has_sysmodule_owner(const LoadedSysmodules &groups, SceUID uid) {
++    return std::ranges::any_of(groups, [uid](const auto &group) {
++        return std::ranges::find(group.second, uid) != group.second.end();
++    });
++}
++}
++
+ /**
+  * \return False on failure, true on success
+  */
+ bool load_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
++    if (module_id >= sysmodule_paths.size())
++        return false;
++    {
++        const std::lock_guard lock(emuenv.kernel.mutex);
++        if (emuenv.kernel.loaded_sysmodules.contains(module_id) && !emuenv.kernel.sysmodule_transitions.contains(module_id))
++            return true;
++    }
+     const auto &module_paths = sysmodule_paths[module_id];
++    SysmoduleTransition transition(emuenv.kernel, module_id, module_paths);
++    if (!transition)
++        return false;
++
++    std::vector<SceUID> previously_resident;
++    {
++        const std::lock_guard lock(emuenv.kernel.mutex);
++        if (emuenv.kernel.loaded_sysmodules.contains(module_id))
++            return true;
++        for (const auto &entry : emuenv.kernel.loaded_modules)
++            previously_resident.push_back(entry.first);
++    }
++
+     std::vector<SceUID> loaded_uids;
+-    for (const auto module_filename : module_paths) {
++    std::vector<SceUID> started_here;
++    std::vector<SceUID> created_here;
++    const auto load_dependency = [&](const char *module_filename) {
+         std::string module_path;
+         if (module_id == SCE_SYSMODULE_SMART || module_id == SCE_SYSMODULE_FACE || (module_id == SCE_SYSMODULE_ULT && strcmp(module_filename, "libult") == 0)) {
+             module_path = fmt::format("app0:sce_module/{}.suprx", module_filename);
+@@ -379,9 +445,38 @@ bool load_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
+             } else
+                 return false;
+         }
++        if (std::ranges::find(loaded_uids, loaded_module_uid) != loaded_uids.end())
++            return true;
+         loaded_uids.push_back(loaded_module_uid);
++        {
++            const std::lock_guard lock(emuenv.kernel.mutex);
++            if (has_sysmodule_owner(emuenv.kernel.loaded_sysmodules, loaded_module_uid))
++                return true;
++        }
++        if (std::ranges::find(previously_resident, loaded_module_uid) == previously_resident.end())
++            created_here.push_back(loaded_module_uid);
+         const auto module = lock_and_find(loaded_module_uid, emuenv.kernel.loaded_modules, emuenv.kernel.mutex);
+-        start_module(emuenv, module->info);
++        if (!module || start_module(emuenv, module->info) != SCE_KERNEL_START_SUCCESS)
++            return false;
++        started_here.push_back(loaded_module_uid);
++        return true;
++    };
++
++    for (const auto name : module_paths) {
++        if (load_dependency(name))
++            continue;
++        for (auto it = started_here.rbegin(); it != started_here.rend(); ++it) {
++            const auto module = lock_and_find(*it, emuenv.kernel.loaded_modules, emuenv.kernel.mutex);
++            if (module && stop_module(emuenv, module->info) != SCE_KERNEL_STOP_SUCCESS) {
++                LOG_ERROR("Sysmodule rollback: stop failed for UID {}", *it);
++                return false;
++            }
++        }
++        for (auto it = created_here.rbegin(); it != created_here.rend(); ++it) {
++            if (unload_module(emuenv, *it) < 0)
++                LOG_ERROR("Sysmodule rollback: unlink failed for UID {}", *it);
++        }
++        return false;
+     }
+ 
+     std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+@@ -391,6 +486,11 @@ bool load_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
+ 
+ int unload_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
+     const char *export_name = __FUNCTION__;
++    if (module_id >= sysmodule_paths.size())
++        return RET_ERROR(SCE_SYSMODULE_ERROR_INVALID_VALUE);
++    SysmoduleTransition transition(emuenv.kernel, module_id, sysmodule_paths[module_id]);
++    if (!transition)
++        return RET_ERROR(SCE_SYSMODULE_ERROR_FATAL);
+ 
+     std::vector<SceUID> loaded_uids;
+     {
+@@ -400,6 +500,9 @@ int unload_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
+             return RET_ERROR(SCE_SYSMODULE_ERROR_UNLOADED);
+         loaded_uids = std::move(it->second);
+         emuenv.kernel.loaded_sysmodules.erase(it);
++        std::erase_if(loaded_uids, [&](SceUID uid) {
++            return has_sysmodule_owner(emuenv.kernel.loaded_sysmodules, uid);
++        });
+     }
+ 
+     // unload the modules in the reverse order they were loaded
+@@ -429,6 +532,9 @@ bool load_sys_module_internal_with_arg(EmuEnvState &emuenv, SceSysmoduleInternal
+         return false;
+ 
+     const auto &module_paths = sysmodule_internal_paths.at(module_id);
++    SysmoduleTransition transition(emuenv.kernel, module_id, module_paths);
++    if (!transition)
++        return false;
+ 
+     for (auto module_filename : module_paths) {
+         std::string module_path = fmt::format("vs0:sys/external/{}.suprx", module_filename);
+@@ -438,11 +544,17 @@ bool load_sys_module_internal_with_arg(EmuEnvState &emuenv, SceSysmoduleInternal
+             return false;
+         }
+         const auto module = lock_and_find(loaded_module_uid, emuenv.kernel.loaded_modules, emuenv.kernel.mutex);
++        if (!module)
++            return false;
+         auto ret = start_module(emuenv, module->info, args, argp);
+         if (retcode)
+             *retcode = static_cast<int>(ret);
+     }
+-    emuenv.kernel.loaded_internal_sysmodules.push_back(module_id);
++    {
++        const std::lock_guard lock(emuenv.kernel.mutex);
++        if (std::ranges::find(emuenv.kernel.loaded_internal_sysmodules, module_id) == emuenv.kernel.loaded_internal_sysmodules.end())
++            emuenv.kernel.loaded_internal_sysmodules.push_back(module_id);
++    }
+     return true;
+ }
+ 

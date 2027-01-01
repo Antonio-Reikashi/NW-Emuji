@@ -1,0 +1,48 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/state.h b/vita3k/renderer/include/renderer/vulkan/state.h
+index 33c6145..b9ecb4a 100644
+--- a/vita3k/renderer/include/renderer/vulkan/state.h
++++ b/vita3k/renderer/include/renderer/vulkan/state.h
+@@ -98,6 +98,7 @@ struct VKState : public renderer::State {
+     std::array<FrameObject, MAX_FRAMES_RENDERING> frames;
+     // shared by all the contexts, like the frame objects
+     uint64_t frame_timestamp = 1;
++    uint64_t scene_timestamp = 1;
+     // start at 1 because last_frame_waited is set to 0
+     int current_frame_idx = 1;
+ 
+diff --git a/vita3k/renderer/include/renderer/vulkan/types.h b/vita3k/renderer/include/renderer/vulkan/types.h
+index bd27d44..5dd4683 100644
+--- a/vita3k/renderer/include/renderer/vulkan/types.h
++++ b/vita3k/renderer/include/renderer/vulkan/types.h
+@@ -312,7 +312,7 @@ struct VKContext : public renderer::Context {
+ 
+     MemState &mem;
+ 
+-    uint64_t scene_timestamp = 1;
++    uint64_t &scene_timestamp;
+     // Unlike scene_timestamp, recording splits do not advance the logical GXM scene.
+     uint64_t gxm_scene_id = 0;
+     std::vector<vk::CommandBuffer> cmdbuffers_to_submit = {};
+diff --git a/vita3k/renderer/src/vulkan/creation.cpp b/vita3k/renderer/src/vulkan/creation.cpp
+index b109a3b..6d4764e 100644
+--- a/vita3k/renderer/src/vulkan/creation.cpp
++++ b/vita3k/renderer/src/vulkan/creation.cpp
+@@ -31,6 +31,7 @@ namespace renderer::vulkan {
+ VKContext::VKContext(VKState &state, MemState &mem)
+     : state(state)
+     , mem(mem)
++    , scene_timestamp(state.scene_timestamp)
+     , index_stream_ring_buffer(vk::BufferUsageFlagBits::eIndexBuffer, MiB(64))
+     , vertex_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
+     , fragment_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
+@@ -150,6 +151,10 @@ VKContext::VKContext(VKState &state, MemState &mem)
+ }
+ 
+ VKContext::~VKContext() {
++    {
++        const std::lock_guard<std::mutex> lock(state.queue_mutex);
++        state.device.waitIdle();
++    }
+     for (auto pool : visibility_query_pools)
+         state.device.destroy(pool);
+     visibility_buffers.clear();

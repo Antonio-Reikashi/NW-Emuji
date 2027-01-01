@@ -1,0 +1,61 @@
+diff --git a/vita3k/modules/SceNpManager/SceNpManager.cpp b/vita3k/modules/SceNpManager/SceNpManager.cpp
+index 2602ad2..a62cf41 100644
+--- a/vita3k/modules/SceNpManager/SceNpManager.cpp
++++ b/vita3k/modules/SceNpManager/SceNpManager.cpp
+@@ -73,7 +73,12 @@ EXPORT(int, sceNpCheckCallback) {
+ 
+     const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+     const SceNpServiceState state = emuenv.cfg.current_config.psn_signed_in ? SCE_NP_SERVICE_STATE_SIGNED_IN : SCE_NP_SERVICE_STATE_SIGNED_OUT;
+-    for (auto &[_, np_callback] : emuenv.np.cbs) {
++    const np_callbacks callbacks = emuenv.np.cbs;
++    for (const auto &[id, np_callback] : callbacks) {
++        const auto reported = emuenv.np.reported_states.find(id);
++        if (reported != emuenv.np.reported_states.end() && reported->second == state)
++            continue;
++        emuenv.np.reported_states[id] = state;
+         thread->call_guest(np_callback.pc, { static_cast<uint32_t>(state), 0, np_callback.data });
+     }
+ 
+@@ -193,6 +198,7 @@ EXPORT(int, sceNpUnregisterServiceStateCallback) {
+     TRACY_FUNC(sceNpUnregisterServiceStateCallback);
+     if (emuenv.np.state_cb_id) {
+         emuenv.np.cbs.erase(emuenv.np.state_cb_id);
++        emuenv.np.reported_states.erase(emuenv.np.state_cb_id);
+     }
+     return 0;
+ }
+@@ -297,6 +303,10 @@ std::string restore_np(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes)
+     np.inited = np_inited;
+     np.state_cb_id = state_cb_id;
+     np.cbs = std::move(callbacks);
++    np.reported_states.clear();
++    const SceNpServiceState state = emuenv.cfg.current_config.psn_signed_in ? SCE_NP_SERVICE_STATE_SIGNED_IN : SCE_NP_SERVICE_STATE_SIGNED_OUT;
++    for (const auto &[id, _] : np.cbs)
++        np.reported_states[id] = state;
+     {
+         const std::lock_guard<std::mutex> lock(np.tus_state.access_mutex);
+         np.tus_state.inited = tus_inited;
+diff --git a/vita3k/np/include/np/state.h b/vita3k/np/include/np/state.h
+index efabcb8..02e9cc5 100644
+--- a/vita3k/np/include/np/state.h
++++ b/vita3k/np/include/np/state.h
+@@ -100,6 +100,7 @@ struct NpAuthState {
+ struct NpState {
+     bool inited = false;
+     np_callbacks cbs;
++    std::map<int, SceNpServiceState> reported_states;
+     SceUID state_cb_id;
+ 
+     NpTrophyState trophy_state;
+diff --git a/vita3k/np/src/init.cpp b/vita3k/np/src/init.cpp
+index 5640fca..ff58ab9 100644
+--- a/vita3k/np/src/init.cpp
++++ b/vita3k/np/src/init.cpp
+@@ -41,6 +41,7 @@ bool deinit(NpState &state) {
+         state.tus_state.inited = false;
+     }
+     state.cbs.clear();
++    state.reported_states.clear();
+     state.state_cb_id = 0;
+     state.comm_id = {};
+     state.inited = false;

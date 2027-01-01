@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Source {
+    uint source[];
+};
+
+layout(std430, binding = 1) writeonly buffer Destination {
+    uint destination[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint source_offset;
+    uint source_size;
+    uint old_stride;
+    uint new_stride;
+    uint destination_words;
+    uint row_words;
+};
+
+uint SourceByte(uint index) {
+    if (index >= source_size) {
+        return 0u;
+    }
+    const uint position = source_offset + index;
+    return (source[position >> 2] >> ((position & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    const uint word = gl_GlobalInvocationID.y * row_words + gl_GlobalInvocationID.x;
+    if (word >= destination_words) {
+        return;
+    }
+    const uint byte_index = word * 4u;
+    const uint element = byte_index / new_stride;
+    const uint start = element * old_stride + (byte_index - element * new_stride);
+    uint value = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        value |= SourceByte(start + i) << (i * 8u);
+    }
+    destination[word] = value;
+}

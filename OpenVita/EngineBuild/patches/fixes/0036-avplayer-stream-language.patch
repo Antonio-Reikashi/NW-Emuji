@@ -1,0 +1,118 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 0375cfa19a..3fc3ea6e59 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -17,6 +17,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
+@@ -269,6 +270,10 @@ struct PlayerState {
+     bool video_finished = true;
+     bool audio_enabled = true;
+     bool video_enabled = true;
++    using LanguageCode = std::array<char, 4>;
++    static constexpr LanguageCode undetermined_language{ 'U', 'N', 'D', '\0' };
++    LanguageCode video_language = undetermined_language;
++    LanguageCode audio_language = undetermined_language;
+     int32_t video_stream_id = -1;
+     int32_t audio_stream_id = -1;
+ 
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 7adcc4ea3b..128b0bd854 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -30,6 +30,7 @@ extern "C" {
+ }
+ 
+ #include <algorithm>
++#include <string_view>
+ 
+ bool PlayerState::has_audio_track() const {
+     return audio_context && avcodec_is_open(audio_context);
+@@ -131,6 +132,23 @@ void PlayerState::pop_video() {
+     videos_queue.pop();
+ }
+ 
++static PlayerState::LanguageCode stream_language(const AVStream &stream) {
++    const auto *tag = av_dict_get(stream.metadata, "language", nullptr, 0);
++    if (!tag || !tag->value || std::string_view(tag->value).size() != 3)
++        return PlayerState::undetermined_language;
++    PlayerState::LanguageCode code{};
++    for (size_t i = 0; i < 3; ++i) {
++        const char ch = tag->value[i];
++        if (ch >= 'a' && ch <= 'z')
++            code[i] = static_cast<char>(ch - 'a' + 'A');
++        else if (ch >= 'A' && ch <= 'Z')
++            code[i] = ch;
++        else
++            return PlayerState::undetermined_language;
++    }
++    return code;
++}
++
+ void PlayerState::free_video() {
+     avcodec_free_context(&video_context);
+     sws_freeContext(video_converter);
+@@ -140,6 +158,7 @@ void PlayerState::free_video() {
+     last_video_aspect_ratio = 0.0f;
+     last_timestamp = last_video_timestamp = last_audio_timestamp = 0;
+     audio_stream_id = video_stream_id = -1;
++    video_language = audio_language = undetermined_language;
+     audio_finished = video_finished = true;
+     audio_enabled = video_enabled = true;
+     input_eof = false;
+@@ -195,6 +214,10 @@ void PlayerState::switch_video(Source source) {
+     };
+     video_stream_id = open_track(AVMEDIA_TYPE_VIDEO, video_context);
+     audio_stream_id = open_track(AVMEDIA_TYPE_AUDIO, audio_context);
++    if (video_stream_id >= 0)
++        video_language = stream_language(*format->streams[video_stream_id]);
++    if (audio_stream_id >= 0)
++        audio_language = stream_language(*format->streams[audio_stream_id]);
+     video_finished = !video_context;
+     audio_finished = !audio_context;
+     if (audio_finished && video_finished) {
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index e9cf153d82..c8e29239b8 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -437,7 +437,7 @@ EXPORT(bool, sceAvPlayerGetAudioData, SceUID player_handle, SceAvPlayerFrameInfo
+     frame_info->stream_details.audio.size = player_info->player.last_channels * player_info->player.last_sample_count * sizeof(int16_t);
+     frame_info->data = buffer;
+ 
+-    strcpy(frame_info->stream_details.audio.language, "ENG");
++    std::copy(player_info->player.audio_language.begin(), player_info->player.audio_language.end(), frame_info->stream_details.audio.language);
+     return true;
+ }
+ 
+@@ -462,7 +462,7 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+         stream_info->stream_details.video.width = size.width;
+         stream_info->stream_details.video.height = size.height;
+         stream_info->stream_details.video.aspect_ratio = player.video_display_aspect_ratio(size);
+-        strcpy(stream_info->stream_details.video.language, "ENG");
++        std::copy(player.video_language.begin(), player.video_language.end(), stream_info->stream_details.video.language);
+     } else if (player.has_audio_track() && stream_no == static_cast<uint32_t>(video)) {
+         const auto info = player.audio_info();
+         *stream_info = {};
+@@ -470,7 +470,7 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+         stream_info->stream_details.audio.channels = info.channels;
+         stream_info->stream_details.audio.sample_rate = info.sample_rate;
+         stream_info->stream_details.audio.size = info.bytes_per_frame;
+-        strcpy(stream_info->stream_details.audio.language, "ENG");
++        std::copy(player.audio_language.begin(), player.audio_language.end(), stream_info->stream_details.audio.language);
+     } else {
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     }
+@@ -510,7 +510,7 @@ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo
+     frame_info->stream_details.video.width = size.width;
+     frame_info->stream_details.video.height = size.height;
+     frame_info->stream_details.video.aspect_ratio = player.last_video_aspect_ratio;
+-    strcpy(frame_info->stream_details.video.language, "ENG");
++    std::copy(player.video_language.begin(), player.video_language.end(), frame_info->stream_details.video.language);
+     frame_info->data = buffer;
+     return true;
+ }

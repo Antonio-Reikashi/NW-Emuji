@@ -1,0 +1,145 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index d2b7e9b6f8..6201df4bcb 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -131,6 +131,12 @@
+ #if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP && (!OPENVITA_CPU_OPT_DIRECT_PRECISE || !OPENVITA_CPU_OPT_CHAIN_ENTRY || OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE)
+ #error Self loops extend the chained direct end of the precise path (no per-entry profile)
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
++#define OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE OPENVITA_CPU_OPT_DIRECT_PRECISE
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE && !OPENVITA_CPU_OPT_DIRECT_PRECISE
++#error Exclusive records rely on precise restart (no access log to replay them from)
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK
+ #define OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK (OPENVITA_CPU_OPT_DIRECT_ARM && OPENVITA_CPU_OPT_INLINE_INVALIDATE && OPENVITA_CPU_OPT_CODE_PAGE_INDEX)
+ #endif
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 4ca16a873b..0925707c7d 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -404,6 +404,25 @@ bool DirectBuilder::thumb32(const std::string& f,const std::vector<uint32_t>& a)
+         emit(TH_D_BFI,d,bfc?0:a[0],bfc?1:0,lsb,mask);return true;
+     }
+     if(f=="thumb32_BL_imm"){emit(TH_D_BL,0,0,0,0,(pc+4)|1u);return true;}
++#if OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
++    if(f=="thumb32_LDREX"){if(a[0]==15||a[1]==15)return false;emit(TH_D_LDREX,a[1],a[0],0,2,a[2]<<2);++accesses;return true;}
++    if(f=="thumb32_LDREXB"||f=="thumb32_LDREXH"){if(a[0]==15||a[1]==15)return false;emit(TH_D_LDREX,a[1],a[0],0,f.back()=='B'?0:1,0);++accesses;return true;}
++    if(f=="thumb32_LDREXD"){if(a[0]==15||a[1]==15||a[2]==15||a[1]==a[2])return false;emit(TH_D_LDREXD,a[1],a[0],a[2]);++accesses;return true;}
++    if(f=="thumb32_STREX") {
++        const unsigned n=a[0],t=a[1],d=a[2];if(n==15||t==15||d==15||d==n||d==t)return false;
++        emit(TH_D_STREX,d,n,t,2,a[3]<<2);++accesses;return true;
++    }
++    if(f=="thumb32_STREXB"||f=="thumb32_STREXH") {
++        const unsigned n=a[0],t=a[1],d=a[2];if(n==15||t==15||d==15||d==n||d==t)return false;
++        emit(TH_D_STREX,d,n,t,f.back()=='B'?0:1,0);++accesses;return true;
++    }
++    if(f=="thumb32_STREXD") {
++        const unsigned n=a[0],t=a[1],t2=a[2],d=a[3];if(n==15||t==15||t2==15||d==15||d==n||d==t||d==t2)return false;
++        emit(TH_D_STREXD,d,n,t,t2);++accesses;return true;
++    }
++    if(f=="thumb32_CLREX"){emit(TH_D_CLREX);return true;}
++    if(f=="thumb32_DMB"||f=="thumb32_DSB"){emit(TH_D_FENCE);return true;}
++#endif
+     if(f=="thumb32_BLX_imm"){emit(TH_D_BL,0,0,0,0,(pc+4)|1u);return true;}
+     if(f=="thumb32_B"||f=="thumb32_B_cond")return true;
+     if(f=="thumb32_NOP")return true;
+@@ -674,6 +693,18 @@ bool DirectBuilder::arm(const std::string& f,const std::vector<uint32_t>& a) {
+     if(f=="arm_NOP"||f=="arm_B")return true;
+     if(a[0]==15)return false;
+     if(f=="arm_BL"){emit(TH_D_BL,0,0,0,0,pc+4);return true;}
++#if OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
++    if(f=="arm_LDREX"||f=="arm_LDREXB"||f=="arm_LDREXH") {
++        if(a[1]==15||a[2]==15)return false;
++        emit(TH_D_LDREX,a[2],a[1],0,f=="arm_LDREX"?2:f.back()=='B'?0:1,0);++accesses;return true;
++    }
++    if(f=="arm_STREX"||f=="arm_STREXB"||f=="arm_STREXH") {
++        const unsigned n=a[1],d=a[2],t=a[3];if(n==15||t==15||d==15||d==n||d==t)return false;
++        emit(TH_D_STREX,d,n,t,f=="arm_STREX"?2:f.back()=='B'?0:1,0);++accesses;return true;
++    }
++    if(f=="arm_CLREX"){emit(TH_D_CLREX);return true;}
++    if(f=="arm_DMB"||f=="arm_DSB"){emit(TH_D_FENCE);return true;}
++#endif
+     if(f=="arm_BX"){if(a[1]==15)return false;emit(TH_D_BX,0,0,a[1]);return true;}
+     if(f=="arm_BLX_reg"){if(a[1]==15)return false;emit(TH_D_BLX,0,0,a[1],0,pc+4);return true;}
+ #if OPENVITA_CPU_OPT_DIRECT_NEON25
+@@ -938,7 +969,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+     if(p.guest_code.empty()||Program::hash_ops(p.ops)!=p.guest_ops_hash){reject("no-guest-code");return;}
+     if(loc.EFlag()||loc.SingleStepping()){reject("big-endian/single-step");return;}
+     auto it=loc.IT();
++#if !OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
+     for(const auto& op:p.ops)if(d_exclusive(op.opcode)){reject("exclusive");return;}
++#endif
+     for(const auto& op:p.ops)if(op.opcode==O::A32CallSupervisor||op.opcode==O::A32SetFpscr||op.opcode==O::A32GetFpscr) {
+         reject(std::string("ir-")+IR::GetNameOf(op.opcode));return;
+     }
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index fd75da6ad6..201847707f 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -432,6 +432,39 @@
+         }
+         goto L_D_END;
+     }
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
++    L_D_LDREX:{
++        const uint32_t ad=DR[dop->n]+dop->imm;const unsigned bytes=1u<<dop->x;
++        if(ad&(bytes-1u))throw MemoryFault(ad);
++        uint64_t v;
++        if(external_memory)v=external_memory->read_exclusive(ad,bytes);
++        else{v=read(ad,bytes);reservation=Reservation{ad,bytes,v};}
++        DR[dop->d]=uint32_t(v);DN();
++    }
++    L_D_LDREXD:{
++        const uint32_t ad=DR[dop->n];
++        if(ad&7u)throw MemoryFault(ad);
++        uint64_t v;
++        if(external_memory)v=external_memory->read_exclusive(ad,8);
++        else{v=read(ad,8);reservation=Reservation{ad,8,v};}
++        DR[dop->d]=uint32_t(v);DR[dop->m]=uint32_t(v>>32);DN();
++    }
++#define D_STREX_BODY(ad_,v_,bytes_) { \
++        if((ad_)&((bytes_)-1u))throw MemoryFault(ad_); \
++        bool ok_=false; \
++        if(external_memory){ok_=external_memory->write_exclusive(ad_,v_,bytes_);if(ok_)invalidate(ad_,bytes_);} \
++        else{const auto saved_=reservation;reservation.reset(); \
++            if(saved_&&saved_->address==(ad_)&&saved_->bytes==(bytes_)&&read(ad_,bytes_)==saved_->expected){write(ad_,v_,bytes_);ok_=true;}} \
++        DR[dop->d]=ok_?0u:1u;}
++    L_D_STREX:{const uint32_t ad=DR[dop->n]+dop->imm;const unsigned bytes=1u<<dop->x;
++        const uint64_t v=bytes==4?uint64_t(DR[dop->m]):bytes==2?uint64_t(uint16_t(DR[dop->m])):uint64_t(uint8_t(DR[dop->m]));
++        D_STREX_BODY(ad,v,bytes) DN();}
++    L_D_STREXD:{const uint32_t ad=DR[dop->n];const uint64_t v=uint64_t(DR[dop->m])|(uint64_t(DR[dop->x])<<32);
++        D_STREX_BODY(ad,v,8u) DN();}
++#undef D_STREX_BODY
++    L_D_CLREX:clear_exclusive();DN();
++    L_D_FENCE:std::atomic_thread_fence(std::memory_order_seq_cst);DN();
+ #endif
+     L_D_ISLAND:{
+         const Program& isl=input->direct_islands[dop->imm]->payload;
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index 6d04f35b11..ae3c0c989e 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -30,6 +30,11 @@
+ #else
+ #define TH_DX_SELF
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_EXCLUSIVE
++#define TH_DX_EXCL X(D_LDREX) X(D_LDREXD) X(D_STREX) X(D_STREXD) X(D_CLREX) X(D_FENCE)
++#else
++#define TH_DX_EXCL
++#endif
+ #define TH_DIRECT_HANDLERS \
+     X(D_END) X(D_END_LINK) X(D_SEAM) X(D_SEAM_LINK) X(D_ISLAND) X(D_ISLAND_RET) X(D_MOVT) \
+     TH_DXL(AND) TH_DXL(ORR) TH_DXL(EOR) TH_DXL(BIC) TH_DXL(ORN) TH_DXL(MOV) TH_DXL(MVN) \
+@@ -49,7 +54,7 @@
+     X(D_NFP_ADD) X(D_NFP_SUB) X(D_NFP_MUL) X(D_NFP_MLA) X(D_NFP_MLS) X(D_NFPS_MUL) X(D_NFPS_MLA) X(D_NFPS_MLS) \
+     X(D_VCONST) X(D_VDUPS) X(D_VEXT) X(D_VSRI) X(D_VSLI) X(D_VTRN) X(D_VMOV_DRR) X(D_VMOV_RRD) \
+     X(D_VAND) X(D_VORR) X(D_VEOR) X(D_VBIC) X(D_VORN) X(D_VBSL) X(D_VBIT) X(D_VBIF) \
+-    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF
++    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF TH_DX_EXCL
+ inline uint32_t d_shift(uint32_t v,unsigned type,unsigned amount,uint32_t carry_in,uint32_t& carry_out) {
+     switch(type) {
+     case 0:

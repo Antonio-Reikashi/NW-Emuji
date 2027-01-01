@@ -1,0 +1,1003 @@
+FCmp FpCondToReg
+LoadVec4 LoadVec4
+NWDcExitIfNeq NWG_Load32_Exit
+ShlImm Or
+Store32 AddConst
+Downcount AndConst
+AndConst NWDcSetConst
+OptAddConst ExitToConstIfNeq
+Vec4VfpuMultiDot NWG_FMov_FMov_FMov_FMov
+OptAddConst OptAddConst
+NWDcSetConst ExitToConstIfNeq
+NWDcSetConst ExitToReg
+AddConst Store32
+StoreVec4 StoreVec4
+OptAddConst ExitToConst
+NWDcSetConstx2 ExitToConstIfEq
+AddConst AddConst
+OptAddConst NWJrRa
+ShrImm AndConst
+NWG_FMov_FMov_FMov_FMov Vec4VfpuMultiDot
+NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32
+Mov NWSetConstExit
+NWStoreFloatx2 NWStoreFloatx2
+AddConst NWStore32x2
+Mult MfLo
+Store16 Store16
+Or ShrImm
+ShrImm OptAndConst
+OrConst OrConst
+NWG_OptAddConst_Store32 NWStore32x2
+Mov NWG_Dc_SetConst_Exit
+LoadFloat StoreFloat
+Slt OptAddConst
+ShrImm Or
+NWDcExitIfEq Mov
+NWG_FMov_FMov_FMov_FMov NWG_FMov_FMov_FMov_FMov
+ShrImm ShlImm
+NWMovx2 NWMovx2
+AndConst AndConst
+SetConst ExitToReg
+ShrImm OptOrConst
+Downcount AddConst
+AndConst SetConst
+OptAddConst NWDcExitIfNeq
+ExitToConstIfNeq Mov
+Mov AddConst
+StoreFloat LoadFloat
+Add Add
+NWG_ExitIfNeq_Load32 ExitToConst
+NWDcLoad32 Mov
+NWG_Load32_Load32_Load32_Load32 NWLoad32AddConst
+Load32 AddConst
+OptAddConst Load32
+Downcount ExitToConstIfLeZ
+SetConst SltU
+AddConst Mov
+ShlImm ShlImm
+NWSetConstStore32 NWSetConstStore32
+AndConst NWDcSetConstx2
+ExitToConstIfNeq OptAddConst
+Downcount ShlImm
+OptAddConst NWG_ExitIfNeq_Load32
+NWG_Mov_Store32 NWG_Mov_Store32
+NWG_Dc_Load32_Load32 NWLoad32x2
+Or ShlImm
+Store32 ExitToConst
+NWG_Store32_OptAddConst NWG_OptAddConst_Store32
+Store8 Store8
+Store32 AndConst
+NWLoad32x3 OptAddConst
+Downcount Load16
+Downcount Load8
+NWStore32x3 Store32
+OptAddConst AndConst
+OptAddConst Slt
+Store32 Load16Ext
+Load32 Mov
+ShrImm ShrImm
+Load16Ext Store32
+Store16 OptAddConst
+AndConst NWDcExitIfEq
+AndConst OrConst
+Load32 Store32
+FNeg FNeg
+NWG_Load32_Load32_Load32_Load32 NWLoad32x2
+Downcount SltConst
+ExitToConstIfEq Load8
+Or Or
+OptOrConst NWStore32Load32
+NWLoad32AddConst NWJrRa
+Add Load8
+ExitToConstIfEq NWDcSetConstx2
+NWSetConstExitIfEq Load32
+Load8 ExitToConst
+ShlImm OptAddConst
+NWDcExitIfEq Load32
+Load8 Load8
+NWSetConstx2 NWSetConstExit
+Load32 AndConst
+NWG_Dc_SetConst_ExitIfEq Load32
+NWDcLoad32 OptAddConst
+AddConst NWDcExitIfEq
+SltConst OptAddConst
+Load32 NWDcExitIfNeq
+NWStore32Load32 ShrImm
+Load32 ShlImm
+FAdd FAdd
+Slt Store32
+Mov ShrImm
+Mov NWDcExitIfEq
+NWStore32x3 NWStore32x3
+ShlImm NWMovx2
+And Add
+Downcount ShrImm
+NWG_Dc_Load32_Load32 NWG_Load32_Load32_Load32_Load32
+NWStore32x2 Load32
+ShlImm OrConst
+Store32 NWDcExitIfEq
+NWMovx2 Mov
+NWG_ExitIfNeq_Load32 Load32
+AddConst NWStore32x3
+AndConst ShrImm
+Mov Load32
+ExitToConstIfEq Store32
+NWG_ExitIfEq_Load32 ExitToConst
+NWDcExitIfEq NWG_Load32_Exit
+NWDcExitIfNeq Mov
+NWSetConstx2 NWSetConstExitIfEq
+NWDcLoad32 And
+NWStore32x2 ExitToConstIfNeq
+NWStore32Load32 NWStore32Load32
+FMovFromGPR FCvtSW
+FSub FSub
+NWDcLoad32 NWG_OptAddConst_AndConst_ExitToReg
+Load32 Add
+AndConst ShlImm
+NWLoad32x2 NWG_Store32_OptAddConst
+NWDcMov Mov
+Sub Sub
+NWDcExitIfEq AndConst
+NWG_Dc_OptAddConst_Store32 NWG_Mov_Store32
+NWG_Load32_Load32_Load32_Load32 OptAddConst
+NWLoad32AddConst NWAndConstExitToReg
+ExitToConstIfNeq Sub
+NWDcExitIfNeq Load32
+ExitToConstIfNeq Load8
+Mov OptAddConst
+NWLoad32x2 OptAddConst
+OptAddConst NWStoreFloatx2
+SltU NWDcExitIfEq
+AndConst NWSetConstx2
+StoreFloat OptAddConst
+AddConst OptAndConst
+Downcount NWAndConstExitToReg
+Or OptAddConst
+NWDcSetConstx2 NWSetConstx2
+NWDcMov NWSetConstExit
+NWStoreFloatx2 StoreFloat
+Load16Ext OptAddConst
+ShlImm Sub
+NWDcLoadFloat LoadFloat
+Load32 OptAndConst
+Downcount Store32
+Downcount ExitToConstIfLtZ
+Mov Add
+SltU NWDcExit
+OrConst ShlImm
+SltConst ExitToConstIfEq
+OptOrConst Store32
+NWG_LoadFloat_LoadFloat_LoadFloat NWG_LoadFloat_LoadFloat_LoadFloat
+ShlImm ShrImm
+NWG_Store32_Mov NWG_Store32_Mov
+Load32 NWG_ShlImm_Add_Load32
+NWMovx2 NWDcExitIfEq
+SltU Sub
+OptAndConst Or
+Store32 NWAndConstExitToReg
+NWG_Add_Store32 Slt
+OrConst NWSetConstx2
+Downcount Load16Ext
+ShlImm AndConst
+SetConst Slt
+AndConst AddConst
+NWDcExitIfEq AddConst
+Add OptAddConst
+NWDcLoadFloat FCmp
+NWDcSetConstx2 NWSetConstExit
+SltConst Downcount
+And AddConst
+ExitToConstIfEq OptAddConst
+Sub Add
+AndConst NWDcExitIfNeq
+Store32 NWSetConstExit
+AddConst NWSetConstx2
+OptAddConst ExitToConstIfGtZ
+Store8 OptAddConst
+AndConst Load32
+NWDcExitIfEq NWMovx2
+SltU NWMovx2
+ShlImm ExitToConstIfNeq
+NWDcExitIfEq OptAddConst
+Downcount FMov
+OptAndConst OptAndConst
+Downcount Add
+NWDcLoad32 AddConst
+OptAndConst ExitToConstIfNeq
+AddConst LoadVec4
+AndConst NWG_Dc_SetConst_ExitIfEq
+NWDcOptAddConst ShlImm
+ExitToConstIfLeZ NWDcExitIfNeq
+NWStore32x2 Mov
+Sub SltU
+NWSetConstx2 ExitToConstIfNeq
+NWDcMov NWMovx2
+NWG_ShlImm_Add Load16Ext
+Add ShrImm
+Store32 NWJrRa
+ExitToConstIfNeq AndConst
+NWDcLoad32 ExitToConst
+ExitToConstIfNeq NWDcExitIfEq
+NWLoad32x2 NWG_OptAddConst_AndConst_ExitToReg
+NWG_Dc_OptAddConst_Store32 Load32
+Store16 Load32
+LoadFloat FCmp
+Or Mov
+AndConst Or
+NWG_Dc_Load32_Load32 Mov
+Load16 OptAndConst
+ShlImm AddConst
+NWG_Load32_Load32_Load32_Load32 NWLoad32x3
+Load16Ext NWG_ShlImm_Add
+NWDcOptAddConst SltConst
+NWDcExitIfNeq AndConst
+NWG_SetConst_SetConst_ExitIfEq Mov
+NWG_Mov_Store32 NWStore32x3
+Mov AndConst
+NWStore32x3 NWDcExitIfNeq
+MfLo Add
+AndConst Store32
+NWDcExitIfEq ShlImm
+Downcount Load8Ext
+And Or
+Load32 NWDcExitIfEq
+NWDcExitIfNeq ShrImm
+NWDcLoad32 NWG_ExitIfEq_Load32
+NWDcLoad32 Load8
+ShlImm Load32
+Load16Ext OptFCvtSWFromGPR
+NWDcExitIfEq SltU
+NWSetConstExitIfEq ShlImm
+Load8 Store8
+Or Store32
+Or OptAndConst
+NWStore32x3 NWStore32x2
+Load16Ext Load16Ext
+Mov NWDcSetConstx2
+AndConst Mov
+NWMovx2 ShrImm
+Or SltU
+Sub Or
+Downcount NWStore32x3
+NWLoad32AddConst NWG_Store32_OptAddConst
+Load32 Store16
+OrConst ShrImm
+OrConst AndConst
+Mov SltConst
+Not And
+NWG_Add_Load32 Load32
+OptAndConst ShrImm
+Sub Mult
+Add Mult
+NWDcExitIfNeq Load8
+NWG_ExitIfNeq_Load32 NWLoad32x3
+NWG_Load32_Load32_Load32_Load32 Load32
+Add SltConst
+SltConst Store32
+NWG_ExitIfEq_Load32 NWG_Load32_Load32_Load32_Load32
+NWStore32x2 NWDcExitIfEq
+Mov NWG_OptAddConst_AndConst_ExitToReg
+XorConst ExitToConstIfEq
+SltU XorConst
+NWDcLoad32 SltU
+OptOrConst NWG_Store32_OptAddConst
+FMovToGPR FMovToGPR
+MfLo SarImm
+SarImm Store16
+Load32 NWSetConstx2
+NWSetConstx2 NWG_ExitIfNeq_Load32
+Load8 NWG_ExitIfNeq_Load32
+Store32 OrConst
+OptAddConst Mult
+OptAddConst ShlImm
+NWG_Dc_Load32_Load32 SltU
+SltU NWG_ExitIfNeq_Mov_Exit
+ShrImm Mov
+Store32 ExitToConstIfEq
+Mov ExitToConstIfEq
+NWMovx2 NWG_Dc_SetConst_Exit
+OptAddConst NWG_Add_Store32
+Store32 NWG_SetConst_SetConst_ExitIfEq
+Load8 And
+NWSetConstx2 ExitToReg
+SetConstF FCmp
+AddConst NWSetConstExit
+Load16 OptAddConst
+Mov NWJrRa
+NWDcSetConstx2 ExitToReg
+FTrunc FMovToGPR
+NWDcSetConstx2 ExitToConstIfNeq
+Mov Downcount
+Load8 AndConst
+ExitToConstIfEq ShlImm
+NWDcOptAddConst OptAddConst
+AddConst SltU
+Store32 NWSetConstStore32
+NWG_ExitIfNeq_Load32 NWG_Load32_Load32_Load32_Load32
+SetConst Load32Right
+OptAddConst OptAndConst
+Load8 OptFCvtSWFromGPR
+ExitToConstIfNeq ShrImm
+Load16Ext Load32
+NWG_ShlImm_Add Add
+NWG_Store32_Mov NWG_Mov_Store32
+NWDcLoad32 NWSetConstExitIfEq
+SltU OptAndConst
+OptAddConst Load16Ext
+Downcount OptAndConst
+NWMovx2 NWSetConstExit
+OptAndConst SltU
+NWG_Add_Store32 Load32
+OrConst AddConst
+FpCondToReg SetConst
+NWSetConstx2 NWSetConstx2
+Downcount FCmp
+Mov ShlImm
+OptFCvtSWFromGPR SetConstF
+NWStoreFloatx2 NWG_Dc_SetConst_Exit
+ShrImm OptAddConst
+Or NWG_Dc_SetConst_ExitIfEq
+NWG_Store32_Mov NWStore32x3
+OptAndConst OptOrConst
+ExitToConstIfNeq Load16
+NWG_Dc_Load32_Load32 NWLoad32AddConst
+Load16 OptFCvtSWFromGPR
+NWG_Store32_OptAddConst Store32
+Mov NWG_ShlImm_Add
+Mov NWG_Dc_SetConst_SetConst_Exit
+Downcount ExitToConstIfGtZ
+Load16 Mov
+LoadFloat FAdd
+Load32 NWG_Dc_SetConst_Exit
+NWSetConstx2 NWG_SetConst_SetConst_Exit
+NWG_FMov_FMov FMov
+NWDcOptAddConst Slt
+Add AddConst
+NWG_FMov_FMov_FMov_FMov StoreVec4
+SltUConst Mov
+OptAddConst ExitToConstIfEq
+NWDcOptAddConst ExitToConstIfEq
+NWStore32x2 OptAddConst
+ExitToConstIfLeZ Load32
+NWG_ShlImm_Add ShlImm
+NWDcExitIfNeq AddConst
+NWSetConstStore32 Mov
+NWDcLoad32 NWG_ExitIfNeq_Load32
+Load32 NWG_Add_Store32
+NWSetConstx2 NWSetConstExitIfNeq
+NWDcExitIfNeq OptAddConst
+NWDcExitIfEq NWLoad32AddConst
+Downcount Sub
+NWDcExitIfNeq NWG_Mov_Exit
+Add SltU
+NWLoad32x3 NWStore32x3
+NWSetConstExitIfEq Mov
+AndConst SltUConst
+NWSetConstx2 NWG_SetConst_SetConst_ExitIfEq
+Slt NWG_Dc_SetConst_ExitIfEq
+LoadFloat OptAddConst
+Store32 LoadFloat
+FRound FRound
+Add NWDcExit
+NWG_Dc_SetConst_ExitIfEq ShrImm
+SltU ShlImm
+NWMovx2 ExitToConstIfEq
+Load8 OptAddConst
+Load16Ext FMovFromGPR
+OptAndConst Mov
+AddConst AndConst
+Or AddConst
+FAdd StoreFloat
+FpCondToReg LoadFloat
+FpCondToReg ExitToConstIfEq
+LoadVec4 StoreVec4
+LoadFloat NWG_Load32_Load32_Load32_Load32
+NWG_OptAddConst_Store32 OptAddConst
+Downcount NWStoreFloatx2
+Load8 AddConst
+NWSetConstStore32 Store32
+OptAndConst AndConst
+Not OptAndConst
+ShrImm Add
+SetConstF SetConstF
+OptAndConst ShlImm
+AddConst Add
+StoreFloat NWAndConstExitToReg
+NWG_Load32_Load32_Load32_Load32 NWG_Store32_OptAddConst
+Add Mov
+OptAddConst NWSetConstExit
+Vec2Unpack16To32 Vec2Unpack16To32
+NWDcLoadFloat NWG_LoadFloat_LoadFloat_LoadFloat
+NWDcExitIfEq NWG_Load32_Load32_Load32_Load32
+FCvtSW LoadFloat
+MfLo NWG_ShlImm_Add_LoadFloat
+Load32 Or
+Load32 And
+AddConst NWG_Store32_Mov
+NWLoad32AddConst Store32
+Add AndConst
+SltU Add
+FNeg Vec4Slt
+OptAddConst StoreFloat
+Vec4Init Vec4Blend
+Downcount ExitToPC
+ShlImm SetConst
+FNeg NWG_FMov_FMov
+SetConstF FAdd
+NWLoadFloatx2 OptAddConst
+NWStore32x2 NWDcExitIfNeq
+Add Store16
+OptAddConst SltConst
+NWLoad32AddConst AndConst
+LoadFloat ExitToConst
+ExitToConstIfNeq Or
+NWStore32x3 NWSetConstStore32
+ShlImm NWDcExitIfNeq
+OrConst NWStore32x3
+NWSetConstStore32 NWDcExitIfNeq
+Add NWMovx2
+StoreFloat FMov
+NWG_Store32_OptAddConst OptAddConst
+Downcount Vec4VfpuMultiDot
+NWG_LoadFloat_LoadFloat_LoadFloat OptAddConst
+SetConst Store8
+LoadVec4 NWG_FMov_FMov_FMov_FMov
+Slt NWG_ExitIfEq_Load32
+NWSetConstStore32 AndConst
+LoadFloat OptExitToConstIfEqElse
+OptAndConst Store32
+AndConst SetConst ExitToReg
+ExitToConstIfNeq OptAddConst ExitToConst
+LoadVec4 LoadVec4 LoadVec4 LoadVec4
+AddConst Mov NWSetConstExit
+NWG_Store32_OptAddConst NWG_OptAddConst_Store32 NWStore32x2 ExitToConstIfNeq
+FMul FAdd
+AndConst NWDcSetConst ExitToReg
+NWStore32x3 Store32 NWAndConstExitToReg
+ShrImm Or ShlImm NWMovx2
+ShlImm ExitToConstIfNeq Sub SltU
+ShrImm ShrImm ShlImm Or
+AndConst ShrImm AndConst
+Store32 Load16Ext Store32 Load16Ext
+NWDcLoad32 SltU XorConst ExitToConstIfEq
+LoadFloat FMul
+NWG_Dc_Load32_Load32 SltU NWG_ExitIfNeq_Mov_Exit
+FCmp FpCondToReg ExitToConstIfEq
+NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32 NWLoad32AddConst NWJrRa
+NWG_Store32_Mov NWG_Store32_Mov NWStore32x3
+OptAndConst ExitToConstIfEq
+Slt NWG_ExitIfEq_Load32 ExitToConst
+NWG_Load32_Load32_Load32_Load32 NWLoad32AddConst NWAndConstExitToReg
+NWLoad32x3 NWG_OptAddConst_AndConst_ExitToReg
+ShrImm Mult
+ShlImm ExitToConst
+OptAddConst NWG_Add_Store32 Slt Store32
+NWG_ExitIfNeq_Load32 NWLoad32x3 OptAddConst NWJrRa
+SltConst OptAddConst ExitToConstIfNeq
+AndConst NWSetConstx2 ExitToReg
+NWG_ExitIfNeq_Load32 Load32 NWDcExitIfNeq NWG_Load32_Exit
+NWG_Dc_OptAddConst_Store32 Load32 NWSetConstx2
+NWDcLoad32 Load16
+ShlImm Mov
+AndConst ExitToConstIfEq
+StoreVec4 StoreVec4 StoreVec4 StoreVec4
+NWG_Load32_Load32_Load32_Load32 NWLoad32x2 OptAddConst NWJrRa
+NWDcMov NWMovx2 Mov NWSetConstExit
+NWDcLoad32 Mov NWG_OptAddConst_AndConst_ExitToReg
+MfLo SltU SarImm ExitToConstIfEq
+ExitToConstIfNeq NWDcExitIfNeq
+NWLoad32x2 NWG_Store32_OptAddConst NWG_OptAddConst_Store32 NWStore32x2
+ShrImm AndConst Or ShrImm
+Add SltU Load16
+OrConst OrConst NWSetConstx2 NWSetConstExitIfEq
+Load32 AddConst NWStore32x2 NWDcExitIfEq
+AndConst NWDcSetConstx2 ExitToReg
+Vec4VfpuMultiDot Vec4VfpuMultiDot Vec4VfpuMultiDot Vec4VfpuMultiDot
+Store32 AddConst NWStore32x2 Load32
+Store32 AddConst Store32 NWSetConstExit
+OrConst ShrImm AndConst ShlImm
+AndConst OrConst OrConst ShlImm
+Or OptAddConst AndConst Store32
+OrConst AndConst Load32 ShlImm
+Sub NWG_ShlImm_Add
+Add SltConst Store32 NWG_SetConst_SetConst_ExitIfEq
+ShlImm ShlImm Or
+FCmp FpCondToReg LoadFloat OptExitToConstIfEqElse
+NWMovx2 Store32
+StoreFloat NWSetConstExit
+OptAndConst NWSetConstExitIfEq
+FMul FMul
+NWSetConstStore32 AndConst NWDcSetConst ExitToReg
+FMovFromGPR FCvtSW FCmp FpCondToReg
+Load32 AndConst NWDcSetConst ExitToReg
+AndConst SetPC
+SetConstF FCmp FpCondToReg
+FpCondToReg ExitToConstIfNeq
+NWG_Store32_Mov NWSetConstExit
+ShrImm NWSetConstExitIfEq ShlImm Or
+FCmp FpCondToReg SetConst OptExitToConstIfNeqElse
+NWDcMov NWG_ExitIfEq_Mov
+NWG_Load32_Load32_Load32_Load32 NWLoad32AddConst NWJrRa
+Add Load8 NWG_ExitIfNeq_Load32 ExitToConst
+OptAndConst Store32 OptAndConst ExitToConstIfNeq
+Mov ShrImm Mov ShrImm
+OptAddConst ShlImm OrConst NWStore32x3
+ShlImm NWG_AddConst_Load32
+NWDcOptAddConst SltConst OptAddConst
+And AddConst NWSetConstx2 NWSetConstExit
+Store8 Store8 Store8 Store8
+OptAndConst Store16
+StoreVec4 NWAndConstExitToReg
+StoreFloat LoadFloat StoreFloat LoadFloat
+SetConstF FMul
+AddConst ExitToConstIfEq
+Vec4Sge FNeg FNeg FNeg
+FNeg Vec4Slt Vec4Pack31To8 Vec4Pack31To8
+NWStoreFloatx2 NWAndConstExitToReg
+OptAddConst Add
+OptAddConst Or Mov NWSetConstExitIfNeq
+OptAddConst AndConst SetConst ExitToReg
+ExitToConstIfNeq SltConst
+Sub Sub Or Or
+ExitToConstIfEq NWDcExitIfEq
+NWDcOptAddConst SltUConst
+NWDcSetConstx2 ExitToConstIfEq NWDcSetConstx2 ExitToConstIfEq
+SltU NWDcExitIfEq NWMovx2 NWMovx2
+NWMovx2 NWDcExitIfEq SltU NWDcExit
+ExitToConstIfEq Load16
+ShlImm ShlImm Sub Add
+OptAddConst Slt OptAddConst ExitToConstIfNeq
+NWG_OptAddConst_Store32 NWG_OptAddConst_Store32 NWStore32x2 OptAddConst
+NWDcLoadFloat FCmp FpCondToReg
+OptAndConst Or ShrImm Or
+FMovToGPR LoadVec4 FMovToGPR FMovToGPR
+FRecip ShrImm ShrImm OptAndConst
+SetConst OptExitToConstIfEqElse
+NWG_Dc_Load32_Load32 Load32
+StoreFloat SetConstF StoreFloat NWG_Store32_Mov
+AndConst NWG_LoadFloat_LoadFloat_LoadFloat OptAddConst NWStoreFloatx2
+AndConst AddConst NWSetConstx2 ExitToConstIfNeq
+NWSetConstx2 ExitToConstIfNeq OptAddConst OptAndConst
+OptAndConst And Or Store8
+FMul FMul FMul FMul
+NWG_LoadFloat_LoadFloat_LoadFloat LoadFloat
+Sub SarImm Mov Add
+AddConst ExitToConst
+OptOrConst NWG_OptAddConst_Store32
+Load32 ExitToConstIfEq
+NWDcExitIfEq NWLoad32x3
+Load16Ext NWG_ShlImm_Add Load16Ext
+OptOrConst NWStore32Load32 ShrImm OptOrConst
+NWMovx2 ExitToConstIfEq SltU NWDcExit
+Load32 NWSetConstExitIfNeq
+SltConst NWSetConstx2 NWSetConstExitIfEq Load32
+Load32 NWG_ShlImm_Add_Load32 NWG_OptAddConst_Store32 NWJrRa
+NWDcLoad32 Mov NWG_ShlImm_Add Mov
+NWG_Add_Store32 Load32 NWG_ShlImm_Add_Load32 NWG_Add_Store32
+OrConst ShlImm OrConst
+Load32 OptAndConst ShrImm OptAndConst
+Mov NWG_SetConst_SetConst_Exit
+OptAndConst OptAddConst
+FAdd AndConst SetConst ExitToReg
+ShlImm AddConst LoadFloat SetConstF
+SltConst ExitToConstIfEq SltConst ExitToConst
+NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32 NWLoad32x2
+NWG_Mov_Store32 NWStore32Load32
+Load16 ExitToConst
+Load32 Load16
+OrConst OptAddConst
+NWDcMov ExitToConstIfEq
+NWDcLoad32 ExitToConstIfEq
+Vec4VfpuMultiDot OptAddConst OptAddConst ExitToConstIfGtZ
+FNeg FMov
+NWStore32Load32 Sub Mult MfLo
+NWLoad32x2 Sub Mult MfLo
+Mult MfLo Sub ExitToConstIfGeZ
+Add Mult MfLo Add
+Store32 Load16Ext NWG_ShlImm_Add Load16Ext
+Load32 NWG_Store32_OptAddConst
+NWDcOptAddConst ExitToConstIfEq Load8 NWDcSetConst
+MfLo MfHi
+NWDcSetConstx2 NWG_SetConst_SetConst_Exit
+NWDcLoad32 NWSetConstExit
+FMul FSub
+NWSetConstx2 ExitToConstIfLeZ Load32 Sub
+Slt NWDcSetConstx2 NWG_ExitIfNeq_Load32 Store32
+NWG_Add_Store32 Mov NWLoad32AddConst NWJrRa
+Store32 AddConst OptAndConst NWG_Store32_Mov
+ShrImm OptOrConst NWStore32Load32 ShrImm
+XorConst OptFCvtSWFromGPR
+Mov NWG_ExitIfEq_Mov
+OptAddConst OptAddConst OptAddConst
+And NWG_ExitIfEq_Load32
+NWLoadFloatx2 NWG_OptAddConst_AndConst_ExitToReg
+OptAddConst NWG_OptAddConst_Store32
+ExitToConstIfNeq NWLoadFloatx2
+FpCondToReg Store32
+NWDcLoad32 NWG_AddConst_Load32
+NWDcMov AndConst
+NWG_Dc_OptAddConst_Store32 NWG_Mov_Store32 NWG_Mov_Store32 NWG_Mov_Store32
+NWDcLoad32 NWG_Add_Load32
+NWG_Dc_Load32_Load32 NWG_Load32_Load32_Load32_Load32 Load32
+Add ExitToConstIfEq
+NWDcOptAddConst AndConst
+NWDcMov OptAndConst
+FpCondToReg NWSetConstExitIfEq
+Add Load16Ext
+NWDcSetConstx2 OptExitToConstIfNeqElse
+Load32 ShrImm
+NWG_Store32_OptAddConst NWLoad32AddConst
+NWDcSetConstx2 NWSetConstExitIfNeq
+NWStore32Load32 ShrImm OptOrConst NWStore32Load32
+SetConst Shl
+OptAndConst NWG_Dc_SetConst_ExitIfEq
+ShlImm OptOrConst
+NWG_Dc_OptAddConst_Store32 NWG_Store32_Mov
+AndConst OptAndConst
+NWDcMov Load32
+NWG_Add_Store32 Slt Store32
+Slt Add
+ExitToConstIfEq Sub
+StoreFloat OptAddConst StoreFloat OptAddConst
+Mov NWG_ExitIfEq_Load32
+OptAndConst NWG_SetConst_SetConst_ExitIfEq
+NWDcMov NWG_SetConst_SetConst_Exit
+Store8 SltU
+Mov NWG_ExitIfNeq_Load32
+NWDcMov ExitToConst
+And And
+Sub SltConst
+Load32 OptOrConst
+SetConst Store16
+ShlImm ShlImm Sub
+Store32 NWSetConstExitIfEq
+FSub FSub FSub
+AddConst Store32 AddConst
+FMovToGPR Store32
+NWG_LoadFloat_LoadFloat_LoadFloat NWLoadFloatx2
+NWDcExitIfEq Load8
+NWStoreFloatx2 NWStoreFloatx2 NWStoreFloatx2 NWStoreFloatx2
+OptAddConst NWDcExitIfEq
+AndConst Add
+FMov SetConstF
+ShlImm NWG_ShlImm_Add
+Store32 Load8
+NWSetConstStore32 NWSetConstStore32 NWSetConstStore32 NWSetConstStore32
+Or AndConst
+OptAddConst OptAddConst ExitToConstIfGtZ
+OptAddConst Store16
+NWG_Store32_OptAddConst Load32
+FMul FMul FMul
+NWDcMov AddConst
+LoadFloat FSub
+NWLoad32x2 AddConst
+FMov FNeg
+FSub LoadFloat
+NWDcSetConst NWG_ExitIfNeq_Load32
+NWStore32Load32 NWLoad32x2
+Load32 Load8
+NWDcLoad32 Add
+Shl And
+NWDcOptAddConst Slt OptAddConst
+Mult MfLo SarImm Store16
+MfLo SarImm Store16 OptAddConst
+NWDcMov NWG_Load32_Load32_Load32_Load32
+NWDcLoad32 ExitToConstIfNeq
+Add Load16
+NWG_Mov_Store32 NWG_Mov_Store32 NWG_Mov_Store32 NWG_Mov_Store32
+Load8 Load32
+NWDcLoad32 OptAndConst
+AddConst NWG_Mov_Store32
+AddConst NWMovx2
+NWG_Dc_OptAddConst_Store32 Mov
+SltUConst NWSetConstExitIfEq
+ExitToConstIfEq SltConst
+Mov ExitToConstIfNeq
+StoreFloat NWStore32x3
+Load32 AddConst NWStore32x2
+Or OptOrConst
+OptAddConst ShrImm
+NWLoad32x2 ShlImm
+Or NWStore32Load32
+ShrImm OptOrConst NWStore32Load32
+SltConst NWDcSetConst
+SltConst Add
+Add ExitToConstIfNeq
+OrConst OrConst NWSetConstx2
+ShlImm AndConst OrConst OrConst
+FpCondToReg Load32
+NWG_Store32_OptAddConst NWG_OptAddConst_Store32 NWStore32x2
+AddConst ShlImm
+StoreFloat Store16
+FMul LoadFloat
+LoadFloat StoreFloat LoadFloat StoreFloat
+LoadFloat FCmp FpCondToReg
+Mov NWSetConstx2
+AddConst NWSetConstStore32
+AndConst ExitToConstIfNeq
+NWDcLoad32 AndConst
+StoreFloat Mov
+NWG_ExitIfEq_Load32 Load32
+Store16 SltConst
+SetConst Load32Right SetConst Load32Right
+NWStore32Load32 Load32
+NWSetConstStore32 AddConst
+Slt NWSetConstExitIfEq
+Store32 ShrImm
+NWG_ExitIfEq_Mov NWG_Load32_Load32_Load32_Load32
+Load32 ExitToConstIfNeq
+Store32 NWG_Add_Store32
+NWLoadFloatx2 FMul
+FMovToGPR OptAndConst
+NWLoad32x2 NWG_ShlImm_Add
+SltU Mov
+SetConst OptExitToConstIfNeqElse
+Vec4Pack31To8 FMovToGPR
+NWDcOptAddConst NWMovx2
+OptAndConst NWDcExitIfNeq
+Load32Right Load32Right
+NWStore32Load32 NWStore32Load32 NWStore32Load32 NWStore32Load32
+OptAddConst Store8
+NWG_Dc_OptAddConst_Store32 NWG_Mov_Store32 NWG_Mov_Store32
+Store16 Load16Ext
+NWG_Dc_OptAddConst_Store32 OptAddConst
+XorConst OptAndConst
+Load8Ext Mov
+OptAndConst Load32
+OptAddConst NWG_ExitIfNeq_Load32 NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32
+NWG_AddConst_Load32 NWLoad32x2
+Store8 Load32
+Load16 Load32
+Load32 NWStore32x3
+ExitToConstIfEq Add
+NWG_ShlImm_Add Store32
+Sub ShlImm
+ShlImm Store32
+Load32 NWG_Store32_Mov
+Mult MfLo SltU SarImm
+LoadVec4 LoadVec4 LoadVec4
+NWDcMov OptAddConst
+NWG_Dc_OptAddConst_Store32 NWStore32x3
+NWG_Mov_Store32 Mov
+Slt OptAddConst ExitToConstIfNeq
+Mov Slt
+NWLoad32x2 Sub
+NWDcMov LoadVec4
+AndConst NWG_ExitIfEq_Load32
+NWDcLoadFloat StoreFloat
+FRound FRound FRound FRound
+Vec2Unpack16To32 Vec2Unpack16To32 Vec2Unpack16To32 Vec2Unpack16To32
+FAdd FMul
+NWDcLoadFloat LoadFloat FCmp FpCondToReg
+FAdd LoadFloat
+NWDcOptAddConst Slt OptAddConst ExitToConstIfNeq
+NWStore32x3 NWLoad32x3
+NWLoad32x2 Mov
+ExitToConstIfEq Or
+NWStoreFloatx2 NWStoreFloatx2 NWStoreFloatx2
+Load16 ExitToConstIfEq
+Mov StoreFloat
+Sub SarImm
+NWG_ShlImm_Add_LoadFloat FCmp
+Mov NWG_Dc_SetConst_ExitIfEq
+Mov OptAndConst
+Store32 LoadFloat StoreFloat OptFMovToGPRShr8
+NWDcOptAddConst NWG_ExitIfNeq_Load32
+Load32 NWDcExitIfNeq NWG_Load32_Exit
+ExitToConstIfEq NWDcSetConstx2 ExitToConstIfEq NWDcSetConstx2
+SltU Load16
+NWG_Mov_Store32 NWG_Mov_Store32 NWStore32x3
+OptAndConst ShrImm OptAndConst
+ShlImm Store16
+Store32 NWG_ExitIfNeq_Load32
+Load8 Mov
+NWDcOptAddConst Load32
+FNeg FNeg FNeg Vec4Slt
+Load32 SltConst
+Sub OptAddConst
+Load16Ext Add
+OptAddConst Slt OptAddConst
+Load32 Sub
+Load8 ShlImm
+Load32Right NWStore32x3
+ShlImm OptAddConst Load32
+NWSetConstStore32 NWSetConstStore32 NWSetConstStore32
+NWDcSetConstx2 NWG_ExitIfNeq_Load32
+NWMovx2 Mov NWSetConstExit
+OptAddConst Mov
+LoadFloat StoreFloat OptFMovToGPRShr8 Or
+OptFMovToGPRShr8 Or Store32 LoadFloat
+Or Store32 LoadFloat StoreFloat
+StoreFloat OptFMovToGPRShr8 Or Store32
+NWG_FMov_FMov FNeg
+MfLo SltU
+NWDcSetConstx2 ExitToConstIfEq NWDcSetConstx2
+FMov Mov
+Or ShrImm Or
+NWG_Store32_Mov NWStore32x2
+StoreVec4 StoreVec4 StoreVec4
+Store32 AddConst NWStore32x2
+NWG_Mov_Store32 NWG_Mov_Store32 NWG_Mov_Store32
+FMul FCmp
+SarImm Mov
+Vec4VfpuMultiDot StoreVec4 StoreVec4 StoreVec4
+SltU ExitToConstIfEq
+NWG_Dc_OptAddConst_Store32 AddConst
+OptAddConst NWG_ExitIfNeq_Load32 NWG_Load32_Load32_Load32_Load32
+LoadVec4 Vec4VfpuMultiDot
+NWDcOptAddConst SltConst OptAddConst NWG_ExitIfNeq_Load32
+NWG_Add_Load32 Mov
+ShlImm OptAndConst
+LoadVec4 Vec4VfpuMultiDot Vec4VfpuMultiDot Vec4VfpuMultiDot
+Load8 NWG_ExitIfNeq_Load32 ExitToConst
+OptAddConst SetConst
+Store32 OptAndConst
+Add ShlImm
+NWLoad32x3 OptAddConst NWJrRa
+Mov ShrImm OptAndConst
+Mov NWSetConstExitIfNeq
+ExitToConstIfLtZ NWDcExitIfNeq
+NWG_Dc_Load32_Load32 NWLoad32x3
+FCmp FpCondToReg LoadFloat
+SltConst OptAddConst NWG_ExitIfNeq_Load32
+StoreFloat LoadFloat StoreFloat
+NWSetConstExitIfEq Load32 AddConst
+Store32 OrConst OrConst
+AddConst Store32 AddConst NWStore32x2
+NWStore32x2 AndConst
+ShlImm ShrImm AndConst
+NWG_Dc_OptAddConst_Store32 Store32
+LoadFloat SetConstF
+NWDcLoad32 ShlImm
+NWDcOptAddConst Mov
+And ExitToConstIfNeq
+SetConstF StoreFloat
+Slt NWDcSetConstx2
+OptAndConst OrConst
+NWG_ExitIfNeq_Load32 Store32
+NWG_Load32_Load32_Load32_Load32 NWLoad32x2 OptAddConst
+StoreFloat SetConstF
+NWDcExitIfEq Load16
+NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32 NWLoad32AddConst
+FSub FMul
+NWStore32x3 Mov
+Vec4VfpuMultiDot StoreVec4
+NWDcLoadFloat LoadFloat FCmp
+Store8 Store8 Store8
+SltConst ExitToConst
+Load32 Store32 AddConst Store32
+NWDcLoad32 AddConst Store32
+AddConst NWStore32x2 Load32
+LoadVec4 LoadVec4 LoadVec4 Vec4VfpuMultiDot
+OptAndConst NWG_ExitIfNeq_Load32
+NWLoad32x2 NWG_OptAddConst_Store32
+SltUConst Load32
+NWDcMov NWLoad32x2
+NWDcLoadFloat FCmp FpCondToReg LoadFloat
+NWLoad32x2 OptAddConst NWJrRa
+ShrImm Or OptAndConst And
+ShrImm OptAndConst OptAndConst Or
+OrConst NWSetConstx2 NWSetConstExitIfEq
+ShlImm Or OptAddConst
+AddConst LoadFloat
+Load32 Store32 AddConst
+FNeg FNeg FNeg
+AndConst OrConst OrConst
+ShrImm Load32
+NWG_Mov_Store32 NWG_Mov_Store32 NWG_Mov_Store32 NWStore32x3
+Sub SltU Sub Sub
+ExitToConstIfEq NWDcSetConstx2 ExitToConstIfEq
+AddConst NWStore32x2 NWDcExitIfEq
+NWG_ShlImm_Add Mov
+Store8 StoreFloat
+Store32 AddConst Store32
+Add SltConst Store32
+OrConst NWSetConstx2 NWSetConstExitIfEq Load32
+Store8 OptAndConst
+NWStore32Load32 ShlImm ShlImm Sub
+ShrImm OptAndConst Store32 OptAndConst
+Vec4VfpuMultiDot OptAddConst
+Mov LoadFloat
+LoadFloat StoreFloat LoadFloat
+OptAddConst Or
+ExitToConstIfEq Load8 NWDcSetConst ExitToConstIfNeq
+AndConst OrConst ShrImm
+ShrImm ShrImm OptAndConst OptAndConst
+Vec4VfpuMultiDot Vec4VfpuMultiDot Vec4VfpuMultiDot
+OrConst OrConst OrConst
+Load16 ExitToConstIfNeq
+StoreFloat OptFMovToGPRShr8
+NWDcMov NWSetConstx2
+ExitToConstIfNeq Sub SltU Sub
+Or ShlImm NWMovx2
+Load8 NWDcSetConst
+SltConst NWSetConstx2
+NWSetConstx2 ExitToConstIfLeZ
+NWDcSetConst ExitToConstIfNeq OptAddConst ExitToConst
+Store32 NWSetConstx2
+Mov NWLoad32AddConst
+NWSetConstx2 NWG_ExitIfNeq_Load32 Load32
+ShrImm Mult MfLo
+OptAndConst NWG_Store32_Mov
+SarImm ExitToConstIfEq
+LoadVec4 FMovToGPR
+NWG_Add_Store32 Mov
+OptAndConst And
+ShrImm OptAndConst OptAndConst
+NWG_Store32_Mov AndConst
+NWStore32Load32 Sub
+NWSetConstx2 NWSetConstExitIfEq Load32
+NWG_OptAddConst_Store32 NWG_OptAddConst_Store32
+SltUConst NWG_Store32_Mov
+StoreFloat NWG_Store32_Mov
+AddConst NWDcSetConstx2
+Vec4VfpuMultiDot Vec4VfpuMultiDot
+NWDcOptAddConst ShlImm ExitToConstIfNeq
+Mov ShrImm OptAndConst Store32
+NWG_ShlImm_Add_Load32 NWG_Add_Store32
+Or Store8
+NWStore32Load32 ShrImm OptOrConst
+Load8 NWDcSetConst ExitToConstIfNeq OptAddConst
+ExitToConstIfEq SltU
+NWG_ExitIfEq_Load32 NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32 NWLoad32AddConst
+NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32 NWLoad32x2 OptAddConst
+ShlImm OptAddConst Load32 AndConst
+Sub Slt
+Load32 NWSetConstx2 NWG_ExitIfNeq_Load32
+Add Mult MfLo
+NWStore32Load32 NWStore32Load32 NWStore32Load32
+MfLo Sub
+OptFCvtSWFromGPR FCmp
+NWG_ExitIfNeq_Load32 Load32 NWDcExitIfNeq
+NWG_OptAddConst_Store32 NWStore32x2 ExitToConstIfNeq
+Load16Ext Store32 Load16Ext Store32
+NWStore32x2 Load32 Store32
+OptAddConst NWG_ExitIfNeq_Load32 NWLoad32x3 OptAddConst
+Mult MfLo Add
+MfLo NWLoad32x2
+ShrImm NWSetConstExitIfEq
+FCmp FpCondToReg SetConst
+Slt Store32 NWDcExitIfEq
+SltConst OptAddConst NWG_ExitIfNeq_Load32 NWLoad32x3
+NWStoreFloatx2 StoreFloat SetConstF StoreFloat
+Sub ExitToConstIfGeZ
+Store32 Load16Ext NWStore32Load32 Sub
+Sub NWG_ShlImm_Add ShlImm AddConst
+LoadVec4 FMovToGPR FMovToGPR FRecip
+Vec4Shuffle Vec4Sge
+Vec4Slt Vec4Pack31To8 Vec4Pack31To8 FMovToGPR
+Or ShrImm Or OptAndConst
+FNeg FNeg FNeg FNeg
+Load32 ShlImm Or
+ShrImm ShlImm Or ShrImm
+Store32 Load16Ext Store32
+NWG_Store32_Mov AndConst SetConst ExitToReg
+FAdd AndConst
+Mov Load32 OptAndConst ShrImm
+Load16Ext Store32 Load16Ext
+ShrImm ShlImm Or
+Load16Ext NWStore32Load32
+ShlImm Sub Add AddConst
+ShrImm AndConst Or
+SltU SarImm
+FCvtSW FCmp
+NWDcMov NWMovx2 Mov
+NWG_ExitIfNeq_Load32 NWLoad32x3 OptAddConst
+NWStore32Load32 ShlImm
+MfLo NWLoad32x2 Sub Mult
+Load16Ext Store32 Load16Ext NWG_ShlImm_Add
+MfLo Add Mult MfLo
+Add Mult MfLo Sub
+Load16Ext NWStore32Load32 Sub Mult
+NWLoad32x2 NWG_Store32_OptAddConst NWG_OptAddConst_Store32
+Load32 NWSetConstx2 NWG_ExitIfNeq_Load32 Load32
+NWDcOptAddConst NWMovx2 Store32 NWSetConstx2
+AddConst NWStore32x2 Load32 Store32
+NWDcLoad32 SltU XorConst
+SltU XorConst ExitToConstIfEq
+NWG_Store32_OptAddConst NWG_Store32_OptAddConst
+NWG_OptAddConst_Store32 NWStore32x2 OptAddConst ExitToConstIfNeq
+NWG_ShlImm_Add_Load32 NWG_OptAddConst_Store32
+NWG_Dc_OptAddConst_Store32 Store32 AddConst OptAndConst
+NWG_ExitIfEq_Load32 NWG_Load32_Load32_Load32_Load32 NWG_Load32_Load32_Load32_Load32
+AddConst OptAndConst NWG_Store32_Mov NWG_Mov_Store32

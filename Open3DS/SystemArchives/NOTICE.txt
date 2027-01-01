@@ -1,0 +1,31 @@
+System archives built into the Nintendo 3DS engine (NW3DSEngine)
+
+The engine serves these when a title opens a system archive that is not installed. They are our own works, made
+by the tools named below; nothing in them comes from a console or from another emulator project.
+
+shared_font.romfs (title 0004009B00014002): Emuji Sans
+  cbf_std.bcfnt.lz, a bitmap font of 24x30 cells: JIS X 0208 kanji and kana, the code page 932 extensions, ASCII,
+  Latin-1, Greek, Cyrillic, halfwidth katakana and common symbols, plus button and pictograph symbols in the private
+  use area drawn by the tool. Open3DS/Tools/make_emuji_sans.swift scan-converts the outlines of Noto Sans JP Medium
+  (and Noto Sans JP Bold for the letters on the button symbols), notofonts/noto-cjk SubsetOTF/JP 2.004, unmodified
+  sources in OpenPlayer/Resources/PGFSources. Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font
+  Name 'Source'.
+  Emuji Sans is a Modified Version of Noto Sans JP under the SIL Open Font License 1.1 (Sources/OFL-NotoSansJP.txt).
+  It is named Emuji Sans so that it uses neither the Reserved Font Name nor the Noto trademark. The conversion is
+  Copyright 2026 Antonio Ciccarelli (Nihon-go Wayfinder).
+
+ng_word_list.romfs (title 000400DB00010302): bad-word list
+  One pattern list per language that matches no real name, so that the names players type are accepted.
+  Copyright 2026 Antonio Ciccarelli (Nihon-go Wayfinder), GPL-3.0-or-later.
+
+country_list.romfs (title 0004009B00010402): country and state names
+  Countries of the ISO 3166-1 alpha-2 codes the engine's configuration service knows, with their names in the
+  console's languages from the Unicode Common Locale Data Repository (Sources/country-names.tsv, written by
+  Open3DS/Tools/cldr_country_names.swift; Copyright 2016-2025 Unicode, Inc., Unicode License v3,
+  Sources/LICENSE-Unicode-3.0.txt), and the prefectures of Japan (ISO 3166-2:JP, Sources/states.tsv).
+  Compilation and format conversion Copyright 2026 Antonio Ciccarelli (Nihon-go Wayfinder), GPL-3.0-or-later.
+
+There is no Mii data archive: titles that need it see it as not installed.
+
+Open3DS/Tools/make_system_archives.py rebuilds all three (--check verifies that they reproduce); archives.json
+records their digests and those of the inputs. Open3DS/Tools/build.py writes them into the engine as C headers.

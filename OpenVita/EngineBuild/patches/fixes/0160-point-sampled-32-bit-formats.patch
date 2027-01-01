@@ -1,0 +1,45 @@
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index 8c3420b..2edee3c 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -831,6 +831,19 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         cache_and_bind_sampler(gxm_texture);
+ }
+ 
++static bool is_point_sampled_format(SceGxmTextureBaseFormat format) {
++    switch (format) {
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U32U32:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool is_depth) {
+     uint32_t compact_repr = 0;
+     if (gxm_texture.texture_type() != SCE_GXM_TEXTURE_LINEAR_STRIDED) {
+@@ -852,8 +865,9 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool
+     }
+ 
+     // the depth part only matters if we can't apply linear filtering to it
+-    is_depth &= !support_depth_linear_filtering;
+-    compact_repr |= (static_cast<uint32_t>(is_depth) << 23);
++    const bool no_linear = (is_depth && !support_depth_linear_filtering)
++        || is_point_sampled_format(gxm::get_base_format(gxm::get_format(gxm_texture)));
++    compact_repr |= (static_cast<uint32_t>(no_linear) << 23);
+ 
+     auto it = sampler_lookup.find(compact_repr);
+     if (it != sampler_lookup.end()) {
+@@ -873,7 +887,7 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool
+     sampler_lookup[compact_repr] = info;
+ 
+     info->value = compact_repr;
+-    configure_sampler(info->index, gxm_texture, is_depth);
++    configure_sampler(info->index, gxm_texture, no_linear);
+     last_bound_sampler_index = info->index;
+     return last_bound_sampler_index;
+ }

@@ -1,0 +1,122 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index fbe6de8182..d2b7e9b6f8 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -125,6 +125,12 @@
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG && OPENVITA_CPU_DIRECT_SELFCHECK
+ #error The direct self-check compares against the access log
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
++#define OPENVITA_CPU_OPT_DIRECT_SELF_LOOP (OPENVITA_CPU_OPT_DIRECT_PRECISE && OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE)
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP && (!OPENVITA_CPU_OPT_DIRECT_PRECISE || !OPENVITA_CPU_OPT_CHAIN_ENTRY || OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE)
++#error Self loops extend the chained direct end of the precise path (no per-entry profile)
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK
+ #define OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK (OPENVITA_CPU_OPT_DIRECT_ARM && OPENVITA_CPU_OPT_INLINE_INVALIDATE && OPENVITA_CPU_OPT_CODE_PAGE_INDEX)
+ #endif
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index f1386bccbc..4ca16a873b 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -1074,6 +1074,17 @@ void Engine::build_direct(const PrivateExecutable& input) {
+             h.shape=2;h.cond=tt[0].cond;h.node_a=&tt[1];h.node_b=&tt[2];
+             h.pc_a=tt[1].pc;h.mode_a=tt[1].mode;h.pc_b=tt[2].pc;h.mode_b=tt[2].mode;
+         }
++#if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
++        if(h.shape==2&&!input.native_kernel&&unsigned(p.condition)<16) {
++            const uint32_t own=loc.CPSR().Value();
++            if(h.pc_a==p.start&&h.mode_a==own)h.self_edge=1;
++            else if(h.pc_b==p.start&&h.mode_b==own)h.self_edge=2;
++            if(h.self_edge) {
++                h.self_cond=uint8_t(p.condition);h.self_taken=h.self_edge==1;h.self_pc=p.start;h.self_mode=own;
++                b.ops[at-1].h=table[TH_D_END_SELF];
++            }
++        }
++#endif
+         std::memcpy(static_cast<void*>(&b.ops[at]),&h,sizeof h);
+     }
+ #else
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 871682e789..fd75da6ad6 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -415,6 +415,23 @@
+ #endif
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY
+ #undef D_FAST_ENTER
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
++    L_D_END_SELF:{
++        const DirectEndHeader* eh=reinterpret_cast<const DirectEndHeader*>(dop+1);
++        if(th_condition(eh->cond,DCP)==bool(eh->self_taken)&&private_generation==d_gen0&&D_COND_OK(eh->self_cond)&&
++           chain->count+1<chain->budget&&!supervisor_call&&!stop_requested.load(std::memory_order_relaxed)&&
++           ((uint64_t(eh->self_pc)<<1)|((eh->self_mode>>5)&1u))!=d_stop_key) {
++#if !OPENVITA_CPU_OMIT_PUBLIC_IR_COUNTER
++            executed_ir+=eh->ir_ops;
++#endif
++            DR[15]=eh->self_pc;DCP=(DCP&~A32::LocationDescriptor::CPSR_MODE_MASK)|eh->self_mode;
++            chain->previous=input;++chain->count;
++            dop=input->direct.data();
++            goto *dop->h;
++        }
++        goto L_D_END;
++    }
+ #endif
+     L_D_ISLAND:{
+         const Program& isl=input->direct_islands[dop->imm]->payload;
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index fb85759369..6d04f35b11 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -25,6 +25,11 @@
+ #else
+ #define TH_DX_LIFT
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
++#define TH_DX_SELF X(D_END_SELF)
++#else
++#define TH_DX_SELF
++#endif
+ #define TH_DIRECT_HANDLERS \
+     X(D_END) X(D_END_LINK) X(D_SEAM) X(D_SEAM_LINK) X(D_ISLAND) X(D_ISLAND_RET) X(D_MOVT) \
+     TH_DXL(AND) TH_DXL(ORR) TH_DXL(EOR) TH_DXL(BIC) TH_DXL(ORN) TH_DXL(MOV) TH_DXL(MVN) \
+@@ -44,7 +49,7 @@
+     X(D_NFP_ADD) X(D_NFP_SUB) X(D_NFP_MUL) X(D_NFP_MLA) X(D_NFP_MLS) X(D_NFPS_MUL) X(D_NFPS_MLA) X(D_NFPS_MLS) \
+     X(D_VCONST) X(D_VDUPS) X(D_VEXT) X(D_VSRI) X(D_VSLI) X(D_VTRN) X(D_VMOV_DRR) X(D_VMOV_RRD) \
+     X(D_VAND) X(D_VORR) X(D_VEOR) X(D_VBIC) X(D_VORN) X(D_VBSL) X(D_VBIT) X(D_VBIF) \
+-    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG
++    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF
+ inline uint32_t d_shift(uint32_t v,unsigned type,unsigned amount,uint32_t carry_in,uint32_t& carry_out) {
+     switch(type) {
+     case 0:
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 5532aa4394..ac0ee8544e 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1178,6 +1178,10 @@ struct __attribute__((may_alias)) DirectEndHeader {
+     uint8_t update_upper = 0;
+     uint8_t shape = 0;
+     uint8_t cond = 0;
++    uint8_t self_edge = 0;
++    uint8_t self_cond = 14;
++    uint8_t self_taken = 0;
++    uint32_t self_pc = 0, self_mode = 0;
+ };
+ struct __attribute__((may_alias)) DirectExitSlot {
+     const void* next = nullptr;
+@@ -1305,6 +1309,14 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     const PrivateExecutable* input=chain->input;
+     const Program* pp=&input->payload;
+     const DirectOp* dop=nullptr;
++#if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
++    const uint64_t d_gen0=private_generation;
++#if OPENVITA_CPU_OPT_RUN_BATCH
++    const uint64_t d_stop_key=stop_at?(uint64_t(stop_at->pc)<<1)|uint64_t(stop_at->thumb):~uint64_t(0);
++#else
++    const uint64_t d_stop_key=~uint64_t(0);
++#endif
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+ #define D_LOG_START() do{}while(0)
+ #else

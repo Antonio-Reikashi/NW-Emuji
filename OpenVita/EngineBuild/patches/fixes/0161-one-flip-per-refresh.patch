@@ -1,0 +1,15 @@
+diff --git a/vita3k/modules/SceDisplay/SceDisplay.cpp b/vita3k/modules/SceDisplay/SceDisplay.cpp
+index d678c89..8e277b7 100644
+--- a/vita3k/modules/SceDisplay/SceDisplay.cpp
++++ b/vita3k/modules/SceDisplay/SceDisplay.cpp
+@@ -171,6 +171,10 @@ EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, Sc
+         // we are supposed to swap the displayed buffer in the middle of the frame
+         // which we do not support
+         STUBBED("SCE_DISPLAY_SETBUF_IMMEDIATE is not supported");
++        const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
++        const SceInt32 result = wait_until_vblank(emuenv, *thread, emuenv.display.last_setframe_vblank_count + 1, false);
++        if (result < 0)
++            return result;
+     }
+ 
+     DisplayFrameInfo &info = emuenv.display.sce_frame;

@@ -1,0 +1,564 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 31a49f5..ec91775 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -473,8 +473,11 @@ if(ANDROID)
+ endif()
+ 
+ if(IOS)
+-  message(STATUS "Building for iOS (NW-Emuji framework, no JIT)")
+-  add_definitions(-DIPHONEOS -DNW_NO_JIT)
++  message(STATUS "Building for iOS (NW-Emuji framework)")
++  add_definitions(-DIPHONEOS)
++  if(NOT NW_JIT_POOL)
++    add_definitions(-DNW_NO_JIT)
++  endif()
+   set(USE_UPNP 0)
+   set(ENABLE_NOGUI 0)
+   set(ENABLE_QT 0)
+@@ -489,6 +492,11 @@ if(IOS)
+   SET(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+ endif()
+ 
++if(NW_JIT_POOL)
++  add_definitions(-DNW_JIT_POOL)
++  include_directories(${NW_JIT_POOL})
++endif()
++
+ if(ENABLE_HEADLESS)
+   message(STATUS "Enabling Headless! Disabling GUI.")
+   set(ENABLE_QT 0)
+diff --git a/Source/Core/Common/Arm64Emitter.cpp b/Source/Core/Common/Arm64Emitter.cpp
+index 5404973..efe92b5 100644
+--- a/Source/Core/Common/Arm64Emitter.cpp
++++ b/Source/Core/Common/Arm64Emitter.cpp
+@@ -118,7 +118,7 @@ void ARM64XEmitter::Write32(u32 value)
+     return;
+   }
+ 
+-  std::memcpy(m_code, &value, sizeof(u32));
++  std::memcpy(m_code + Common::g_jit_write_offset, &value, sizeof(u32));
+   m_code += sizeof(u32);
+ }
+ 
+@@ -704,7 +704,7 @@ void ARM64XEmitter::SetJumpTarget(FixupBranch const& branch)
+     inst |= MaskImm14(distance) << 5;
+   }
+ 
+-  std::memcpy(branch.ptr, &inst, sizeof(inst));
++  std::memcpy(branch.ptr + Common::g_jit_write_offset, &inst, sizeof(inst));
+ }
+ 
+ FixupBranch ARM64XEmitter::WriteFixupBranch()
+diff --git a/Source/Core/Common/Arm64Emitter.h b/Source/Core/Common/Arm64Emitter.h
+index d7fcd8a..ae64c37 100644
+--- a/Source/Core/Common/Arm64Emitter.h
++++ b/Source/Core/Common/Arm64Emitter.h
+@@ -1463,6 +1463,7 @@ class ARM64CodeBlock : public Common::CodeBlock<ARM64XEmitter>
+ private:
+   void PoisonMemory() override
+   {
++#ifndef NW_JIT_POOL
+     // If our memory isn't a multiple of u32 then this won't write the last remaining bytes with
+     // anything
+     // Less than optimal, but there would be nothing we could do but throw a runtime warning anyway.
+@@ -1473,6 +1474,7 @@ private:
+     {
+       std::memcpy(region + i, &brk_0, sizeof(u32));
+     }
++#endif
+   }
+ };
+ }  // namespace Arm64Gen
+diff --git a/Source/Core/Common/CodeBlock.h b/Source/Core/Common/CodeBlock.h
+index 8c6291d..857960d 100644
+--- a/Source/Core/Common/CodeBlock.h
++++ b/Source/Core/Common/CodeBlock.h
+@@ -72,7 +72,10 @@ public:
+   void FreeCodeSpace()
+   {
+     ASSERT(!m_is_child);
+-    Common::FreeMemoryPages(region, total_region_size);
++    if constexpr (executable)
++      Common::FreeExecutableMemory(region, total_region_size);
++    else
++      Common::FreeMemoryPages(region, total_region_size);
+     region = nullptr;
+     region_size = 0;
+     total_region_size = 0;
+@@ -91,11 +94,15 @@ public:
+   }
+   void WriteProtect(bool allow_execute)
+   {
++#ifndef NW_JIT_POOL
+     Common::WriteProtectMemory(region, region_size, allow_execute);
++#endif
+   }
+   void UnWriteProtect(bool allow_execute)
+   {
++#ifndef NW_JIT_POOL
+     Common::UnWriteProtectMemory(region, region_size, allow_execute);
++#endif
+   }
+   void ResetCodePtr() { T::SetCodePtr(region, region + region_size); }
+   size_t GetSpaceLeft() const
+diff --git a/Source/Core/Common/MemoryUtil.cpp b/Source/Core/Common/MemoryUtil.cpp
+index 4b65f39..25a5879 100644
+--- a/Source/Core/Common/MemoryUtil.cpp
++++ b/Source/Core/Common/MemoryUtil.cpp
+@@ -7,6 +7,7 @@
+ #include <cstdlib>
+ 
+ #include "Common/CommonFuncs.h"
++#include "Common/CommonTypes.h"
+ #include "Common/Logging/Log.h"
+ #include "Common/MsgHandler.h"
+ 
+@@ -16,7 +17,7 @@
+ #else
+ #include <stdio.h>
+ #include <sys/mman.h>
+-#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT)
++#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT) && !defined(NW_JIT_POOL)
+ #include <pthread.h>
+ #endif
+ #if defined __APPLE__ || defined __FreeBSD__ || defined __OpenBSD__ || defined __NetBSD__
+@@ -28,14 +29,53 @@
+ #endif
+ #endif
+ 
++#ifdef NW_JIT_POOL
++#include <atomic>
++#include <map>
++#include <mutex>
++
++#include "NWJITPoolTable.h"
++#endif
++
+ namespace Common
+ {
++#ifdef NW_JIT_POOL
++std::ptrdiff_t g_jit_write_offset = 0;
++static std::atomic<const NWJITPoolTable*> s_pool{nullptr};
++static std::mutex s_lease_mutex;
++static std::map<void*, NWJITLease> s_leases;
++
++bool UseJITPool(const void* table)
++{
++  const auto* pool = static_cast<const NWJITPoolTable*>(table);
++  if (!pool || pool->size < sizeof(NWJITPoolTable))
++    return false;
++  s_pool = pool;
++  return true;
++}
++
++bool IsJITPoolReady(size_t size)
++{
++  const NWJITPoolTable* pool = s_pool;
++  return pool && pool->state() == NWJITStateActive && pool->freeBytes() >= size;
++}
++#endif
++
+ // This is purposely not a full wrapper for virtualalloc/mmap, but it
+ // provides exactly the primitive operations that Dolphin needs.
+ 
+ void* AllocateExecutableMemory(size_t size)
+ {
+-#ifdef NW_NO_JIT
++#ifdef NW_JIT_POOL
++  const NWJITPoolTable* pool = s_pool;
++  NWJITLease lease{};
++  if (!pool || !pool->lease(size, &lease))
++    return nullptr;
++  std::lock_guard lock(s_lease_mutex);
++  g_jit_write_offset = static_cast<u8*>(lease.rw) - static_cast<u8*>(lease.rx);
++  s_leases[lease.rx] = lease;
++  return lease.rx;
++#elif defined(NW_NO_JIT)
+   PanicAlertFmt("Executable memory requested in a no-JIT build ({} bytes)", size);
+   return nullptr;
+ #else
+@@ -57,6 +97,24 @@ void* AllocateExecutableMemory(size_t size)
+   return ptr;
+ #endif
+ }
++
++bool FreeExecutableMemory(void* ptr, size_t size)
++{
++#ifdef NW_JIT_POOL
++  if (!ptr)
++    return true;
++  std::lock_guard lock(s_lease_mutex);
++  const auto it = s_leases.find(ptr);
++  if (it == s_leases.end())
++    return false;
++  s_pool.load()->release(&it->second);
++  s_leases.erase(it);
++  return true;
++#else
++  return FreeMemoryPages(ptr, size);
++#endif
++}
++
+ // This function is used to provide a counter for the JITPageWrite*Execute*
+ // functions to enable nesting. The static variable is wrapped in a a function
+ // to allow those functions to be called inside of the constructor of a static
+@@ -98,7 +156,7 @@ static int& JITPageWriteNestCounter()
+ // Allows a thread to write to executable memory, but not execute the data.
+ void JITPageWriteEnableExecuteDisable()
+ {
+-#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT)
++#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT) && !defined(NW_JIT_POOL)
+   if (JITPageWriteNestCounter() == 0)
+   {
+     pthread_jit_write_protect_np(0);
+@@ -117,7 +175,7 @@ void JITPageWriteDisableExecuteEnable()
+   if (JITPageWriteNestCounter() < 0)
+     PanicAlertFmt("JITPageWriteNestCounter() underflowed");
+ 
+-#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT)
++#if defined(_M_ARM_64) && defined(__APPLE__) && !defined(NW_NO_JIT) && !defined(NW_JIT_POOL)
+   if (JITPageWriteNestCounter() == 0)
+   {
+     pthread_jit_write_protect_np(1);
+diff --git a/Source/Core/Common/MemoryUtil.h b/Source/Core/Common/MemoryUtil.h
+index 11ee1c4..95f17a1 100644
+--- a/Source/Core/Common/MemoryUtil.h
++++ b/Source/Core/Common/MemoryUtil.h
+@@ -9,6 +9,15 @@
+ namespace Common
+ {
+ void* AllocateExecutableMemory(size_t size);
++bool FreeExecutableMemory(void* ptr, size_t size);
++
++#ifdef NW_JIT_POOL
++extern std::ptrdiff_t g_jit_write_offset;
++bool UseJITPool(const void* table);
++bool IsJITPoolReady(size_t size);
++#else
++constexpr std::ptrdiff_t g_jit_write_offset = 0;
++#endif
+ 
+ // These two functions control the executable/writable state of the W^X memory
+ // allocations. More detailed documentation about them is in the .cpp file.
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index d1a1740..b1d5fd3 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -664,7 +664,7 @@ if(_M_X86_64)
+     PowerPC/Jit64Common/TrampolineCache.h
+     PowerPC/Jit64Common/TrampolineInfo.h
+   )
+-elseif(_M_ARM_64 AND NOT IOS)
++elseif(_M_ARM_64 AND (NOT IOS OR NW_JIT_POOL))
+   target_sources(core PRIVATE
+     PowerPC/JitArm64/Jit.cpp
+     PowerPC/JitArm64/Jit.h
+diff --git a/Source/Core/Core/MemTools.cpp b/Source/Core/Core/MemTools.cpp
+index a7919fb..dae3f9f 100644
+--- a/Source/Core/Core/MemTools.cpp
++++ b/Source/Core/Core/MemTools.cpp
+@@ -253,7 +253,11 @@ void UninstallExceptionHandler()
+ 
+ bool IsExceptionHandlerSupported()
+ {
++#ifdef NW_JIT_POOL
++  return false;
++#else
+   return true;
++#endif
+ }
+ 
+ #elif defined(_POSIX_VERSION) && !defined(_M_GENERIC)
+diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+index 25a5cb5..b6dbf46 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+@@ -41,12 +41,20 @@
+ 
+ using namespace Arm64Gen;
+ 
++#ifdef NW_JIT_POOL
++constexpr size_t NEAR_CODE_SIZE = 1024 * 1024 * 32;
++#else
+ constexpr size_t NEAR_CODE_SIZE = 1024 * 1024 * 64;
++#endif
+ // We use a bigger farcode size for JitArm64 than Jit64, because JitArm64 always emits farcode
+ // for the slow path of each loadstore instruction. Jit64 postpones emitting farcode until the
+ // farcode actually is needed, saving it from having to emit farcode for most instructions.
+ // TODO: Perhaps implement something similar to Jit64. But using more RAM isn't much of a problem.
++#ifdef NW_JIT_POOL
++constexpr size_t FAR_CODE_SIZE = 1024 * 1024 * 32;
++#else
+ constexpr size_t FAR_CODE_SIZE = 1024 * 1024 * 64;
++#endif
+ constexpr size_t TOTAL_CODE_SIZE = NEAR_CODE_SIZE * 2 + FAR_CODE_SIZE * 2;
+ 
+ JitArm64::JitArm64(Core::System& system)
+@@ -71,6 +79,10 @@ bool JitArm64::Init()
+   // AddChildCodeSpace grabs space from the end of the parent region,
+   // so we have to call AddChildCodeSpace in reverse order.
+   AllocCodeSpace(TOTAL_CODE_SIZE);
++#ifdef NW_JIT_POOL
++  if (!region)
++    return false;
++#endif
+   AddChildCodeSpace(&m_far_code_1, FAR_CODE_SIZE);
+   AddChildCodeSpace(&m_near_code_1, NEAR_CODE_SIZE);
+   AddChildCodeSpace(&m_near_code_0, NEAR_CODE_SIZE);
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp b/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
+index d215b80..6b20954 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
+@@ -14,6 +14,7 @@
+ #include "Common/FloatUtils.h"
+ #include "Common/JitRegister.h"
+ #include "Common/MathUtil.h"
++#include "Common/MemoryUtil.h"
+ 
+ #include "Core/Config/MainSettings.h"
+ #include "Core/CoreTiming.h"
+@@ -794,27 +795,31 @@ void JitArm64::GenerateQuantizedLoads()
+ 
+   paired_load_quantized = reinterpret_cast<const u8**>(AlignCode16());
+   ReserveCodeSpace(8 * sizeof(u8*));
+-
+-  paired_load_quantized[0] = loadPairedFloatTwo;
+-  paired_load_quantized[1] = loadPairedIllegal;
+-  paired_load_quantized[2] = loadPairedIllegal;
+-  paired_load_quantized[3] = loadPairedIllegal;
+-  paired_load_quantized[4] = loadPairedU8Two;
+-  paired_load_quantized[5] = loadPairedU16Two;
+-  paired_load_quantized[6] = loadPairedS8Two;
+-  paired_load_quantized[7] = loadPairedS16Two;
++  const u8** const paired_load_quantized_writable = reinterpret_cast<const u8**>(
++      reinterpret_cast<u8*>(paired_load_quantized) + Common::g_jit_write_offset);
++
++  paired_load_quantized_writable[0] = loadPairedFloatTwo;
++  paired_load_quantized_writable[1] = loadPairedIllegal;
++  paired_load_quantized_writable[2] = loadPairedIllegal;
++  paired_load_quantized_writable[3] = loadPairedIllegal;
++  paired_load_quantized_writable[4] = loadPairedU8Two;
++  paired_load_quantized_writable[5] = loadPairedU16Two;
++  paired_load_quantized_writable[6] = loadPairedS8Two;
++  paired_load_quantized_writable[7] = loadPairedS16Two;
+ 
+   single_load_quantized = reinterpret_cast<const u8**>(AlignCode16());
+   ReserveCodeSpace(8 * sizeof(u8*));
+-
+-  single_load_quantized[0] = loadPairedFloatOne;
+-  single_load_quantized[1] = loadPairedIllegal;
+-  single_load_quantized[2] = loadPairedIllegal;
+-  single_load_quantized[3] = loadPairedIllegal;
+-  single_load_quantized[4] = loadPairedU8One;
+-  single_load_quantized[5] = loadPairedU16One;
+-  single_load_quantized[6] = loadPairedS8One;
+-  single_load_quantized[7] = loadPairedS16One;
++  const u8** const single_load_quantized_writable = reinterpret_cast<const u8**>(
++      reinterpret_cast<u8*>(single_load_quantized) + Common::g_jit_write_offset);
++
++  single_load_quantized_writable[0] = loadPairedFloatOne;
++  single_load_quantized_writable[1] = loadPairedIllegal;
++  single_load_quantized_writable[2] = loadPairedIllegal;
++  single_load_quantized_writable[3] = loadPairedIllegal;
++  single_load_quantized_writable[4] = loadPairedU8One;
++  single_load_quantized_writable[5] = loadPairedU16One;
++  single_load_quantized_writable[6] = loadPairedS8One;
++  single_load_quantized_writable[7] = loadPairedS16One;
+ }
+ 
+ void JitArm64::GenerateQuantizedStores()
+@@ -1014,25 +1019,29 @@ void JitArm64::GenerateQuantizedStores()
+ 
+   paired_store_quantized = reinterpret_cast<const u8**>(AlignCode16());
+   ReserveCodeSpace(8 * sizeof(u8*));
+-
+-  paired_store_quantized[0] = storePairedFloat;
+-  paired_store_quantized[1] = storePairedIllegal;
+-  paired_store_quantized[2] = storePairedIllegal;
+-  paired_store_quantized[3] = storePairedIllegal;
+-  paired_store_quantized[4] = storePairedU8;
+-  paired_store_quantized[5] = storePairedU16;
+-  paired_store_quantized[6] = storePairedS8;
+-  paired_store_quantized[7] = storePairedS16;
++  const u8** const paired_store_quantized_writable = reinterpret_cast<const u8**>(
++      reinterpret_cast<u8*>(paired_store_quantized) + Common::g_jit_write_offset);
++
++  paired_store_quantized_writable[0] = storePairedFloat;
++  paired_store_quantized_writable[1] = storePairedIllegal;
++  paired_store_quantized_writable[2] = storePairedIllegal;
++  paired_store_quantized_writable[3] = storePairedIllegal;
++  paired_store_quantized_writable[4] = storePairedU8;
++  paired_store_quantized_writable[5] = storePairedU16;
++  paired_store_quantized_writable[6] = storePairedS8;
++  paired_store_quantized_writable[7] = storePairedS16;
+ 
+   single_store_quantized = reinterpret_cast<const u8**>(AlignCode16());
+   ReserveCodeSpace(8 * sizeof(u8*));
+-
+-  single_store_quantized[0] = storeSingleFloat;
+-  single_store_quantized[1] = storePairedIllegal;
+-  single_store_quantized[2] = storePairedIllegal;
+-  single_store_quantized[3] = storePairedIllegal;
+-  single_store_quantized[4] = storeSingleU8;
+-  single_store_quantized[5] = storeSingleU16;
+-  single_store_quantized[6] = storeSingleS8;
+-  single_store_quantized[7] = storeSingleS16;
++  const u8** const single_store_quantized_writable = reinterpret_cast<const u8**>(
++      reinterpret_cast<u8*>(single_store_quantized) + Common::g_jit_write_offset);
++
++  single_store_quantized_writable[0] = storeSingleFloat;
++  single_store_quantized_writable[1] = storePairedIllegal;
++  single_store_quantized_writable[2] = storePairedIllegal;
++  single_store_quantized_writable[3] = storePairedIllegal;
++  single_store_quantized_writable[4] = storeSingleU8;
++  single_store_quantized_writable[5] = storeSingleU16;
++  single_store_quantized_writable[6] = storeSingleS8;
++  single_store_quantized_writable[7] = storeSingleS16;
+ }
+diff --git a/Source/Core/Core/PowerPC/PowerPC.cpp b/Source/Core/Core/PowerPC/PowerPC.cpp
+index a87d345..8aad3ef 100644
+--- a/Source/Core/Core/PowerPC/PowerPC.cpp
++++ b/Source/Core/Core/PowerPC/PowerPC.cpp
+@@ -12,6 +12,7 @@
+ #include "Common/ChunkFile.h"
+ #include "Common/CommonTypes.h"
+ #include "Common/FPURoundMode.h"
++#include "Common/MemoryUtil.h"
+ #include "Common/FloatUtils.h"
+ #include "Common/Logging/Log.h"
+ 
+@@ -230,6 +231,10 @@ void PowerPCManager::InitializeCPUCore(CPUCore cpu_core)
+                                   used_core == CPUCore::CachedInterpreter);
+ }
+ 
++#ifdef NW_JIT_POOL
++constexpr size_t JIT_POOL_LEAST = 160 * 1024 * 1024;
++#endif
++
+ std::span<const CPUCore> AvailableCPUCores()
+ {
+   static constexpr auto cpu_cores = {
+@@ -247,6 +252,10 @@ std::span<const CPUCore> AvailableCPUCores()
+ 
+ CPUCore DefaultCPUCore()
+ {
++#ifdef NW_JIT_POOL
++  if (!Common::IsJITPoolReady(JIT_POOL_LEAST))
++    return CPUCore::CachedInterpreter;
++#endif
+ #ifdef _M_X86_64
+   return CPUCore::JIT64;
+ #elif defined(_M_ARM_64) && !defined(NW_NO_JIT)
+diff --git a/Source/Core/NWDolphin/CMakeLists.txt b/Source/Core/NWDolphin/CMakeLists.txt
+index 47ad605..750250e 100644
+--- a/Source/Core/NWDolphin/CMakeLists.txt
++++ b/Source/Core/NWDolphin/CMakeLists.txt
+@@ -1,6 +1,13 @@
++set(NW_DOLPHIN_HEADER NWDolphin.h)
++if(NW_JIT_POOL)
++  file(READ NWDolphin.h nw_dolphin_header)
++  string(REPLACE "NWD_API const char* nwd_version(void);" "NWD_API const char* nwd_version(void);\nNWD_API int nwd_use_jit_pool(const void* table);\nNWD_API int nwd_uses_jit(void);" nw_dolphin_header "${nw_dolphin_header}")
++  set(NW_DOLPHIN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/NWDolphin.h")
++  file(WRITE "${NW_DOLPHIN_HEADER}" "${nw_dolphin_header}")
++endif()
+ add_library(DolphinCore SHARED
+   NWDolphin.cpp
+-  NWDolphin.h
++  ${NW_DOLPHIN_HEADER}
+ )
+ target_link_libraries(DolphinCore PRIVATE
+   core
+@@ -29,7 +36,7 @@ set_target_properties(DolphinCore PROPERTIES
+   MACOSX_FRAMEWORK_IDENTIFIER org.nihongowayfinder.emuji.dolphincore
+   MACOSX_FRAMEWORK_SHORT_VERSION_STRING "1.0"
+   MACOSX_FRAMEWORK_BUNDLE_VERSION "1"
+-  PUBLIC_HEADER NWDolphin.h
++  PUBLIC_HEADER ${NW_DOLPHIN_HEADER}
+   OUTPUT_NAME DolphinCore
+ )
+ target_link_options(DolphinCore PRIVATE
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 0839ace..3f5bbf9 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -28,6 +28,7 @@
+ #include "Common/Config/Config.h"
+ #include "Common/FileUtil.h"
+ #include "Common/IniFile.h"
++#include "Common/MemoryUtil.h"
+ #include "Common/NWThreadQoS.h"
+ #include "Common/WindowSystemInfo.h"
+ #include "Core/Boot/Boot.h"
+@@ -268,7 +269,7 @@ void ApplyFixedConfig()
+ {
+   Config::SetBase(Config::MAIN_USE_PANIC_HANDLERS, false);
+   Common::SetEnableAlert(false);
+-  Config::SetCurrent(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
++  Config::SetCurrent(Config::MAIN_CPU_CORE, PowerPC::DefaultCPUCore());
+   Config::SetCurrent(Config::MAIN_FASTMEM, false);
+   Config::SetCurrent(Config::MAIN_FASTMEM_ARENA, false);
+   Config::SetCurrent(Config::MAIN_LARGE_ENTRY_POINTS_MAP, false);
+@@ -357,8 +358,25 @@ int nwd_init(const char* user_dir)
+   return s_initialized ? 1 : 0;
+ }
+ 
++#ifdef NW_JIT_POOL
++extern "C" __attribute__((visibility("default"))) int nwd_use_jit_pool(const void* table)
++{
++  return Common::UseJITPool(table) ? 1 : 0;
++}
++
++extern "C" __attribute__((visibility("default"))) int nwd_uses_jit(void)
++{
++  auto& system = Core::System::GetInstance();
++  return Core::IsRunning(system) &&
++         Config::Get(Config::MAIN_CPU_CORE) == PowerPC::CPUCore::JITARM64;
++}
++#endif
++
+ const char* nwd_version(void)
+ {
++#ifdef NW_JIT_POOL
++  return "Dolphin 32a2b828 + NW sprint (JitArm64, sideload)";
++#endif
+   return "Dolphin 32a2b828 + NW sprint (CachedInterpreter, no JIT)";
+ }
+ 
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+index 6292554..7574b49 100644
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -254,7 +254,7 @@ if(_M_X86_64)
+     VertexLoaderX64.cpp
+     VertexLoaderX64.h
+   )
+-elseif(_M_ARM_64 AND IOS)
++elseif(_M_ARM_64 AND IOS AND NOT NW_JIT_POOL)
+   target_sources(videocommon PRIVATE
+     TextureDecoder_ARM64.cpp
+   )
+diff --git a/Source/Core/VideoCommon/VertexLoaderBase.cpp b/Source/Core/VideoCommon/VertexLoaderBase.cpp
+index 212bc0f..c5bde8b 100644
+--- a/Source/Core/VideoCommon/VertexLoaderBase.cpp
++++ b/Source/Core/VideoCommon/VertexLoaderBase.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "Common/Assert.h"
+ #include "Common/CommonTypes.h"
++#include "Common/MemoryUtil.h"
+ #include "Common/MsgHandler.h"
+ 
+ #include "VideoCommon/VertexLoader.h"
+@@ -247,7 +248,10 @@ std::unique_ptr<VertexLoaderBase> VertexLoaderBase::CreateVertexLoader(const TVt
+ #if defined(_M_X86_64)
+   native_loader = std::make_unique<VertexLoaderX64>(vtx_desc, vtx_attr);
+ #elif defined(_M_ARM_64) && !defined(NW_NO_JIT)
+-  native_loader = std::make_unique<VertexLoaderARM64>(vtx_desc, vtx_attr);
++#ifdef NW_JIT_POOL
++  if (Common::IsJITPoolReady(1024 * 1024))
++#endif
++    native_loader = std::make_unique<VertexLoaderARM64>(vtx_desc, vtx_attr);
+ #endif
+ 
+   // Use the software loader as a fallback

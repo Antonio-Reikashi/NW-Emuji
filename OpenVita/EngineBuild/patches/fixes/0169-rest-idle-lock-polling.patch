@@ -1,0 +1,73 @@
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 8a176c7..1201c18 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -28,11 +28,15 @@
+ #include <util/log.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <bit>
+ #include <cassert>
++#include <chrono>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <span>
++#include <thread>
+ #include <utility>
+ 
+ // The priority a thread created with priority runs at. The default range stands for the game's own.
+@@ -287,6 +291,43 @@ bool ThreadState::finish_run(std::unique_lock<std::mutex> &lock) {
+     return true;
+ }
+ 
++static bool is_unlock_call(uint32_t nid) {
++    return nid == 0x120AFC8C || nid == 0x91FA6614 || nid == 0x1A372EC8;
++}
++
++static void rest_idle_poll(CPUState &cpu, uint32_t nid) {
++    using namespace std::chrono;
++    static const bool off = std::getenv("NWVITA_IDLE_POLL_REST_OFF") != nullptr;
++    struct Round {
++        std::array<uint32_t, 15> regs{};
++        uint32_t nid = 0;
++        uint32_t streak = 0;
++        steady_clock::time_point checked{};
++    };
++    thread_local Round last;
++    if (off)
++        return;
++    bool same = last.nid == nid;
++    for (uint8_t i = 0; i < last.regs.size(); i++) {
++        const uint32_t value = cpu.get_reg(i);
++        same = same && last.regs[i] == value;
++        last.regs[i] = value;
++    }
++    last.nid = nid;
++    if (!same) {
++        last.streak = 0;
++        return;
++    }
++    if (++last.streak % 64 != 0)
++        return;
++    const auto now = steady_clock::now();
++    if (last.streak > 64 && now - last.checked > milliseconds(2))
++        last.streak = 64;
++    if (last.streak >= 1024)
++        std::this_thread::sleep_for(microseconds(50));
++    last.checked = steady_clock::now();
++}
++
+ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &lock, bool from_kernel_call) {
+     // Guest code runs with this CPU as the current CPU state, and a nested call puts the outer one
+     // back when it returns
+@@ -334,6 +375,8 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
+             import_sp = cpu->get_sp();
+             cpu->write_call_result(kernel.call_import(*cpu, exit.value, id));
+             cpu->clear_exclusive();
++            if (is_unlock_call(exit.value))
++                rest_idle_poll(*cpu, exit.value);
+             start_deferred_callback();
+             after_kernel_call = true;
+             break;

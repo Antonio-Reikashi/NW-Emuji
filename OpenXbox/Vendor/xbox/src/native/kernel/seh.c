@@ -1,0 +1,644 @@
+/*
+ * hakuX-lr native core — structured exception handling: RtlRaiseException and
+ * RtlUnwind, as the Xbox kernel runs x86 SEH.
+ *
+ * Handlers are title code, so the kernel's loops over the registration
+ * chain (fs:[0]) run one handler at a time: each is called on the guest
+ * stack with its return address at the SEH-return stub, and the loop goes on
+ * when it returns there. A thread keeps a level per dispatch or unwind in
+ * progress, since handlers raise and unwind in turn (a C++ handler unwinds
+ * from inside the dispatch that found its catch). Around each call the
+ * kernel links a registration of its own, as NT's RtlpExecuteHandler2 does:
+ * an exception raised inside a handler reports the frame being handled
+ * (nested), and an unwind that runs into one in progress takes over where
+ * it was (collided).
+ *
+ * A C++ catch leaves by jumping to its continuation and never returns to
+ * the dispatch: a level whose frame lies below the stack pointer is gone.
+ */
+#include "native/kernel/kernel.h"
+
+#include <stdio.h>
+
+/* EXCEPTION_RECORD */
+#define ER_CODE    0x00
+#define ER_FLAGS   0x04
+#define ER_ADDRESS 0x0C
+#define ER_NPARAMS 0x10
+#define ER_INFO    0x14
+#define ER_SIZE    0x50
+
+#define EXCEPTION_NONCONTINUABLE 0x01u
+#define EXCEPTION_UNWINDING      0x02u
+#define EXCEPTION_EXIT_UNWIND    0x04u
+#define EXCEPTION_STACK_INVALID  0x08u
+#define EXCEPTION_NESTED_CALL    0x10u
+
+enum { CONTINUE_EXECUTION, CONTINUE_SEARCH, NESTED_EXCEPTION, COLLIDED_UNWIND };
+
+/* CONTEXT, the Xbox's: FloatSave is the FXSAVE image plus Cr0NpxState; no
+ * debug registers and no data segment registers. */
+#define CX_FLAGS  0x000
+#define CX_FCW    0x004
+#define CX_MXCSR  0x01C
+#define CX_EDI    0x208
+#define CX_ESI    0x20C
+#define CX_EBX    0x210
+#define CX_EDX    0x214
+#define CX_ECX    0x218
+#define CX_EAX    0x21C
+#define CX_EBP    0x220
+#define CX_EIP    0x224
+#define CX_CS     0x228
+#define CX_EFLAGS 0x22C
+#define CX_ESP    0x230
+#define CX_SS     0x234
+#define CX_SIZE   0x238
+#define CONTEXT_FULL 0x10007u /* control, integer, segments */
+
+#define CHAIN_END     0xFFFFFFFFu
+#define STATUS_UNWIND 0xC0000027u
+#define STATUS_ACCESS_VIOLATION 0xC0000005u
+#define CXX_EXCEPTION 0xE06D7363u /* MSVC's throw */
+
+/* A level's guest frame, from its base up:
+ *   +0   return address, the SEH-return stub (ESP as the handler starts)
+ *   +4   ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext
+ *   +20  DispatcherContext: the frame a nested raise or collided unwind reports
+ *   +24  the kernel's registration around the call: Next, Handler, the frame
+ *        being handled
+ *   +36  CONTEXT; then the EXCEPTION_RECORD of an unwind given none */
+#define LV_DISP 20
+#define LV_REG  24
+#define LV_CTX  36
+#define LV_REC  (LV_CTX + CX_SIZE)
+#define LV_SIZE (LV_REC + ER_SIZE)
+
+static uint32_t rd(NcKernel *k, uint32_t va)
+{
+    return nc_vm_rd32(k->vm, va);
+}
+
+static void wr(NcKernel *k, uint32_t va, uint32_t v)
+{
+    nc_vm_wr32(k->vm, va, v);
+}
+
+static uint32_t chain_head(NcKernel *k)
+{
+    return rd(k, k->kpcr_va); /* NT_TIB.ExceptionList */
+}
+
+static void set_chain_head(NcKernel *k, uint32_t reg)
+{
+    wr(k, k->kpcr_va, reg);
+}
+
+/* The CONTEXT a dispatch or unwind starts from: the caller's registers,
+ * returning to eip with esp. */
+static void capture(NcKernel *k, NcFrame *f, uint32_t ctx, uint32_t eip, uint32_t esp)
+{
+    nc_vm_lend_begin();
+    uint8_t *c = nc_vm_lend(k->vm, ctx, CX_SIZE);
+    memset(c, 0, CX_SIZE);
+    nc_wr32(c + CX_FLAGS, CONTEXT_FULL);
+    nc_wr16(c + CX_FCW, 0x027F);
+    nc_wr32(c + CX_MXCSR, 0x1F80);
+    nc_wr32(c + CX_EDI, nc_frame_gpr(f, NC_EDI));
+    nc_wr32(c + CX_ESI, nc_frame_gpr(f, NC_ESI));
+    nc_wr32(c + CX_EBX, nc_frame_gpr(f, NC_EBX));
+    nc_wr32(c + CX_EDX, nc_frame_gpr(f, NC_EDX));
+    nc_wr32(c + CX_ECX, nc_frame_gpr(f, NC_ECX));
+    nc_wr32(c + CX_EAX, nc_frame_gpr(f, NC_EAX));
+    nc_wr32(c + CX_EBP, nc_frame_gpr(f, NC_EBP));
+    nc_wr32(c + CX_EIP, eip);
+    nc_wr32(c + CX_CS, nc_frame_cs(f));
+    nc_wr32(c + CX_EFLAGS, nc_frame_eflags(f));
+    nc_wr32(c + CX_ESP, esp);
+    nc_wr32(c + CX_SS, 0x10);
+    nc_vm_lend_end();
+}
+
+/* NtContinue: the guest runs on from the CONTEXT's control and integer registers. */
+static void resume(NcKernel *k, NcFrame *f, uint32_t ctx)
+{
+    static const struct {
+        int reg;
+        uint32_t off;
+    } regs[] = {{NC_EDI, CX_EDI}, {NC_ESI, CX_ESI}, {NC_EBX, CX_EBX}, {NC_EDX, CX_EDX},
+                {NC_ECX, CX_ECX}, {NC_EAX, CX_EAX}, {NC_EBP, CX_EBP}, {NC_ESP, CX_ESP}};
+    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        nc_frame_set_gpr(f, regs[i].reg, rd(k, ctx + regs[i].off));
+    }
+    nc_frame_set_eflags(f, rd(k, ctx + CX_EFLAGS));
+    nc_frame_set_eip(f, rd(k, ctx + CX_EIP));
+}
+
+/* What a C++ exception throws: the first catchable type's decorated name. */
+static const char *cxx_type(NcKernel *k, uint32_t rec, char *buf, size_t len)
+{
+    snprintf(buf, len, "?");
+    if (rd(k, rec + ER_CODE) != CXX_EXCEPTION || rd(k, rec + ER_NPARAMS) < 3) {
+        return buf;
+    }
+    const uint32_t info = rd(k, rec + ER_INFO + 8);
+    const uint32_t types = info && nc_vm_phys(k->vm, info) != UINT32_MAX ? rd(k, info + 12) : 0;
+    const uint32_t first = types && nc_vm_phys(k->vm, types) != UINT32_MAX && rd(k, types) ? rd(k, types + 4) : 0;
+    const uint32_t td = first && nc_vm_phys(k->vm, first) != UINT32_MAX ? rd(k, first + 4) : 0;
+    if (td && nc_vm_phys(k->vm, td + 8) != UINT32_MAX) {
+        const char *name = nc_vm_host(k->vm, td + 8);
+        size_t n = 0;
+        while (n + 1 < len && name[n] >= 0x20 && name[n] < 0x7F) {
+            buf[n] = name[n];
+            n++;
+        }
+        buf[n] = 0;
+    }
+    return buf;
+}
+
+/* The object a C++ exception throws: its first words, and the text any of
+ * them points at (error exceptions carry their message). */
+static void log_thrown(NcKernel *k, uint32_t obj)
+{
+    if (!obj || nc_vm_phys(k->vm, obj) == UINT32_MAX || nc_vm_phys(k->vm, obj + 31) == UINT32_MAX) {
+        return;
+    }
+    char line[400];
+    int n = snprintf(line, sizeof(line), "seh:   thrown object %08x:", obj);
+    for (unsigned i = 0; i < 8; i++) {
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %08x", rd(k, obj + 4 * i));
+    }
+    for (unsigned i = 0; i < 8 && n < (int)sizeof(line) - 80; i++) {
+        const uint32_t p = rd(k, obj + 4 * i);
+        if (p < 0x10000 || nc_vm_phys(k->vm, p) == UINT32_MAX || nc_vm_phys(k->vm, p + 63) == UINT32_MAX) {
+            continue;
+        }
+        const char *s = nc_vm_host(k->vm, p);
+        unsigned len = 0;
+        while (len < 64 && s[len] >= 0x20 && s[len] < 0x7F) {
+            len++;
+        }
+        if (len >= 4) {
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " [%u]\"%.*s\"", i, (int)len, s);
+        }
+    }
+    nc_log("hakuX-lr-native", "%s", line);
+}
+
+/* A new level below esp; levels a jump out of a handler left behind go. */
+static NcSeh *push_level(NcKernel *k, NcFrame *f, NcThread *t, uint32_t esp)
+{
+    while (t->nseh && t->seh_levels[t->nseh - 1].base < esp) {
+        t->nseh--;
+    }
+    if (t->nseh == NC_MAX_SEH) {
+        nc_kernel_request_stop(k, f, "seh: exceptions nested too deep");
+        return NULL;
+    }
+    NcSeh *l = &t->seh_levels[t->nseh++];
+    memset(l, 0, sizeof(*l));
+    l->base = (esp - LV_SIZE) & ~15u;
+    l->ctx = l->base + LV_CTX;
+    return l;
+}
+
+/* Bytes at va as hex, as far as they are mapped. */
+static void hex_at(NcKernel *k, uint32_t va, unsigned len, char *out, size_t cap)
+{
+    int n = 0;
+    out[0] = 0;
+    for (unsigned i = 0; i < len && (size_t)n + 4 < cap && nc_vm_phys(k->vm, va + i) != UINT32_MAX; i++) {
+        n += snprintf(out + n, cap - (size_t)n, "%02x", *(const uint8_t *)nc_vm_host(k->vm, va + i));
+    }
+}
+
+/* The faulting context: registers, the code around eip and the stack top,
+ * so a crash report shows what the title was doing. */
+static void log_context(NcKernel *k, uint32_t ctx)
+{
+    const uint32_t eip = rd(k, ctx + CX_EIP), esp = rd(k, ctx + CX_ESP);
+    nc_log("hakuX-lr-native", "seh:   eax=%08x ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x",
+           rd(k, ctx + CX_EAX), rd(k, ctx + CX_EBX), rd(k, ctx + CX_ECX), rd(k, ctx + CX_EDX),
+           rd(k, ctx + CX_ESI), rd(k, ctx + CX_EDI), rd(k, ctx + CX_EBP), esp);
+    char before[100], after[100];
+    hex_at(k, eip - 32, 32, before, sizeof(before));
+    hex_at(k, eip, 16, after, sizeof(after));
+    nc_log("hakuX-lr-native", "seh:   code %08x: %s | %s", eip - 32, before, after);
+    char line[200];
+    int n = 0;
+    for (unsigned i = 0; i < 12 && nc_vm_phys(k->vm, esp + 4 * i + 3) != UINT32_MAX; i++) {
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %08x", rd(k, esp + 4 * i));
+    }
+    line[n] = 0;
+    nc_log("hakuX-lr-native", "seh:   stack:%s", line);
+}
+
+static void unhandled(NcKernel *k, NcFrame *f, NcSeh *l, const char *why)
+{
+    log_context(k, l->ctx);
+    char type[96];
+    const uint32_t code = rd(k, l->rec + ER_CODE);
+    if (code == STATUS_ACCESS_VIOLATION) {
+        snprintf(type, sizeof(type), "%s %08x", rd(k, l->rec + ER_INFO) ? "writing" : "reading",
+                 rd(k, l->rec + ER_INFO + 4));
+    }
+    nc_kernel_request_stop(k, f, "seh: unhandled exception %08x at %08x (%s)%s%s", code, rd(k, l->rec + ER_ADDRESS),
+                           why, code == CXX_EXCEPTION ? ", C++ " : code == STATUS_ACCESS_VIOLATION ? ", " : "",
+                           code == CXX_EXCEPTION ? cxx_type(k, l->rec, type, sizeof(type)) :
+                           code == STATUS_ACCESS_VIOLATION ? type : "");
+}
+
+/* Calls the handler of the level's registration, or ends the level. */
+static void step(NcKernel *k, NcFrame *f, NcThread *t)
+{
+    NcSeh *l = &t->seh_levels[t->nseh - 1];
+    if (l->unwind && (l->reg == l->target || (l->reg == CHAIN_END && !l->target))) {
+        t->nseh--;
+        resume(k, f, l->ctx); /* back from RtlUnwind */
+        return;
+    }
+    if (l->reg == CHAIN_END) {
+        if (l->unwind) {
+            nc_kernel_request_stop(k, f, "seh: unwind to %08x ran off the chain", l->target);
+        } else {
+            unhandled(k, f, l, "no handler took it");
+        }
+        return;
+    }
+    if (l->unwind && l->target && l->target < l->reg) {
+        nc_kernel_request_stop(k, f, "seh: unwind target %08x is below the chain (%08x)", l->target, l->reg);
+        return;
+    }
+    const uint32_t base = rd(k, k->kpcr_va + 4), limit = rd(k, k->kpcr_va + 8);
+    if ((l->reg & 3) || l->reg < limit || l->reg + 8 > base) {
+        wr(k, l->rec + ER_FLAGS, rd(k, l->rec + ER_FLAGS) | EXCEPTION_STACK_INVALID);
+        if (l->unwind) {
+            nc_kernel_request_stop(k, f, "seh: registration %08x outside the stack %08x-%08x", l->reg, limit, base);
+        } else {
+            unhandled(k, f, l, "registration outside the stack");
+        }
+        return;
+    }
+    const uint32_t b = l->base;
+    wr(k, b, k->seh_return_va);
+    wr(k, b + 4, l->rec);
+    wr(k, b + 8, l->reg);
+    wr(k, b + 12, l->ctx);
+    wr(k, b + 16, b + LV_DISP);
+    wr(k, b + LV_DISP, 0);
+    wr(k, b + LV_REG, chain_head(k));
+    wr(k, b + LV_REG + 4, l->unwind ? k->seh_collided_va : k->seh_nested_va);
+    wr(k, b + LV_REG + 8, l->reg);
+    set_chain_head(k, b + LV_REG);
+    nc_frame_set_gpr(f, NC_ESP, b);
+    nc_frame_set_eip(f, rd(k, l->reg + 4));
+}
+
+/* Dispatches the level's record from a raise export's caller (stdcall, one
+ * argument): first chance, the context its return. */
+static void raise_from_caller(NcKernel *k, NcFrame *f, NcThread *t, NcSeh *l)
+{
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP), ret = rd(k, esp);
+    capture(k, f, l->ctx, ret, esp + 8);
+    wr(k, l->rec + ER_ADDRESS, ret);
+    l->reg = chain_head(k);
+    k->redirected = true;
+    static unsigned s_logged;
+    if (s_logged++ < 32) {
+        char type[96];
+        char calls[96];
+        nc_kernel_frame_chain(k, f, calls, sizeof(calls));
+        nc_log("hakuX-lr-native", "seh: t%u raises %08x at %08x%s%s | frames%s", t->id, rd(k, l->rec + ER_CODE), ret,
+               rd(k, l->rec + ER_CODE) == CXX_EXCEPTION ? ", C++ " : "",
+               rd(k, l->rec + ER_CODE) == CXX_EXCEPTION ? cxx_type(k, l->rec, type, sizeof(type)) : "", calls);
+        if (rd(k, l->rec + ER_CODE) == CXX_EXCEPTION) {
+            log_thrown(k, rd(k, l->rec + ER_INFO + 4));
+        }
+    }
+    step(k, f, t);
+}
+
+/* RtlRaiseException(ExceptionRecord), and ExRaiseException: first-chance
+ * dispatch from the caller. */
+static uint64_t RtlRaiseException(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    NcThread *t = k->current;
+    NcSeh *l = t ? push_level(k, f, t, nc_frame_gpr(f, NC_ESP)) : NULL;
+    if (l) {
+        l->rec = a[0];
+        raise_from_caller(k, f, t, l);
+    }
+    return 0;
+}
+
+/* RtlRaiseStatus(Status), and ExRaiseStatus: raises {Status, noncontinuable}
+ * from the caller. */
+static uint64_t RtlRaiseStatus(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    NcThread *t = k->current;
+    NcSeh *l = t ? push_level(k, f, t, nc_frame_gpr(f, NC_ESP)) : NULL;
+    if (l) {
+        l->rec = l->base + LV_REC;
+        nc_vm_fill(k->vm, l->rec, 0, ER_SIZE);
+        wr(k, l->rec + ER_CODE, a[0]);
+        wr(k, l->rec + ER_FLAGS, EXCEPTION_NONCONTINUABLE);
+        raise_from_caller(k, f, t, l);
+    }
+    return 0;
+}
+
+/* Called when a guest memory access faults in translated code; f holds the
+ * guest state at the faulting instruction. When the Xbox kernel's page-fault
+ * handler can't satisfy an access, it raises STATUS_ACCESS_VIOLATION and lets
+ * the thread's SEH handlers deal with it. This does the same.
+ * ExceptionInformation[0] is 1 for a write and 0 for a read, and [1] is the
+ * address.
+ *
+ * Some titles' file streams depend on this: they only reserve their buffers,
+ * and their exception handler commits and fills each page the first time the
+ * game reads it.
+ *
+ * Returns false if there is no current thread, the thread has no SEH
+ * handler, there is no mapped stack below ESP to run the dispatch on, or the
+ * dispatch can't be set up. The caller then reports the fault as a crash. */
+bool nc_seh_access_violation(NcKernel *k, NcFrame *f, uint32_t va, bool write)
+{
+    NcThread *t = k->current;
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP), eip = nc_frame_eip(f);
+    const uint32_t lo = (esp - LV_SIZE) & ~15u;
+    if (!t || chain_head(k) == CHAIN_END || nc_vm_phys(k->vm, lo) == UINT32_MAX ||
+        nc_vm_phys(k->vm, esp - 1) == UINT32_MAX) {
+        return false;
+    }
+    NcSeh *l = push_level(k, f, t, esp);
+    if (!l) {
+        return false;
+    }
+    /* Under FEX this runs in the SIGSEGV handler, where a store to a
+     * write-tracked page kills the process. Open the level's frame and the
+     * chain head for writing first. */
+    nc_vm_will_write(l->base, LV_SIZE);
+    nc_vm_will_write(k->kpcr_va, 4);
+    l->rec = l->base + LV_REC;
+    nc_vm_lend_begin();
+    uint8_t *r = nc_vm_lend(k->vm, l->rec, ER_SIZE);
+    memset(r, 0, ER_SIZE);
+    nc_wr32(r + ER_CODE, STATUS_ACCESS_VIOLATION);
+    nc_wr32(r + ER_ADDRESS, eip);
+    nc_wr32(r + ER_NPARAMS, 2);
+    nc_wr32(r + ER_INFO, write ? 1u : 0u);
+    nc_wr32(r + ER_INFO + 4, va);
+    nc_vm_lend_end();
+    capture(k, f, l->ctx, eip, esp);
+    l->reg = chain_head(k);
+    static unsigned s_logged;
+    if (s_logged++ < 32) {
+        nc_log("hakuX-lr-native", "seh: t%u access violation at %08x, %s %08x: to the title's handlers", t->id, eip,
+               write ? "writing" : "reading", va);
+    }
+    /* a chain step() refuses at once (a registration outside the stack):
+     * the fault's own report, with the registers */
+    const bool stopping = k->stop;
+    step(k, f, t);
+    return stopping || !k->stop;
+}
+
+/* RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): calls the
+ * handlers above TargetFrame to unwind and unlinks them, then returns. */
+static uint64_t RtlUnwind(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    NcThread *t = k->current;
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
+    NcSeh *l = t ? push_level(k, f, t, esp) : NULL;
+    if (!l) {
+        return 0;
+    }
+    l->unwind = true;
+    l->target = a[0];
+    capture(k, f, l->ctx, rd(k, esp), esp + 4 + 16);
+    wr(k, l->ctx + CX_EAX, a[3]);
+    l->rec = a[2];
+    if (!l->rec) {
+        l->rec = l->base + LV_REC;
+        nc_vm_fill(k->vm, l->rec, 0, ER_SIZE);
+        wr(k, l->rec + ER_CODE, STATUS_UNWIND);
+        wr(k, l->rec + ER_ADDRESS, rd(k, esp));
+    }
+    wr(k, l->rec + ER_FLAGS,
+       rd(k, l->rec + ER_FLAGS) | EXCEPTION_UNWINDING | (a[0] ? 0 : EXCEPTION_EXIT_UNWIND));
+    l->reg = chain_head(k);
+    k->redirected = true;
+    step(k, f, t);
+    return 0;
+}
+
+/* A handler returned to the SEH-return stub with its disposition in EAX. */
+static void handler_returned(NcKernel *k, NcFrame *f)
+{
+    NcThread *t = k->current;
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
+    while (t && t->nseh && t->seh_levels[t->nseh - 1].base + 4 < esp) {
+        t->nseh--;
+    }
+    if (!t || !t->nseh || t->seh_levels[t->nseh - 1].base + 4 != esp) {
+        nc_kernel_request_stop(k, f, "seh: a handler returned with no dispatch of its own (esp %08x)", esp);
+        return;
+    }
+    NcSeh *l = &t->seh_levels[t->nseh - 1];
+    set_chain_head(k, rd(k, l->base + LV_REG)); /* the kernel's registration goes */
+    const uint32_t disp = nc_frame_gpr(f, NC_EAX), reported = rd(k, l->base + LV_DISP);
+    uint32_t flags = rd(k, l->rec + ER_FLAGS);
+    if (!l->unwind) {
+        if (l->nested == l->reg) {
+            flags &= ~EXCEPTION_NESTED_CALL;
+            l->nested = 0;
+        }
+        switch (disp) {
+        case CONTINUE_EXECUTION:
+            wr(k, l->rec + ER_FLAGS, flags);
+            if (flags & EXCEPTION_NONCONTINUABLE) {
+                unhandled(k, f, l, "a handler continued it, but it is noncontinuable");
+                return;
+            }
+            t->nseh--;
+            resume(k, f, l->ctx);
+            return;
+        case CONTINUE_SEARCH:
+            break;
+        case NESTED_EXCEPTION:
+            flags |= EXCEPTION_NESTED_CALL;
+            if (reported > l->nested) {
+                l->nested = reported;
+            }
+            break;
+        default:
+            nc_kernel_request_stop(k, f, "seh: handler at %08x returned disposition %u", rd(k, l->reg + 4), disp);
+            return;
+        }
+        wr(k, l->rec + ER_FLAGS, flags);
+        l->reg = rd(k, l->reg);
+    } else {
+        if (disp == COLLIDED_UNWIND) {
+            l->reg = reported;
+        } else if (disp != CONTINUE_SEARCH) {
+            nc_kernel_request_stop(k, f, "seh: unwind handler at %08x returned disposition %u", rd(k, l->reg + 4),
+                                   disp);
+            return;
+        }
+        l->reg = rd(k, l->reg);
+        set_chain_head(k, l->reg); /* the frame unwound is unlinked */
+    }
+    step(k, f, t);
+}
+
+/* The kernel's own registrations' handlers (cdecl: ExceptionRecord,
+ * EstablisherFrame, ContextRecord, DispatcherContext): during a dispatch, a
+ * raise from inside a handler is nested; during an unwind, another unwind
+ * reaching it has collided. Either reports the frame being handled. */
+static void own_handler(NcKernel *k, NcFrame *f, bool unwind)
+{
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
+    const uint32_t rec = rd(k, esp + 4), frame = rd(k, esp + 8), dctx = rd(k, esp + 16);
+    const bool unwinding = rd(k, rec + ER_FLAGS) & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND);
+    uint32_t r = CONTINUE_SEARCH;
+    if (unwinding == unwind) {
+        wr(k, dctx, rd(k, frame + 8));
+        r = unwind ? COLLIDED_UNWIND : NESTED_EXCEPTION;
+    }
+    nc_frame_set_gpr(f, NC_EAX, r);
+    nc_frame_set_gpr(f, NC_ESP, esp + 4);
+    nc_frame_set_eip(f, rd(k, esp));
+}
+
+/* ------------------------------------------------- contexts, stack walks */
+
+static bool mapped(NcKernel *k, uint32_t va)
+{
+    return nc_vm_phys(k->vm, va) != UINT32_MAX && nc_vm_phys(k->vm, va + 7) != UINT32_MAX;
+}
+
+/* RtlCaptureContext(ContextRecord): the caller's registers as its own return
+ * will leave them, from its EBP frame: Eip and Ebp the frame's saved ones,
+ * Esp above them. ContextFlags and the float area stay as they are. */
+static uint64_t RtlCaptureContext(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint32_t c = a[0], esp = nc_frame_gpr(f, NC_ESP);
+    uint32_t bp = nc_frame_gpr(f, NC_EBP), eip = rd(k, esp), sp = esp + 8;
+    if (mapped(k, bp)) {
+        eip = rd(k, bp + 4);
+        sp = bp + 8;
+        bp = rd(k, bp);
+    }
+    wr(k, c + CX_EDI, nc_frame_gpr(f, NC_EDI));
+    wr(k, c + CX_ESI, nc_frame_gpr(f, NC_ESI));
+    wr(k, c + CX_EBX, nc_frame_gpr(f, NC_EBX));
+    wr(k, c + CX_EDX, nc_frame_gpr(f, NC_EDX));
+    wr(k, c + CX_ECX, nc_frame_gpr(f, NC_ECX));
+    wr(k, c + CX_EAX, nc_frame_gpr(f, NC_EAX));
+    wr(k, c + CX_EBP, bp);
+    wr(k, c + CX_EIP, eip);
+    wr(k, c + CX_CS, nc_frame_cs(f));
+    wr(k, c + CX_EFLAGS, nc_frame_eflags(f));
+    wr(k, c + CX_ESP, sp);
+    wr(k, c + CX_SS, 0x10);
+    return 0;
+}
+
+/* The return addresses up the stack from a kernel call into pcs (at most
+ * max): the call's own, then each EBP frame's while the frames stay inside
+ * the thread's stack (the TIB's limits) and go up. Returns how many. */
+static unsigned walk_frames(NcKernel *k, NcFrame *f, uint32_t *pcs, unsigned max)
+{
+    const uint32_t base = rd(k, k->kpcr_va + 4), limit = rd(k, k->kpcr_va + 8);
+    unsigned n = 0;
+    if (max) {
+        pcs[n++] = rd(k, nc_frame_gpr(f, NC_ESP));
+    }
+    uint32_t bp = nc_frame_gpr(f, NC_EBP);
+    while (n < max && bp >= limit && bp < base && base - bp >= 8 && !(bp & 3) && mapped(k, bp)) {
+        const uint32_t up = rd(k, bp), eip = rd(k, bp + 4);
+        if (eip < 0x10000 || (eip >= limit && eip < base)) {
+            break;
+        }
+        pcs[n++] = eip;
+        if (up <= bp) {
+            break;
+        }
+        bp = up;
+    }
+    return n;
+}
+
+#define WALK_MAX 128u
+
+/* RtlWalkFrameChain(Callers, Count, Flags) -> how many of Callers it filled
+ * (at most WALK_MAX), the return address into the caller first */
+static uint64_t RtlWalkFrameChain(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    uint32_t pcs[WALK_MAX];
+    const unsigned n = walk_frames(k, f, pcs, a[1] < WALK_MAX ? a[1] : WALK_MAX);
+    for (unsigned i = 0; i < n; i++) {
+        wr(k, a[0] + 4 * i, pcs[i]);
+    }
+    return n;
+}
+
+/* RtlCaptureStackBackTrace(FramesToSkip, FramesToCapture, BackTrace, BackTraceHash)
+ * -> frames captured, the return address into the caller being frame 0; the
+ * hash is their sum. None when FramesToSkip + FramesToCapture reach 127. */
+static uint64_t RtlCaptureStackBackTrace(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint64_t skip = a[0], want = a[1];
+    if (skip + want >= WALK_MAX - 1) {
+        return 0;
+    }
+    uint32_t pcs[WALK_MAX];
+    const unsigned n = walk_frames(k, f, pcs, (unsigned)(skip + want));
+    uint32_t i = 0, hash = 0;
+    for (; i < want && skip + i < n; i++) {
+        wr(k, a[2] + 4 * i, pcs[skip + i]);
+        hash += pcs[skip + i];
+    }
+    if (n > skip && a[3]) {
+        wr(k, a[3], hash);
+    }
+    return i;
+}
+
+/* RtlGetCallersAddress(CallersAddress, CallersCaller): the return addresses of
+ * the function that called it and of that one's caller, NULL past the stack */
+static uint64_t RtlGetCallersAddress(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    uint32_t pcs[3];
+    const unsigned n = walk_frames(k, f, pcs, 3);
+    if (a[0]) {
+        wr(k, a[0], n > 1 ? pcs[1] : 0);
+    }
+    if (a[1]) {
+        wr(k, a[1], n > 2 ? pcs[2] : 0);
+    }
+    return 0;
+}
+
+void nc_seh_stub(NcKernel *k, NcFrame *f, unsigned ordinal)
+{
+    if (ordinal == NC_KORDINAL_SEH_RETURN) {
+        handler_returned(k, f);
+    } else {
+        own_handler(k, f, ordinal == NC_KORDINAL_SEH_COLLIDED);
+    }
+}
+
+void nc_seh_register(NcKernel *k)
+{
+    nc_kernel_impl(k, "RtlRaiseException", RtlRaiseException);
+    nc_kernel_impl(k, "ExRaiseException", RtlRaiseException);
+    nc_kernel_impl(k, "RtlRaiseStatus", RtlRaiseStatus);
+    nc_kernel_impl(k, "ExRaiseStatus", RtlRaiseStatus);
+    nc_kernel_impl(k, "RtlUnwind", RtlUnwind);
+    nc_kernel_impl(k, "RtlCaptureContext", RtlCaptureContext);
+    nc_kernel_impl(k, "RtlWalkFrameChain", RtlWalkFrameChain);
+    nc_kernel_impl(k, "RtlCaptureStackBackTrace", RtlCaptureStackBackTrace);
+    nc_kernel_impl(k, "RtlGetCallersAddress", RtlGetCallersAddress);
+}

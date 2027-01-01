@@ -1,0 +1,55 @@
+diff --git a/vita3k/io/include/io/io.h b/vita3k/io/include/io/io.h
+index 3af89781f6..1f072e4e10 100644
+--- a/vita3k/io/include/io/io.h
++++ b/vita3k/io/include/io/io.h
+@@ -27,4 +27,5 @@ constexpr int SCE_ERROR_ERRNO_EMFILE = 0x80010018; // Too many files are open
+ constexpr int SCE_ERROR_ERRNO_ENOSPC = 0x8001001C; // No space left on device
+ constexpr int SCE_ERROR_ERRNO_EBADFD = 0x80010051; // File descriptor is invalid for this operation
+ constexpr int SCE_ERROR_ERRNO_ENOTEMPTY = 0x8001005A; // Directory not empty
++constexpr int SCE_ERROR_ERRNO_ENAMETOOLONG = 0x8001005B;
+ constexpr int SCE_ERROR_ERRNO_EOPNOTSUPP = 0x8001005F; // Operation not supported
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index a07862caeb..c6dd4426db 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -1233,6 +1233,10 @@ std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_ord
+ 
+         if (!curr_path.starts_with(overlay.dst))
+             continue;
++        const bool boundary = curr_path.size() == overlay.dst.size() || curr_path[overlay.dst.size()] == '/'
++            || overlay.dst.ends_with('/') || overlay.dst.ends_with(':');
++        if (!boundary)
++            continue;
+ 
+         // replace dst with src
+         curr_path = overlay.src + curr_path.substr(overlay.dst.size());
+diff --git a/vita3k/modules/SceDriverUser/SceFios2User.cpp b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+index c1e76e8cd6..1a27326849 100644
+--- a/vita3k/modules/SceDriverUser/SceFios2User.cpp
++++ b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+@@ -23,6 +23,8 @@
+ #include <kernel/thread/thread_state.h>
+ 
+ #include <util/tracy.h>
++
++#include <algorithm>
+ TRACY_MODULE_NAME(SceFios2User);
+ 
+ enum SceFiosErrorCode {
+@@ -123,10 +125,14 @@ EXPORT(int, sceFiosOverlayResolveSync02) {
+ 
+ EXPORT(int, sceFiosOverlayResolveWithRangeSync02, SceUID processId, SceFiosOverlayResolveMode resolveFlag, const char *pInPath, char *pOutPath, SceUInt32 maxPath, SceUInt32 min_order, SceUInt32 max_order) {
+     TRACY_FUNC(sceFiosOverlayResolveWithRangeSync02, processId, resolveFlag, pInPath, pOutPath, maxPath, min_order, max_order);
++    if (!pInPath || !pOutPath)
++        return SCE_ERROR_ERRNO_EINVAL;
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+-    const auto first_order = thread && thread->fios_application_overlays_disabled ? 0x80u : min_order;
++    const auto first_order = thread && thread->fios_application_overlays_disabled ? std::max(min_order, 0x80u) : min_order;
+     const std::string resolved = resolve_path(emuenv.io, pInPath, first_order, max_order);
+-    strncpy(pOutPath, resolved.c_str(), maxPath);
++    if (resolved.size() >= maxPath)
++        return SCE_ERROR_ERRNO_ENAMETOOLONG;
++    memcpy(pOutPath, resolved.c_str(), resolved.size() + 1);
+ 
+     return SCE_FIOS_OK;
+ }

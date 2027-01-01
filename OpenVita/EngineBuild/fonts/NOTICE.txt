@@ -1,0 +1,24 @@
+Fonts of the PS Vita engine (SIL Open Font License 1.1).
+
+NotoSansJP-Regular.otf, NotoSansJP-Medium.otf, NotoSansJP-Bold.otf
+  Noto Sans JP, notofonts/noto-cjk SubsetOTF/JP, version 2.004, unmodified.
+  Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+  Licence: OFL-NotoSansJP.txt.
+NotoSansKR.ttf
+  Noto Sans KR (variable), Google Fonts, version 2.004, unmodified.
+  Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+  Licence: OFL-NotoSansKR.txt.
+
+EmujiSansLatin-Bold.otf
+  The Latin, punctuation and symbol glyphs of Noto Sans JP Bold, made by OpenVita/Tools/make_latin_bold.py. A Modified
+  Version under the SIL Open Font License 1.1, renamed Emuji Sans Latin; it uses neither the Reserved Font Name nor the
+  Noto name. Licence: OFL-NotoSansJP.txt.
+
+Uses:
+- The app bundles NotoSansJP-Regular.otf unmodified and EmujiSansLatin-Bold.otf (Vita/fonts) for the engine's font
+  services: the Japanese and Latin system fonts, and the Latin bold one.
+- At build time vita3k/modules/ScePgf/fallback (patch fixes/0095) rasterizes Noto Sans JP and Noto Sans KR into
+  4-bit PGF bitmap fonts that are linked into the engine binary as substitutes for the system fonts. These are
+  Modified Versions under the SIL Open Font License 1.1. They do not use the Reserved Font Name: inside the engine
+  they are named jpn0, kr0 and ltn_*; for API compatibility the guest-visible font catalog reports the names of
+  the system fonts they stand in for. The OFL texts of both families ship with the app (Vita/fonts).

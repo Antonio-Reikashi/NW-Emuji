@@ -1,0 +1,530 @@
+--- a/ps1/gpu/fine.cpp
++++ b/ps1/gpu/fine.cpp
+@@ -0,0 +1,303 @@
++auto GPU::Fine::apply() -> void {
++  u32 wanted = nwFineScale();
++  wanted = wanted >= 4 ? 4 : wanted >= 2 ? 2 : 1;
++  if(wanted == scale) return;
++  scale = wanted;
++  cells = scale * scale;
++  spans.clear();
++  if(scale == 1) {
++    pixels = {};
++    base = {};
++    picture = {};
++    return;
++  }
++  pixels.assign(1024 * 512 * cells, 0);
++  base.resize(1024 * 512);
++  picture.assign(PicturePitch * PictureHeight, 0);
++  colours.resize(32768);
++  for(u32 value : range(32768)) {
++    u32 r = value & 31, g = value >> 5 & 31, b = value >> 10 & 31;
++    colours[value] = (r << 3 | r >> 2) | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2) << 16;
++  }
++  invalidate();
++}
++
++auto GPU::Fine::invalidate() -> void {
++  if(scale == 1) return;
++  auto memory = self.vram2D[0];
++  for(u32 index : range(1024 * 512)) base[index] = ~memory[index];
++}
++
++alwaysinline auto GPU::Fine::refresh(u32 index) -> void {
++  u16 value = self.vram2D[0][index];
++  if(likely(base[index] == value)) return;
++  base[index] = value;
++  std::fill_n(&pixels[index * cells], cells, value);
++}
++
++alwaysinline auto GPU::Fine::touch(s32 y, s32 first, s32 last) -> void {
++  if(first >= last) return;
++  for(s32 x = first; x < last; x++) refresh(y * 1024 + x);
++  spans.push_back({y, first, last});
++}
++
++auto GPU::Fine::settle() -> void {
++  auto memory = self.vram2D[0];
++  for(auto& span : spans) {
++    u32 row = span.y * 1024;
++    std::memcpy(&base[row + span.first], &memory[row + span.first], (span.last - span.first) * 2);
++  }
++  spans.clear();
++}
++
++auto GPU::Fine::copy(u32 target, u16 value, u16 mask, const u16* held) -> void {
++  auto to = &pixels[target * cells];
++  for(u32 sub : range(cells)) to[sub] = held[sub] | mask;
++  base[target] = value;
++}
++
++auto GPU::Fine::clear(bool interleaved) -> void {
++  if(!interleaved) return std::fill(picture.begin(), picture.end(), 0u);
++  for(u32 row = (field ^ 1) * PictureScale; row < PictureHeight; row += 2 * PictureScale) {
++    std::fill_n(&picture[row * PicturePitch], PicturePitch * PictureScale, 0u);
++  }
++}
++
++alwaysinline auto GPU::Render::fineTexel(s32 u, s32 v) const -> u16 {
++  constexpr u32 One = 1 << 16;
++  s32 tx = u8(u >> 16);
++  s32 ty = (u8(v >> 16) & texelMaskY | texelOffsetY) + texturePageBaseY;
++  if(texelErrorMask && (tx & texelErrorMask) == 0) {
++    tx = u8(tx - 1);
++    tx = u8(tx & texelMaskX | texelOffsetX);
++    if(textureDepth == 0 && !(tx & 8)) tx = u8(tx + 1);
++  } else {
++    tx = u8(tx & texelMaskX | texelOffsetX);
++  }
++  if(ty >= 512) return 0x7fff;
++  auto row = gpu.vram2D[ty];
++  if(textureDepth == 0) return gpu.clutCache[row[(texturePageBaseX + (tx >> 2)) & 1023] >> ((tx & 3) * 4) & 15];
++  if(textureDepth == 1) return gpu.clutCache[row[(texturePageBaseX + (tx >> 1)) & 1023] >> ((tx & 1) * 8) & 255];
++  u32 index = ty * 1024 + ((texturePageBaseX + tx) & 1023);
++  auto& fine = gpu.fine;
++  u16 value = gpu.vram2D[0][index];
++  if(fine.base[index] != value) return value;
++  u32 sx = (u32(u) & (One - 1)) * fine.scale >> 16;
++  u32 sy = (u32(v) & (One - 1)) * fine.scale >> 16;
++  return fine.pixels[index * fine.cells + sy * fine.scale + sx];
++}
++
++template<u32 Flags>
++alwaysinline auto GPU::Render::finePixel(Color rgb, s32 u, s32 v, Point at, u16& destination) const -> void {
++  u16 input = destination;
++  if(input >> 15 & checkMaskBit) return;
++  Color above = rgb;
++  bool transparent = true;
++  bool maskBit = forceMaskBit;
++  if constexpr(Flags & Texture) {
++    u16 value = fineTexel(u, v);
++    if(!value) return;
++    transparent = value >> 15;
++    maskBit |= transparent;
++    above = Color::from16(value);
++    if constexpr(!(Flags & Raw)) above = modulate(above, rgb);
++  }
++  if constexpr(Flags & Dither) above = dither(at, above);
++  u16 output = above.to16();
++  if constexpr(Flags & Alpha) {
++    if(transparent) output = alpha(output | 0x8000, input);
++  }
++  if constexpr(!(Flags & Texture)) output &= 0x7fff;
++  destination = output | maskBit << 15;
++}
++
++template<u32 Flags>
++auto GPU::Render::fineTriangle() -> void {
++  static constexpr u32 Dithering = (
++    ((Flags & Shade) && !((Flags & Texture) && (Flags & Raw)))
++    || ((Flags & Texture) && !(Flags & Raw))
++  ) ? Dither : 0;
++  auto& fine = gpu.fine;
++  const s32 scale = fine.scale;
++  auto a = v0, b = v1, c = v2;
++  s32 area = drawableArea(a, b, c);
++  if(!area) return;
++
++  const s32 ox = i11(a.x + drawingAreaOffsetX) - a.x;
++  const s32 oy = i11(a.y + drawingAreaOffsetY) - a.y;
++  const double inverse = 1.0 / area;
++  struct Slope { double origin, x, y; };
++  auto slope = [&](s32 p, s32 q, s32 r) -> Slope {
++    double x = (double(b.y - c.y) * p + double(c.y - a.y) * q + double(a.y - b.y) * r) * inverse;
++    double y = (double(c.x - b.x) * p + double(a.x - c.x) * q + double(b.x - a.x) * r) * inverse;
++    return {p + 0.5, x, y};
++  };
++  Slope sr{}, sg{}, sb{}, su{}, sv{};
++  s32 uLow = 0, uHigh = 0, vLow = 0, vHigh = 0;
++  if constexpr(Flags & Shade) {
++    sr = slope(a.r, b.r, c.r);
++    sg = slope(a.g, b.g, c.g);
++    sb = slope(a.b, b.b, c.b);
++  }
++  if constexpr(Flags & Texture) {
++    su = slope(a.u, b.u, c.u);
++    sv = slope(a.v, b.v, c.v);
++    uLow = min(a.u, b.u, c.u) << 16, uHigh = max(a.u, b.u, c.u) << 16 | 0xffff;
++    vLow = min(a.v, b.v, c.v) << 16, vHigh = max(a.v, b.v, c.v) << 16 | 0xffff;
++  }
++  auto fixed = [](double value) -> s32 {
++    return s32(std::clamp(value, -16000.0, 16000.0) * 65536.0);
++  };
++  const s32 drx = fixed(sr.x / scale), dgx = fixed(sg.x / scale), dbx = fixed(sb.x / scale);
++  const s32 dux = fixed(su.x / scale), dvx = fixed(sv.x / scale);
++
++  Point t0 = a, t1 = b, t2 = c;
++  if(t1.y < t0.y) swap(t0, t1);
++  if(t2.y < t1.y) swap(t1, t2);
++  if(t1.y < t0.y) swap(t0, t1);
++  auto ceiling = [](s64 n, s64 d) -> s32 {
++    return s32(n >= 0 ? (n + d - 1) / d : -(-n / d));
++  };
++  auto edge = [&](Point from, Point to, s32 row) -> s32 {
++    s64 height = to.y - from.y;
++    s64 numerator = s64(from.x) * scale * height + s64(to.x - from.x) * (row - from.y * scale);
++    return ceiling(numerator, height);
++  };
++
++  const s32 firstCell = max(t0.y, drawingAreaOriginY1 - oy, -oy);
++  const s32 lastCell = min(t2.y, drawingAreaOriginY2 + 1 - oy, 512 - oy);
++  const s32 clipLeft = max(drawingAreaOriginX1, 0);
++  const s32 clipRight = min(drawingAreaOriginX2 + 1, 1024);
++  if(clipLeft >= clipRight) return;
++  const double half = 0.5 / scale - 0.5;
++
++  for(s32 line = firstCell; line < lastCell; line++) {
++    const s32 screenY = line + oy;
++    if(interlacedRendering && (screenY & 1) == activeLineLSB) continue;
++    s32 left[4], right[4];
++    s32 low = clipRight, high = clipLeft;
++    for(s32 sub = 0; sub < scale; sub++) {
++      s32 row = line * scale + sub;
++      s32 major = edge(t0, t2, row);
++      s32 minor = row < t1.y * scale ? edge(t0, t1, row) : edge(t1, t2, row);
++      left[sub] = max(min(major, minor) + ox * scale, clipLeft * scale);
++      right[sub] = min(max(major, minor) + ox * scale, clipRight * scale);
++      if(left[sub] >= right[sub]) continue;
++      low = min(low, left[sub] / scale);
++      high = max(high, (right[sub] + scale - 1) / scale);
++    }
++    if(low >= high) continue;
++    fine.touch(screenY, low, high);
++    for(s32 sub = 0; sub < scale; sub++) {
++      s32 x = left[sub];
++      const s32 end = right[sub];
++      if(x >= end) continue;
++      const double px = double(x) / scale + half - ox - a.x;
++      const double py = double(sub) / scale + half + line - a.y;
++      auto start = [&](const Slope& s) -> s32 { return fixed(s.origin + s.x * px + s.y * py); };
++      s32 r = 0, g = 0, b = 0, u = 0, v = 0;
++      if constexpr(Flags & Shade) r = start(sr), g = start(sg), b = start(sb);
++      if constexpr(Flags & Texture) u = start(su), v = start(sv);
++      Color color = a;
++      u32 column = u32(x) / scale;
++      s32 part = x - s32(column) * scale;
++      u16* cell = &fine.pixels[(screenY * 1024 + column) * fine.cells + sub * scale];
++      const s32 dy = screenY * scale + sub;
++      for(; x < end; x++) {
++        if constexpr(Flags & Shade) {
++          color = Color::fromRGB(r >> 16, g >> 16, b >> 16);
++          r += drx, g += dgx, b += dbx;
++        }
++        finePixel<Flags | Dithering>(color, std::clamp(u, uLow, uHigh), std::clamp(v, vLow, vHigh), {x, dy}, cell[part]);
++        if constexpr(Flags & Texture) u += dux, v += dvx;
++        if(++part == scale) part = 0, cell += fine.cells;
++      }
++    }
++  }
++}
++
++template<u32 Flags>
++auto GPU::Render::fineRectangle(s32 xStart, s32 yStart, s32 xEnd, s32 yEnd, s32 u, s32 v, s32 uinc, s32 vinc) -> void {
++  auto& fine = gpu.fine;
++  const s32 scale = fine.scale;
++  xEnd = min(xEnd, 1024);
++  yEnd = min(yEnd, 512);
++  const s32 part = 65536 / scale;
++  for(s32 y = yStart; y < yEnd; y++, v += vinc) {
++    if(interlacedRendering && (y & 1) == activeLineLSB) continue;
++    fine.touch(y, xStart, xEnd);
++    u16* cell = &fine.pixels[(y * 1024 + xStart) * fine.cells];
++    s32 across = u;
++    for(s32 x = xStart; x < xEnd; x++, across += uinc) {
++      for(s32 sy = 0; sy < scale; sy++) {
++        s32 tv = u8(v) << 16 | (vinc > 0 ? sy : scale - 1 - sy) * part;
++        for(s32 sx = 0; sx < scale; sx++) {
++          s32 tu = u8(across) << 16 | (uinc > 0 ? sx : scale - 1 - sx) * part;
++          finePixel<Flags>(v0, tu, tv, {x * scale + sx, y * scale + sy}, *cell++);
++        }
++      }
++    }
++  }
++}
++
++auto GPU::Fine::line(u32 firstX, u32 lastX, u32 targetY, u32 sourceStart, u32 sourceBase, u32 rangeX1, u32 divider, u32 remaining, u32 depth, bool disabled, bool interleaved) -> void {
++  auto average = [](u32 a, u32 b) -> u32 {
++    return (a & b) + (((a ^ b) & 0xfefefe) >> 1);
++  };
++  field = targetY & 1;
++  const u32 shape[4] = {firstX, lastX, rangeX1, divider << 8 | scale};
++  if(std::memcmp(shape, places.shape, sizeof shape)) {
++    std::memcpy(places.shape, shape, sizeof shape);
++    for(u32 x = firstX * PictureScale; x < lastX * PictureScale; x++) {
++      s64 position = (s64(488 * PictureScale + x * Scanout::ClockScale) + Scanout::ClockScale / 2 - s64(rangeX1) * PictureScale) * scale;
++      places.at[x] = position < 0 ? 0 : position / (divider * PictureScale);
++    }
++  }
++
++  const u32 rows = interleaved ? PictureScale : PictureScale * 2;
++  const u32 sourceY = sourceBase >> 11;
++  const u32 left = firstX * PictureScale;
++  u32 right = lastX * PictureScale;
++  while(right > left && places.at[right - 1] / scale >= remaining) right--;
++  const bool blend = scale == 4 && divider <= 5;
++  const bool stack = scale == 4 && interleaved;
++  u32 previous = ~0u;
++  for(u32 row = 0; row < rows; row++) {
++    u32 at = targetY * PictureScale + row;
++    if(at >= PictureHeight) break;
++    u32* output = &picture[at * PicturePitch];
++    u32 sub = depth || disabled ? 0 : row * scale / rows;
++    if(sub == previous) {
++      std::memcpy(output + left, output + left - PicturePitch, (right - left) * 4);
++      continue;
++    }
++    previous = sub;
++    if(disabled) {
++      std::fill(output + left, output + right, 0u);
++      continue;
++    }
++    if(depth) {
++      for(u32 x = left; x < right; x++) output[x] = self.scanout.readRGB24((sourceStart * 2 + places.at[x] / scale * 3) & 2047);
++      continue;
++    }
++    const u16* memory = self.vram2D[sourceY];
++    const u16* known = &base[sourceY * 1024];
++    const u16* upper = &pixels[sourceY * 1024 * cells + sub * scale];
++    for(u32 x = left; x < right; x++) {
++      u32 place = places.at[x];
++      u32 index = (sourceStart + place / scale) & 1023;
++      u32 part = place % scale;
++      u16 value = memory[index];
++      if(known[index] != value) { output[x] = colours[value & 0x7fff]; continue; }
++      const u16* cell = upper + index * cells;
++      u32 color = colours[cell[part] & 0x7fff];
++      if(stack) color = average(color, colours[cell[scale + part] & 0x7fff]);
++      if(blend) {
++        u32 next = colours[cell[part ^ 1] & 0x7fff];
++        if(stack) next = average(next, colours[cell[scale + (part ^ 1)] & 0x7fff]);
++        color = average(color, next);
++      }
++      output[x] = color;
++    }
++  }
++}
+--- a/ps1/gpu/gp0.cpp
++++ b/ps1/gpu/gp0.cpp
+@@ -206,6 +206,7 @@
+       u16 pixel = vram2D[y & 511][x & 1023];
+       if((pixel >> 15 & io.checkMaskBit) == 0) {
+         vram2D[y & 511][x & 1023] = value | io.forceMaskBit << 15;
++        if(fine.scale > 1) fine.base[(y & 511) * 1024 + (x & 1023)] = ~vram2D[y & 511][x & 1023];
+       }
+       value >>= 16;
+       if(++io.copy.px >= io.copy.width) {
+@@ -632,16 +633,26 @@
+     for(u32 y : range(height)) {
+       for(u32 x : range(0, width, 0x80)) {
+         u16 buffer[128];
++        u16 held[128][16];
+         u32 chunkWidth = min<u32>(0x80, width - x);
+ 
+         for(u32 cx : range(chunkWidth)) {
+           buffer[cx] = vram2D[n9(y + sourceY) & 511][n10(x + cx + sourceX) & 1023];
++          if(fine.scale > 1) {
++            u32 index = (n9(y + sourceY) & 511) * 1024 + (n10(x + cx + sourceX) & 1023);
++            fine.refresh(index);
++            std::memcpy(held[cx], &fine.pixels[index * fine.cells], fine.cells * 2);
++          }
+         }
+ 
+         for(u32 cx : range(chunkWidth)) {
+           u16 pixel = vram2D[n9(y + targetY) & 511][n10(x + cx + targetX) & 1023];
+           if((pixel >> 15 & io.checkMaskBit) == 0) {
+             vram2D[n9(y + targetY) & 511][n10(x + cx + targetX) & 1023] = buffer[cx] | io.forceMaskBit << 15;
++            if(fine.scale > 1) {
++              u32 index = (n9(y + targetY) & 511) * 1024 + (n10(x + cx + targetX) & 1023);
++              fine.copy(index, buffer[cx] | io.forceMaskBit << 15, io.forceMaskBit << 15, held[cx]);
++            }
+           }
+         }
+       }
+@@ -778,7 +789,10 @@
+     u32 x = written % fill.width;
+     u32 y = written / fill.width;
+     do {
+-      if(!fill.restricted || ((fill.y + y) & 1) != fill.parity) vram2D[(fill.y + y) & 511][(fill.x + x) & 1023] = fill.color;
++      if(!fill.restricted || ((fill.y + y) & 1) != fill.parity) {
++        vram2D[(fill.y + y) & 511][(fill.x + x) & 1023] = fill.color;
++        if(fine.scale > 1) fine.base[((fill.y + y) & 511) * 1024 + ((fill.x + x) & 1023)] = ~fill.color;
++      }
+       written++;
+       if(++x == fill.width) { x = 0; y++; }
+     } while(written < target);
+--- a/ps1/gpu/gpu.cpp
++++ b/ps1/gpu/gpu.cpp
+@@ -1,5 +1,8 @@
+ #include <ps1/ps1.hpp>
+ #include <array>
++#include <vector>
++#include <cstring>
++#include <algorithm>
+ 
+ namespace ares::PlayStation {
+ 
+@@ -9,6 +12,7 @@
+ #include "io.cpp"
+ #include "gp0.cpp"
+ #include "gp1.cpp"
++#include "fine.cpp"
+ #include "renderer.cpp"
+ #include "scanout.cpp"
+ #include "debugger.cpp"
+@@ -307,6 +311,7 @@
+   refreshed = false;
+ 
+   random.array({vram.data, vram.size});
++  fine.invalidate();
+   display.dotclock = 10;
+   display.width = 256;
+   display.height = 240;
+--- a/ps1/gpu/gpu.hpp
++++ b/ps1/gpu/gpu.hpp
+@@ -1,5 +1,7 @@
+ #if NW_FRAME_ONCE
+ auto nwPresentFrame(ares::Core::Video::Screen& screen, const u32* input, u32 pitch, u32 viewX, u32 viewY, u32 width, u32 height) -> void;
++auto nwPresentPicture(const u32* input, u32 pitch, u32 viewX, u32 viewY, u32 width, u32 height) -> void;
++auto nwFineScale() -> u32;
+ #endif
+ //Graphics Processing Unit
+ 
+@@ -412,6 +414,10 @@
+     template<u32 Flags> auto quadrilateral() -> void;
+     template<u32 Flags> auto rectangle() -> void;
+     template<u32 Flags> auto fill() -> void;
++    auto fineTexel(s32 u, s32 v) const -> u16;
++    template<u32 Flags> auto finePixel(Color, s32 u, s32 v, Point, u16& destination) const -> void;
++    template<u32 Flags> auto fineTriangle() -> void;
++    template<u32 Flags> auto fineRectangle(s32 xStart, s32 yStart, s32 xEnd, s32 yEnd, s32 u, s32 v, s32 uinc, s32 vinc) -> void;
+     template<u32 Flags> auto cost(u32 pixels) const -> u32;
+     auto execute() -> void;
+ 
+@@ -534,6 +540,36 @@
+     u32   prevPixelColor;
+ 
+   } scanout{*this};
++
++  struct Fine {
++    GPU& self;
++    Fine(GPU& self) : self(self) {}
++
++    static constexpr u32 PictureScale = 2;
++    static constexpr u32 PicturePitch = Scanout::OutputPitch * PictureScale;
++    static constexpr u32 PictureHeight = Scanout::OutputHeight * PictureScale;
++
++    struct Span { s32 y, first, last; };
++
++    auto apply() -> void;
++    auto invalidate() -> void;
++    auto refresh(u32 index) -> void;
++    auto touch(s32 y, s32 first, s32 last) -> void;
++    auto settle() -> void;
++    auto copy(u32 target, u16 value, u16 mask, const u16* held) -> void;
++    auto line(u32 firstX, u32 lastX, u32 targetY, u32 sourceStart, u32 sourceBase, u32 rangeX1, u32 divider, u32 remaining, u32 depth, bool disabled, bool interleaved) -> void;
++    auto clear(bool interleaved) -> void;
++
++    u32 scale = 1;
++    u32 cells = 1;
++    u32 field = 0;
++    std::vector<u16> pixels;
++    std::vector<u16> base;
++    std::vector<u32> picture;
++    std::vector<u32> colours;
++    struct Places { u32 shape[4]; u16 at[PicturePitch]; } places{};
++    std::vector<Span> spans;
++  } fine{*this};
+ 
+   Node::Setting::Boolean pixelAccuracySetting;
+   bool pixelAccuracy = false;
+--- a/ps1/gpu/renderer.cpp
++++ b/ps1/gpu/renderer.cpp
+@@ -382,6 +382,7 @@
+   static constexpr s64 EdgeFraction = (1ll << EdgeBits) - 1;
+ 
+   if constexpr(Flags & Texture) loadCLUTCache();
++  if(gpu.fine.scale > 1) fineTriangle<Flags>();
+ 
+   auto g0 = v0;
+   auto g1 = v1;
+@@ -551,6 +552,7 @@
+     }
+   }
+ 
++  if(gpu.fine.scale > 1) gpu.fine.settle();
+ //io.pcounter += cost<Flags>(pixels);
+ }
+ 
+@@ -602,6 +604,8 @@
+     v += (yStart - y0) * vinc;
+   }
+ 
++  if(gpu.fine.scale > 1) fineRectangle<Flags>(xStart, yStart, xEnd, yEnd, u, v, uinc, vinc);
++
+   u32 pixels = 0;
+   for(s32 y : range(yStart, yEnd)) {
+     s32 uLine = u;
+@@ -624,7 +628,7 @@
+   if constexpr(Flags & Texture) {
+     texelErrorMask = 0;
+   }
+-
++  if(gpu.fine.scale > 1) gpu.fine.settle();
+ }
+ 
+ template<u32 Flags>
+@@ -636,6 +640,7 @@
+       u32 vy = (y + v0.y) & 511;
+       u32 vx = (x + v0.x) & 1023;
+       gpu.vram2D[vy][vx] = color;
++      if(gpu.fine.scale > 1) gpu.fine.base[vy * 1024 + vx] = ~color;
+     }
+   }
+ //io.pcounter += cost<Flags>(size.width * size.height);
+--- a/ps1/gpu/scanout.cpp	2026-12-26 21:38:43
++++ b/ps1/gpu/scanout.cpp	2026-12-26 21:46:54
+@@ -43,7 +43,11 @@
+   self.screen->setSize(viewWidth, viewHeight);
+   self.screen->setViewport((viewX1 - activeX1) / ClockScale, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
+ #if NW_FRAME_ONCE
+-  if(!interleaved) {
++  if(self.fine.scale > 1) {
++    constexpr u32 K = Fine::PictureScale;
++    nwPresentPicture(self.fine.picture.data(), Fine::PicturePitch, (viewX1 - activeX1) / ClockScale * K, (viewY1 - activeY1) * LineScale * K, viewWidth * K, viewHeight * K);
++    self.fine.clear(interleaved);
++  } else if(!interleaved) {
+     auto pixels = self.screen->pixels(0);
+     nwPresentFrame(*self.screen, pixels.data(), OutputPitch, (viewX1 - activeX1) / ClockScale, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
+     memory::fill<u32>(pixels.data(), pixels.size(), self.screen->fillColor());
+@@ -51,6 +55,9 @@
+ #else
+   self.screen->frame();
+ #endif
++#if NW_FRAME_ONCE
++  self.fine.apply();
++#endif
+   scheduler.exit(Event::Frame);
+ }
+ 
+@@ -149,6 +156,10 @@
+     hclock += ClockScale;
+   }
+   if(firstX >= lastX) return;
++
++  if(self.fine.scale > 1) {
++    return self.fine.line(firstX, lastX, targetY, sourceStartX, sourceBase, rangeX1, divider, displayPixelsRemaining, depth, disabled, interleaved);
++  }
+ 
+   u32 startPixel = rangeX1 / divider;
+   u32 sourcePixel = hclock / divider - startPixel;
+--- a/ps1/gpu/serialization.cpp	2026-12-26 21:38:43
++++ b/ps1/gpu/serialization.cpp	2026-12-26 21:46:54
+@@ -3,6 +3,7 @@
+   Thread::serialize(s);
+ 
+   s(vram);
++  if(s.reading()) fine.invalidate();
+ 
+   s(display.dotclock);
+   s(display.width);

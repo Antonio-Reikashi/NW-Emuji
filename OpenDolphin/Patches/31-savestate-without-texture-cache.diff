@@ -1,0 +1,12 @@
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index e0fc9cbaa9..753b099e60 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -279,6 +279,7 @@ void ApplyFixedConfig()
+   Config::SetCurrent(Config::GFX_SHADER_COMPILATION_MODE,
+                      static_cast<ShaderCompilationMode>(std::clamp(s_shader_mode, 0, 3)));
+   Config::SetCurrent(Config::GFX_SHADER_CACHE, true);
++  Config::SetCurrent(Config::GFX_SAVE_TEXTURE_CACHE_TO_STATE, false);
+   Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
+ }
+ 

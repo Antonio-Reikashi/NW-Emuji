@@ -1,0 +1,150 @@
+diff --git a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+index 5ff0ecbcde..6aa263e8cd 100644
+--- a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
++++ b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+@@ -31,6 +31,7 @@
+ #include <cmath>
+ #include <map>
+ #include <mutex>
++#include <numbers>
+ #include <vector>
+ 
+ TRACY_MODULE_NAME(SceSystemGesture);
+@@ -52,6 +53,7 @@ constexpr uint64_t TAP_REPEAT_WINDOW = 350000;
+ 
+ struct Primitive {
+     uint16_t id = 0;
++    uint64_t began_at_serial = 0;
+     uint8_t port = 0;
+     uint8_t finger = 0;
+     SceSystemGestureVector2 pressed{};
+@@ -75,6 +77,7 @@ struct Recognizer {
+     uint16_t tracked[2] = {};
+     int tracked_count = 0;
+     float pinch_start = 0.0f;
++    SceSystemGestureRotationEventProperty rotation{};
+     SceSystemGestureVector2 last[2] = {};
+ 
+     uint8_t tap_count = 0;
+@@ -87,7 +90,6 @@ struct Recognizer {
+ struct SystemGestureState {
+     std::mutex mutex;
+     bool initialized = false;
+-    uint16_t next_primitive_id = 1;
+     uint32_t next_event_id = 1;
+     uint64_t serial = 0;
+     uint64_t sample_time[2] = {};
+@@ -160,9 +162,8 @@ static void update_primitives(SystemGestureState &state, const SceTouchData *fro
+             auto it = std::ranges::find_if(state.live, [&](const Primitive &p) { return p.port == port && p.finger == report.id; });
+             if (it == state.live.end()) {
+                 Primitive p;
+-                p.id = state.next_primitive_id++;
+-                if (state.next_primitive_id == 0)
+-                    state.next_primitive_id = 1;
++                p.id = static_cast<uint16_t>((uint16_t(port) << 8) | report.id);
++                p.began_at_serial = state.serial + 1;
+                 p.port = port;
+                 p.finger = report.id;
+                 p.pressed = p.current = pos;
+@@ -220,10 +221,73 @@ static const SceSystemGesturePrimitiveTouchEvent *find_primitive(const SystemGes
+     return nullptr;
+ }
+ 
++static void update_rotation(SystemGestureState &state, Recognizer &rec, uint64_t time) {
++    auto &rotation = rec.rotation;
++    if (!rec.tracked_count) {
++        const Primitive *pair[2]{};
++        int count = 0;
++        for (const auto &p : state.live) {
++            if (p.port != rec.port || !inside(rec.rect, p.pressed) || !inside(rec.rect, p.current))
++                continue;
++            pair[count++] = &p;
++            if (count == 2)
++                break;
++        }
++        if (count != 2 || (pair[0]->began_at_serial != state.serial && pair[1]->began_at_serial != state.serial))
++            return;
++        rec.tracked_count = 2;
++        rotation = {};
++        for (int i = 0; i < 2; ++i) {
++            rec.tracked[i] = pair[i]->id;
++            rotation.primitive[i].primitiveID = pair[i]->id;
++            rotation.primitive[i].initialPosition = pair[i]->current;
++            rotation.touching[i] = 1;
++        }
++        rec.active_event = (uint32_t(rec.tracked[0] + 1) << 16) | (rec.tracked[1] + 1);
++        push_event(state, rec, rec.active_event, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, time).property.rotation = rotation;
++        return;
++    }
++
++    const auto *a = find_primitive(state, rec.tracked[0]);
++    const auto *b = find_primitive(state, rec.tracked[1]);
++    if (!a && !b)
++        return;
++    const SceSystemGesturePrimitiveTouchEvent *points[2]{a, b};
++    bool ended = false;
++    for (int i = 0; i < 2; ++i) {
++        const auto *event = points[i];
++        rotation.touching[i] = event && event->eventState != SCE_SYSTEM_GESTURE_TOUCH_STATE_END;
++        if (event) {
++            rotation.primitive[i].currentPosition = event->currentPosition;
++            if (rotation.touching[i])
++                rotation.primitive[i].deltaVector = event->deltaVector;
++        }
++        ended |= !rotation.touching[i] || !inside(rec.rect, rotation.primitive[i].currentPosition);
++    }
++    const auto &p = rotation.primitive[0];
++    const auto &q = rotation.primitive[1];
++    const double ax = q.initialPosition.x - p.initialPosition.x;
++    const double ay = q.initialPosition.y - p.initialPosition.y;
++    const double bx = q.currentPosition.x - p.currentPosition.x;
++    const double by = q.currentPosition.y - p.currentPosition.y;
++    if ((ax || ay) && (bx || by)) {
++        double principal = std::atan2(ax * by - ay * bx, ax * bx + ay * by);
++        if (principal == std::numbers::pi)
++            principal = -std::numbers::pi;
++        const double change = std::remainder(principal - rotation.principalAngle, 2 * std::numbers::pi);
++        rotation.angle += static_cast<float>(change);
++        rotation.principalAngle = static_cast<float>(principal);
++    }
++    push_event(state, rec, rec.active_event, ended ? SCE_SYSTEM_GESTURE_TOUCH_STATE_END : SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, time).property.rotation = rotation;
++    if (ended)
++        rec.tracked_count = 0;
++}
++
+ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+     rec.events.clear();
+     if (rec.primitive_serial == state.serial)
+         return;
++    const uint64_t previous_serial = rec.primitive_serial;
+     rec.primitive_serial = state.serial;
+     const uint64_t time = state.sample_time[rec.port];
+     rec.updated_time = time;
+@@ -235,13 +299,18 @@ static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
+ 
+     for (int i = 0; i < rec.tracked_count; ++i) {
+         const auto id = rec.tracked[i];
+-        if (!find_primitive(state, id) && std::ranges::none_of(state.live, [id](const Primitive &p) { return p.id == id; })) {
++        const auto live = std::ranges::find_if(state.live, [id](const Primitive &p) { return p.id == id; });
++        if ((live != state.live.end() && live->began_at_serial > previous_serial)
++            || (live == state.live.end() && !find_primitive(state, id))) {
+             rec.tracked_count = 0;
+             break;
+         }
+     }
+ 
+     switch (rec.type) {
++    case SCE_SYSTEM_GESTURE_TYPE_ROTATION:
++        update_rotation(state, rec, time);
++        break;
+     case SCE_SYSTEM_GESTURE_TYPE_TAP: {
+         const uint8_t max_taps = std::max<uint8_t>(1, rec.param.tap.maxTapCount);
+         for (const auto &e : state.primitive_events) {
+@@ -497,6 +566,7 @@ EXPORT(int, sceSystemGestureCreateTouchRecognizer, Ptr<SceSystemGestureTouchReco
+     case SCE_SYSTEM_GESTURE_TYPE_DRAG:
+     case SCE_SYSTEM_GESTURE_TYPE_TAP_AND_HOLD:
+     case SCE_SYSTEM_GESTURE_TYPE_PINCH_OUT_IN:
++    case SCE_SYSTEM_GESTURE_TYPE_ROTATION:
+         break;
+     default:
+         return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_SUPPORTED_GESTURE);

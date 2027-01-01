@@ -1,0 +1,130 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index d6f84d419b..c5df4301b5 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -24,6 +24,7 @@
+ #include <kernel/state.h>
+ 
+ #include "player_handles.h"
++#include "texture_frames.h"
+ #include <util/log.h>
+ 
+ #include <algorithm>
+@@ -98,6 +99,9 @@ struct PlayerInfoState {
+     uint64_t pause_started_at = 0;
+ 
+     uint64_t last_frame_time = 0;
++    int32_t frame_buffer_count = 0;
++    Ptr<uint8_t> frame_block;
++    uint32_t frame_block_size = 0, frame_index = 0;
+     SceAvPlayerMemoryAllocator memory_allocator;
+     SceAvPlayerFileManager file_manager;
+     SceAvPlayerEventManager event_manager;
+@@ -253,6 +257,32 @@ static void run_event_callback(EmuEnvState &emuenv, ThreadState &thread, const P
+     }
+ }
+ 
++static void release_texture_frames(ThreadState &thread, PlayerInfoState &player) {
++    const auto &allocator = player.memory_allocator;
++    if (player.frame_block && allocator.texture_deallocator)
++        thread.call_guest(allocator.texture_deallocator.address(), { allocator.user_data, player.frame_block.address() });
++    player.frame_block = Ptr<uint8_t>();
++    player.frame_block_size = 0;
++}
++
++static Ptr<uint8_t> texture_frame(EmuEnvState &emuenv, SceUID thread_id, PlayerInfoState &player, uint32_t bytes) {
++    const auto &allocator = player.memory_allocator;
++    const auto total = texture_frames_size(bytes, player.frame_buffer_count);
++    const auto thread = emuenv.kernel.get_thread(thread_id);
++    if (!total || !allocator.texture_allocator || !thread)
++        return {};
++    if (player.frame_block_size < *total) {
++        release_texture_frames(*thread, player);
++        const auto block = thread->call_guest(allocator.texture_allocator.address(), { allocator.user_data, texture_frames_alignment, *total });
++        if (!block || !*block || !is_valid_addr_len(emuenv.mem, *block, *total))
++            return {};
++        player.frame_block = Ptr<uint8_t>(*block);
++        player.frame_block_size = *total;
++        player.frame_index = 0;
++    }
++    return Ptr<uint8_t>(texture_frame_address(player.frame_block.address(), bytes, player.frame_buffer_count, player.frame_index++));
++}
++
+ LIBRARY_INIT(SceAvPlayer) {
+ #ifdef __APPLE__
+     AvPlayerCacheLease::recover(emuenv.cache_path);
+@@ -405,6 +435,7 @@ EXPORT(int, sceAvPlayerClose, SceUID player_handle) {
+     for (auto buffer : player_info->audio_buffer)
+         if (buffer)
+             free(emuenv.mem, buffer);
++    release_texture_frames(*thread, *player_info);
+     return 0;
+ }
+ 
+@@ -524,7 +555,7 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+     return 0;
+ }
+ 
+-static bool fetch_video_frame(EmuEnvState &emuenv, SceUID player_handle, SceAvPlayerFrameInfo *frame_info, uint32_t *extra) {
++static bool fetch_video_frame(EmuEnvState &emuenv, SceUID thread_id, SceUID player_handle, SceAvPlayerFrameInfo *frame_info, uint32_t *extra) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     const auto player_info = state->find(player_handle);
+     auto lock = lock_player(player_info);
+@@ -543,7 +574,9 @@ static bool fetch_video_frame(EmuEnvState &emuenv, SceUID player_handle, SceAvPl
+     const auto data = player.receive_video();
+     if (data.empty())
+         return false;
+-    const auto buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, static_cast<uint32_t>(data.size()));
++    auto buffer = texture_frame(emuenv, thread_id, *player_info, static_cast<uint32_t>(data.size()));
++    if (!buffer)
++        buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, static_cast<uint32_t>(data.size()));
+     if (!buffer)
+         return false;
+     std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
+@@ -564,11 +597,11 @@ static bool fetch_video_frame(EmuEnvState &emuenv, SceUID player_handle, SceAvPl
+ }
+ 
+ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo *frame_info) {
+-    return fetch_video_frame(emuenv, player_handle, frame_info, nullptr);
++    return fetch_video_frame(emuenv, thread_id, player_handle, frame_info, nullptr);
+ }
+ 
+ EXPORT(bool, sceAvPlayerGetVideoDataEx, SceUID player_handle, SceAvPlayerFrameInfoEx *info) {
+-    return info && fetch_video_frame(emuenv, player_handle, &info->frame, info->extra);
++    return info && fetch_video_frame(emuenv, thread_id, player_handle, &info->frame, info->extra);
+ }
+ 
+ EXPORT(SceUID, sceAvPlayerInit, SceAvPlayerInfo *info) {
+@@ -581,6 +614,7 @@ EXPORT(SceUID, sceAvPlayerInit, SceAvPlayerInfo *info) {
+     player->player.auto_start = info->auto_start != 0;
+     player->last_frame_time = current_time();
+     player->memory_allocator = info->memory_allocator;
++    player->frame_buffer_count = info->frame_buffer_count;
+     player->file_manager = info->file_manager;
+     player->event_manager = info->event_manager;
+     state->publish(player_handle, std::move(player));
+diff --git a/vita3k/modules/SceAvPlayer/texture_frames.h b/vita3k/modules/SceAvPlayer/texture_frames.h
+new file mode 100644
+index 0000000000..d1f4b43309
+--- /dev/null
++++ b/vita3k/modules/SceAvPlayer/texture_frames.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <cstdint>
++#include <optional>
++
++constexpr uint32_t texture_frames_alignment = 0x80;
++
++inline std::optional<uint32_t> texture_frames_size(uint32_t frame_bytes, int32_t frame_count) {
++    if (frame_count <= 0 || !frame_bytes)
++        return std::nullopt;
++    const uint64_t total = uint64_t(frame_bytes) * uint32_t(frame_count);
++    if (total > UINT32_MAX)
++        return std::nullopt;
++    return static_cast<uint32_t>(total);
++}
++
++inline uint32_t texture_frame_address(uint32_t block, uint32_t frame_bytes, int32_t frame_count, uint32_t index) {
++    return block + (index % uint32_t(frame_count)) * frame_bytes;
++}

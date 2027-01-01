@@ -1,0 +1,187 @@
+diff --git a/src/video_core/rasterizer_cache/surface_base.h b/src/video_core/rasterizer_cache/surface_base.h
+index c73ec2c00a..936237cb94 100644
+--- a/src/video_core/rasterizer_cache/surface_base.h
++++ b/src/video_core/rasterizer_cache/surface_base.h
+@@ -66,12 +66,12 @@ public:
+ 
+     void MarkValid(SurfaceInterval interval) {
+         invalid_regions.erase(interval);
+-        modification_tick++;
++        modification_tick = ++last_modification;
+     }
+ 
+     void MarkInvalid(SurfaceInterval interval) {
+         invalid_regions.insert(interval);
+-        modification_tick++;
++        modification_tick = ++last_modification;
+     }
+ 
+     bool IsFullyInvalid() const {
+@@ -83,6 +83,8 @@ private:
+     /// Returns the fill buffer value starting from copy_addr
+     std::array<u8, 4> MakeFillBuffer(PAddr copy_addr);
+ 
++    static inline u64 last_modification = 1;
++
+ public:
+     SurfaceFlagBits flags{};
+     const Material* material = nullptr;
+diff --git a/src/video_core/renderer_vulkan/nw_pacing_stats.h b/src/video_core/renderer_vulkan/nw_pacing_stats.h
+index 0f5dd2404c..93b1ad6f37 100644
+--- a/src/video_core/renderer_vulkan/nw_pacing_stats.h
++++ b/src/video_core/renderer_vulkan/nw_pacing_stats.h
+@@ -12,6 +12,9 @@ struct Counters {
+     std::atomic<u64> pipeline_waits{0};
+     std::atomic<u64> pipeline_wait_us{0};
+     std::atomic<u64> pipeline_wait_max_us{0};
++    std::atomic<bool> keep_unchanged{true};
++    std::atomic<bool> unchanged{false};
++    std::atomic<u64> unchanged_frames{0};
+     std::atomic<u64> skipped_draws{0};
+     std::atomic<bool> prepare_blocking{true};
+     std::atomic<u32> prepare_total{0};
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 219d11ce30..2d355cc592 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <cstring>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "common/memory_detect.h"
+@@ -11,6 +12,7 @@
+ #include "core/frontend/emu_window.h"
+ #include "video_core/gpu.h"
+ #include "video_core/pica/pica_core.h"
++#include "video_core/renderer_vulkan/nw_pacing_stats.h"
+ #include "video_core/renderer_vulkan/renderer_vulkan.h"
+ #include "video_core/renderer_vulkan/vk_memory_util.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+@@ -172,6 +174,7 @@ void RendererVulkan::PrepareRendertarget() {
+         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
+         if (color_fill.is_enabled) {
+             screen_infos[i].image_view = texture.image_view;
++            screen_infos[i].content_tick = 0;
+             FillScreen(color_fill.AsVector(), texture);
+             continue;
+         }
+@@ -234,8 +237,45 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout&
+     });
+ }
+ 
++bool RendererVulkan::IsPictureCurrent(const Layout::FramebufferLayout& layout) {
++    const bool swapped = Settings::values.swap_screen.GetValue();
++    const bool filter = Settings::values.filter_mode.GetValue();
++    bool current = NWPacing::counters.keep_unchanged.load(std::memory_order_relaxed) &&
++                   shown_layout && std::memcmp(&*shown_layout, &layout, sizeof(layout)) == 0 &&
++                   swapped == shown_swapped && filter == shown_filter &&
++                   !settings.bg_color_update_requested.load() &&
++                   !settings.shader_update_requested.load() &&
++                   !render_window.GetCursorInfo().visible;
++    for (std::size_t i = 0; i < screen_infos.size(); i++) {
++        const ScreenInfo& info = screen_infos[i];
++        ShownScreen& shown = shown_screens[i];
++        current = current && info.content_tick != 0 && info.content_tick == shown.content_tick &&
++                  info.image_view == shown.image_view && info.texcoords == shown.texcoords &&
++                  info.texture.width == shown.width && info.texture.height == shown.height;
++        shown = {info.image_view, info.texcoords, info.texture.width, info.texture.height,
++                 info.content_tick};
++    }
++    if (!shown_layout) {
++        shown_layout.emplace(layout);
++    }
++    std::memcpy(&*shown_layout, &layout, sizeof(layout));
++    shown_swapped = swapped;
++    shown_filter = filter;
++    return current;
++}
++
+ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
+                                     bool flipped) {
++    if (&window == &main_present_window && IsPictureCurrent(layout)) {
++        scheduler.Flush();
++        NWPacing::counters.unchanged.store(true, std::memory_order_relaxed);
++        NWPacing::counters.unchanged_frames.fetch_add(1, std::memory_order_relaxed);
++        window.Present(window.GetRenderFrame());
++        NWPacing::counters.unchanged.store(false, std::memory_order_relaxed);
++        Core::PerfStats::game_frames_updated = false;
++        screenRendered = true;
++        return;
++    }
+     if (!Settings::values.use_skip_duplicate_frames.GetValue() ||
+         Core::PerfStats::game_frames_updated) {
+         Frame* frame = window.GetRenderFrame();
+@@ -1499,6 +1539,7 @@ void RendererVulkan::NotifySurfaceChanged(bool is_second_window) {
+             secondary_present_window_ptr->NotifySurfaceChanged();
+         }
+     } else {
++        shown_layout.reset();
+         main_present_window.NotifySurfaceChanged();
+     }
+ }
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.h b/src/video_core/renderer_vulkan/renderer_vulkan.h
+index 7b921e5fb8..7b5ff7c6ca 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.h
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.h
+@@ -4,8 +4,10 @@
+ 
+ #pragma once
+ 
++#include <optional>
+ #include "common/common_types.h"
+ #include "common/math_util.h"
++#include "core/frontend/framebuffer_layout.h"
+ #include "video_core/renderer_base.h"
+ #ifdef HAVE_LIBRETRO
+ #include "citra_libretro/libretro_vk.h"
+@@ -52,6 +54,7 @@ struct ScreenInfo {
+     TextureInfo texture;
+     Common::Rectangle<f32> texcoords;
+     vk::ImageView image_view;
++    u64 content_tick = 0;
+ };
+ 
+ struct PresentUniformData {
+@@ -100,6 +103,8 @@ private:
+     void RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
+                         bool flipped);
+ 
++    bool IsPictureCurrent(const Layout::FramebufferLayout& layout);
++
+     void DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout, bool flipped);
+     void DrawBottomScreen(const Layout::FramebufferLayout& layout,
+                           const Common::Rectangle<u32>& bottom_screen);
+@@ -155,6 +160,18 @@ private:
+     bool secondaryWindowEnabled;
+     bool screenRendered;
+     u64 previous_game_frame_tick{};
++
++    struct ShownScreen {
++        vk::ImageView image_view;
++        Common::Rectangle<f32> texcoords;
++        u32 width = 0;
++        u32 height = 0;
++        u64 content_tick = 0;
++    };
++    std::array<ShownScreen, 3> shown_screens{};
++    std::optional<Layout::FramebufferLayout> shown_layout;
++    bool shown_swapped = false;
++    bool shown_filter = false;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 87ed98bc7f..ae7f3c73c3 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -909,6 +909,7 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
+         (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
+ 
+     screen_info.image_view = src_surface.ImageView();
++    screen_info.content_tick = src_surface.ModificationTick();
+ 
+     return true;
+ }

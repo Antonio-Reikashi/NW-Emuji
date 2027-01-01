@@ -1,0 +1,21 @@
+{
+  "strings": {
+    "th_animals": {"it": "Animali", "en": "Animals", "ja": "動物", "fr": "Animaux", "de": "Tiere", "es": "Animales", "pt": "Animais", "ko": "동물", "zh": "动物", "ar": "الحيوانات"},
+    "th_town": {"it": "Città", "en": "Town", "ja": "町", "fr": "Ville", "de": "Stadt", "es": "Ciudad", "pt": "Cidade", "ko": "마을", "zh": "城镇", "ar": "المدينة"},
+    "progress": {"it": "Progressi", "en": "Progress", "ja": "進み具合", "fr": "Progrès", "de": "Fortschritt", "es": "Progreso", "pt": "Progresso", "ko": "진행 상황", "zh": "进度", "ar": "التقدم"},
+    "quick_review": {"it": "Ripasso veloce", "en": "Quick review", "ja": "おさらい", "fr": "Révision rapide", "de": "Schnelle Wiederholung", "es": "Repaso rápido", "pt": "Revisão rápida", "ko": "빠른 복습", "zh": "快速复习", "ar": "مراجعة سريعة"},
+    "review_need": {"it": "Fai fiorire almeno 4 fiori", "en": "Bring at least 4 flowers into bloom", "ja": "まず花を4つ咲かせよう", "fr": "Faites fleurir au moins 4 fleurs", "de": "Lass mindestens 4 Blumen blühen", "es": "Haz florecer al menos 4 flores", "pt": "Faça florescer pelo menos 4 flores", "ko": "꽃을 4송이 이상 피우세요", "zh": "先让至少4朵花开放", "ar": "اجعل 4 زهور على الأقل تتفتح"},
+    "review_done": {"it": "Ripasso finito", "en": "Review complete", "ja": "おさらい完了", "fr": "Révision terminée", "de": "Wiederholung beendet", "es": "Repaso terminado", "pt": "Revisão concluída", "ko": "복습 완료", "zh": "复习完成", "ar": "اكتملت المراجعة"},
+    "score": {"it": "Punteggio", "en": "Score", "ja": "スコア", "fr": "Score", "de": "Punkte", "es": "Puntuación", "pt": "Pontuação", "ko": "점수", "zh": "得分", "ar": "النتيجة"},
+    "best": {"it": "Record", "en": "Best", "ja": "ベスト", "fr": "Record", "de": "Bestwert", "es": "Récord", "pt": "Recorde", "ko": "최고", "zh": "最佳", "ar": "الأفضل"},
+    "new_best": {"it": "Nuovo record!", "en": "New best!", "ja": "ベスト更新！", "fr": "Nouveau record !", "de": "Neuer Bestwert!", "es": "¡Nuevo récord!", "pt": "Novo recorde!", "ko": "최고 기록!", "zh": "新纪录！", "ar": "رقم قياسي جديد!"},
+    "accuracy": {"it": "Precisione", "en": "Accuracy", "ja": "正答率", "fr": "Précision", "de": "Genauigkeit", "es": "Precisión", "pt": "Precisão", "ko": "정답률", "zh": "正确率", "ar": "الدقة"},
+    "answers": {"it": "Risposte date", "en": "Answers given", "ja": "回答数", "fr": "Réponses données", "de": "Antworten", "es": "Respuestas dadas", "pt": "Respostas dadas", "ko": "답변 수", "zh": "答题数", "ar": "الإجابات"},
+    "rounds": {"it": "Ripassi fatti", "en": "Reviews done", "ja": "おさらい回数", "fr": "Révisions faites", "de": "Wiederholungen", "es": "Repasos hechos", "pt": "Revisões feitas", "ko": "복습 횟수", "zh": "复习次数", "ar": "المراجعات"},
+    "days": {"it": "Giorni di studio", "en": "Days studied", "ja": "学習した日", "fr": "Jours d’étude", "de": "Lerntage", "es": "Días de estudio", "pt": "Dias de estudo", "ko": "학습한 날", "zh": "学习天数", "ar": "أيام الدراسة"},
+    "sound": {"it": "Suono", "en": "Sound", "ja": "サウンド", "fr": "Son", "de": "Ton", "es": "Sonido", "pt": "Som", "ko": "소리", "zh": "声音", "ar": "الصوت"},
+    "on": {"it": "Attivo", "en": "On", "ja": "オン", "fr": "Activé", "de": "An", "es": "Activado", "pt": "Ligado", "ko": "켜짐", "zh": "开", "ar": "تشغيل"},
+    "off": {"it": "Spento", "en": "Off", "ja": "オフ", "fr": "Désactivé", "de": "Aus", "es": "Desactivado", "pt": "Desligado", "ko": "꺼짐", "zh": "关", "ar": "إيقاف"},
+    "quit": {"it": "Esci", "en": "Quit", "ja": "終了", "fr": "Quitter", "de": "Beenden", "es": "Salir", "pt": "Sair", "ko": "종료", "zh": "退出", "ar": "خروج"}
+  }
+}

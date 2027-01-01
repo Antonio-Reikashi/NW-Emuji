@@ -1,0 +1,112 @@
+diff --git a/vita3k/renderer/include/renderer/texture_cache.h b/vita3k/renderer/include/renderer/texture_cache.h
+index 686667e..78492af 100644
+--- a/vita3k/renderer/include/renderer/texture_cache.h
++++ b/vita3k/renderer/include/renderer/texture_cache.h
+@@ -48,6 +48,7 @@ static constexpr size_t TextureCacheSize = 1024;
+ typedef std::array<uint32_t, 4> TextureGxmDataRepr;
+ struct TextureCacheInfo {
+     uint64_t hash = 0;
++    uint64_t checked_epoch = 0;
+     SceGxmTexture texture;
+     int index = 0;
+     uint32_t texture_size = 0;
+@@ -104,6 +105,7 @@ protected:
+ 
+ public:
+     Backend backend;
++    uint64_t content_epoch = 1;
+     bool use_protect = false;
+     YUVConversionCache yuv_conversion_cache;
+     // use a separate sampler cache
+diff --git a/vita3k/renderer/src/scene.cpp b/vita3k/renderer/src/scene.cpp
+index 41cbe70..3a37004 100644
+--- a/vita3k/renderer/src/scene.cpp
++++ b/vita3k/renderer/src/scene.cpp
+@@ -193,6 +193,9 @@ COMMAND(handle_sync_surface_data) {
+ COMMAND(handle_mid_scene_flush) {
+     TRACY_FUNC_COMMANDS(handle_mid_scene_flush);
+ 
++    if (renderer.current_backend == Backend::Vulkan)
++        static_cast<vulkan::VKState &>(renderer).texture_cache.content_epoch++;
++
+     if (!renderer.features.enable_memory_mapping) {
+         // handle it like a simple notification
+         cmd_handle_notification(renderer, mem, config, helper, features, render_context);
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index 2edee3c..527671b 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -739,7 +739,9 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         index = cached_gxm_texture_index;
+         info = gxm_it->second;
+         configure = false;
+-        if (info->use_hash) {
++        if (info->use_hash && info->checked_epoch == content_epoch) {
++            upload = false;
++        } else if (info->use_hash) {
+             const uint64_t previous_hash = info->hash;
+             if (import_textures || export_textures)
+                 info->hash = hash_texture_nostride(gxm_texture, mem);
+@@ -754,6 +756,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         }
+     }
+     if (!reuse_content) upload = true;
++    info->checked_epoch = content_epoch;
+     current_info = info;
+ 
+     if (gxm_texture.data_addr == 0) {
+diff --git a/vita3k/renderer/src/transfer.cpp b/vita3k/renderer/src/transfer.cpp
+index daf6cab..a1b3963 100644
+--- a/vita3k/renderer/src/transfer.cpp
++++ b/vita3k/renderer/src/transfer.cpp
+@@ -30,6 +30,10 @@
+ // keywords.h must be after tracy.h for msvc compiler
+ #include <util/keywords.h>
+ 
++#include <algorithm>
++#include <array>
++#include <cstring>
++
+ extern "C" {
+ #include <libswscale/swscale.h>
+ }
+@@ -461,16 +465,17 @@ COMMAND(handle_transfer_fill) {
+     const auto bpp = gxm::get_bits_per_pixel(dest->format);
+ 
+     const uint32_t bytes_per_pixel = (bpp + 7) >> 3;
+-    for (uint32_t y = 0; y < dest->height; y++) {
+-        for (uint32_t x = 0; x < dest->width; x++) {
+-            // Set offset of destination
+-            const auto dest_offset = ((x + dest->x) * bytes_per_pixel) + ((y + dest->y) * dest->stride);
+-
+-            // Set pointer of destination
+-            auto dest_ptr = reinterpret_cast<uint8_t *>(dest->address.get(mem)) + dest_offset;
+-
+-            // Fill color in destination
+-            memcpy(dest_ptr, &fill_color, bytes_per_pixel);
++    if (bytes_per_pixel > 0 && bytes_per_pixel <= sizeof(fill_color)) {
++        std::array<uint8_t, 48> pattern;
++        for (size_t i = 0; i < pattern.size(); i += bytes_per_pixel)
++            memcpy(pattern.data() + i, &fill_color, std::min<size_t>(bytes_per_pixel, pattern.size() - i));
++        const size_t row_bytes = static_cast<size_t>(dest->width) * bytes_per_pixel;
++        for (uint32_t y = 0; y < dest->height; y++) {
++            uint8_t *row = reinterpret_cast<uint8_t *>(dest->address.get(mem)) + (dest->x * bytes_per_pixel) + ((y + dest->y) * dest->stride);
++            size_t done = 0;
++            for (; done + pattern.size() <= row_bytes; done += pattern.size())
++                memcpy(row + done, pattern.data(), pattern.size());
++            memcpy(row + done, pattern.data(), row_bytes - done);
+         }
+     }
+ 
+diff --git a/vita3k/renderer/src/vulkan/context.cpp b/vita3k/renderer/src/vulkan/context.cpp
+index 2adc6eb..c8e457c 100644
+--- a/vita3k/renderer/src/vulkan/context.cpp
++++ b/vita3k/renderer/src/vulkan/context.cpp
+@@ -164,6 +164,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
+     nwvita::graphics::frame_times.scenes.fetch_add(1, std::memory_order_relaxed);
+     context.gxm_scene_id++;
+     context.state.texture_cache.current_scene_timestamp = context.scene_timestamp;
++    context.state.texture_cache.content_epoch++;
+ 
+     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
+     // set these values for the pipeline cache

@@ -1,0 +1,13 @@
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 78af53e..8a176c7 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -344,7 +344,7 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
+             break;
+         case GuestExit::Kind::fault:
+             // A fault in guest code ends the app, and the loop top then ends this thread
+-            kernel.request_process_exit(0);
++            kernel.request_process_exit(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+             break;
+         }
+         // A host fault on protected guest memory, in guest code or in the import's host code

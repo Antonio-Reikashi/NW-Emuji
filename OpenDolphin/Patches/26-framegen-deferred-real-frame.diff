@@ -1,0 +1,293 @@
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.h b/Source/Core/VideoBackends/Metal/MTLGfx.h
+index 1920ef56c4..59904c0f8a 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.h
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.h
+@@ -74,6 +74,11 @@ public:
+   bool BindBackbuffer(const ClearColor& clear_color = {}) override;
+   void PresentBackbuffer() override;
+   void PresentBackbufferAfter(double min_interval) override;
++  bool BindDeferredBackbuffer(const ClearColor& clear_color) override;
++  void PresentDeferredBackbuffer(double min_interval) override;
++  void CountNextPresent() override { m_count_next_present = true; }
++  void NoteFrameInterpolationShown(int game, int generated) override;
++  bool FrameInterpolationSuspended() const override;
+ 
+   bool PrepareFrameInterpolation() override;
+   const AbstractTexture* InterpolateFrame(const AbstractTexture* frame,
+@@ -101,6 +106,8 @@ private:
+   struct FrameInterpolation;
+   std::unique_ptr<FrameInterpolation> m_interpolation;
+   bool m_interpolation_unavailable = false;
++  bool m_deferred_bound = false;
++  bool m_count_next_present = false;
+ 
+   struct Upscale;
+   std::unique_ptr<Upscale> m_upscale;
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.mm b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+index b6a00fc1a9..e3e5096244 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -13,6 +13,8 @@
+ #include "VideoBackends/Metal/MTLVertexManager.h"
+ 
+ #include "VideoCommon/FramebufferManager.h"
++
++#include <utility>
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/VideoBackendBase.h"
+ 
+@@ -36,6 +38,7 @@
+ 
+ #ifdef NW_FRAMEGEN
+   NWFrameInterpolator interpolator;
++  NWDeferredPresent deferred;
+ #endif
+   std::unique_ptr<AbstractTexture> output;
+   std::shared_ptr<Times> times = std::make_shared<Times>();
+@@ -489,6 +492,10 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+   {
+     CheckForSurfaceChange();
+     CheckForSurfaceResize();
++#ifdef NW_FRAMEGEN
++    if (m_interpolation)
++      m_interpolation->deferred.Flush();
++#endif
+     m_drawable = MRCRetain([m_layer nextDrawable]);
+     m_backbuffer->UpdateBackbufferTexture([m_drawable texture]);
+     SetAndClearFramebuffer(m_backbuffer.get(), clear_color);
+@@ -508,6 +515,10 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+       // On the other hand, it helps Xcode's GPU captures start and stop on frame boundaries
+       // which is convenient.  Put it here as a default-off config, which we can override in Xcode.
+       // It also seems to improve frame pacing, so enable it by default with vsync
++#ifdef NW_FRAMEGEN
++      if (std::exchange(m_count_next_present, false))
++        NWFrameInterpolator::WatchDisplayed(m_drawable);
++#endif
+       if (g_ActiveConfig.iUsePresentDrawable == TriState::On ||
+           (g_ActiveConfig.iUsePresentDrawable == TriState::Auto && g_ActiveConfig.bVSyncActive))
+         [g_state_tracker->GetRenderCmdBuf() presentDrawable:m_drawable];
+@@ -542,6 +553,61 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+   }
+ }
+ 
++bool Metal::Gfx::BindDeferredBackbuffer(const ClearColor& clear_color)
++{
++#ifdef NW_FRAMEGEN
++  @autoreleasepool
++  {
++    if (m_interpolation)
++    {
++      m_interpolation->deferred.Flush();
++      if (id<MTLTexture> target = m_interpolation->deferred.Target(g_device, m_layer))
++      {
++        m_backbuffer->UpdateBackbufferTexture(target);
++        SetAndClearFramebuffer(m_backbuffer.get(), clear_color);
++        m_deferred_bound = true;
++        return true;
++      }
++    }
++  }
++#endif
++  return BindBackbuffer(clear_color);
++}
++
++void Metal::Gfx::PresentDeferredBackbuffer(double min_interval)
++{
++#ifdef NW_FRAMEGEN
++  if (std::exchange(m_deferred_bound, false))
++  {
++    @autoreleasepool
++    {
++      g_state_tracker->EndRenderPass();
++      g_state_tracker->FlushEncoders();
++      m_backbuffer->UpdateBackbufferTexture(nullptr);
++      m_interpolation->deferred.Schedule(g_queue, m_layer, min_interval * 0.67, min_interval);
++    }
++    return;
++  }
++#endif
++  PresentBackbufferAfter(min_interval);
++}
++
++void Metal::Gfx::NoteFrameInterpolationShown(int game, int generated)
++{
++#ifdef NW_FRAMEGEN
++  NWFrameInterpolator::NoteShown(game, generated);
++#endif
++}
++
++bool Metal::Gfx::FrameInterpolationSuspended() const
++{
++#ifdef NW_FRAMEGEN
++  return NWFrameInterpolator::Suspended();
++#else
++  return false;
++#endif
++}
++
+ bool Metal::Gfx::PrepareFrameInterpolation()
+ {
+ #ifdef NW_FRAMEGEN
+diff --git a/Source/Core/VideoCommon/AbstractGfx.h b/Source/Core/VideoCommon/AbstractGfx.h
+index 0bba98d74e..55487a5783 100644
+--- a/Source/Core/VideoCommon/AbstractGfx.h
++++ b/Source/Core/VideoCommon/AbstractGfx.h
+@@ -119,6 +119,14 @@ public:
+     return nullptr;
+   }
+   virtual void ResetFrameInterpolation() {}
++  virtual bool BindDeferredBackbuffer(const ClearColor& clear_color)
++  {
++    return BindBackbuffer(clear_color);
++  }
++  virtual void PresentDeferredBackbuffer(double min_interval) { PresentBackbufferAfter(min_interval); }
++  virtual void CountNextPresent() {}
++  virtual void NoteFrameInterpolationShown(int game, int generated) {}
++  virtual bool FrameInterpolationSuspended() const { return false; }
+   struct FrameInterpolationTimes
+   {
+     u32 count = 0;
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 92dab4fdc8..4cd8e08f1f 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -3,10 +3,12 @@
+ 
+ #include "VideoCommon/Present.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <optional>
++#include <utility>
+ 
+ #include "Common/ChunkFile.h"
+ #include "Core/Config/GraphicsSettings.h"
+@@ -956,7 +958,8 @@ void Presenter::Present(PresentInfo* present_info)
+ 
+   const AbstractTexture* in_between = nullptr;
+   std::optional<TimePoint> present_time;
+-  if (g_nw_frame_interpolation.load(std::memory_order_relaxed) == 0)
++  if (g_nw_frame_interpolation.load(std::memory_order_relaxed) == 0 ||
++      g_gfx->FrameInterpolationSuspended())
+   {
+     StopFrameInterpolation();
+   }
+@@ -996,6 +999,8 @@ void Presenter::Present(PresentInfo* present_info)
+   // Present to the window system.
+   {
+     std::lock_guard<std::mutex> guard(m_swap_mutex);
++    if (m_interp_running && std::exchange(m_interp_new_image, false))
++      g_gfx->CountNextPresent();
+ 
+     if (present_info != nullptr)
+     {
+@@ -1014,7 +1019,7 @@ void Presenter::Present(PresentInfo* present_info)
+ 
+   if (in_between)
+   {
+-    const bool real_bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
++    const bool real_bound = g_gfx->BindDeferredBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+     if (real_bound)
+     {
+       DrawXFB(nullptr, upscaled);
+@@ -1023,7 +1028,7 @@ void Presenter::Present(PresentInfo* present_info)
+     }
+ 
+     std::lock_guard<std::mutex> guard(m_swap_mutex);
+-    g_gfx->PresentBackbufferAfter(InterpolationPeriod() * 0.9);
++    g_gfx->PresentDeferredBackbuffer(InterpolationPeriod() * 0.9);
+   }
+ 
+   if (m_xfb_entry)
+@@ -1108,8 +1113,10 @@ bool Presenter::UpdateFrameInterpolation(const PresentInfo& present_info, TimePo
+     if (m_interp_engaged)
+       return false;
+     m_interp_shown_frames++;
++    m_interp_new_image = false;
+     return true;
+   }
++  m_interp_new_image = true;
+ 
+   const double interval = m_interp_last_frame == TimePoint{} ?
+                               0.0 :
+@@ -1129,28 +1136,48 @@ bool Presenter::UpdateFrameInterpolation(const PresentInfo& present_info, TimePo
+                             interval :
+                             m_interp_interval + (interval - m_interp_interval) * 0.25;
+     const double refreshes = m_interp_interval / InterpolationPeriod();
++    const bool was_engaged = m_interp_engaged;
+     if (!m_interp_engaged && refreshes > 1.6)
+       m_interp_engaged = true;
+-    else if (m_interp_engaged && refreshes < 1.3)
++    else if (m_interp_engaged &&
++             (refreshes < 1.15 ||
++              (refreshes < 1.3 &&
++               std::chrono::duration<double>(now - m_interp_engaged_at).count() > 1.0)))
+       m_interp_engaged = false;
++    if (m_interp_engaged != was_engaged)
++    {
++      m_interp_engaged_at = now;
++      m_interp_switches++;
++    }
+   }
+   m_interp_cadence =
+       !m_interp_engaged ? 1 : (m_interp_interval / InterpolationPeriod() > 2.5 ? 3 : 2);
+ 
++  m_interp_slots =
++      m_interp_engaged && interval > 0.0 ?
++          std::min(m_interp_slots + interval / InterpolationPeriod() - 1.0, 1.5) :
++          0.0;
+   float phase = -1.0f;
+-  if (m_interp_engaged && interval / InterpolationPeriod() >= 1.3)
+-    phase = m_interp_cadence == 3 ? 1.0f / 3.0f : 0.5f;
++  if (m_interp_engaged && m_interp_slots >= 0.95 && interval / InterpolationPeriod() >= 1.3)
++  {
++    m_interp_slots -= 1.0;
++    phase = std::clamp(static_cast<float>(1.0 - InterpolationPeriod() / interval), 0.3f, 0.7f);
++  }
+   *in_between = g_gfx->InterpolateFrame(m_xfb_entry->texture.get(), m_xfb_rect, phase);
+   m_interp_shown_frames += *in_between ? 2 : 1;
++  g_gfx->NoteFrameInterpolationShown(1, *in_between ? 1 : 0);
+ 
+   const double elapsed = std::chrono::duration<double>(now - m_interp_log_start).count();
+   if (elapsed >= 2.0)
+   {
+     const auto times = g_gfx->TakeFrameInterpolationTimes();
+     fprintf(stdout,
+-            "NWFRAMEGEN game_fps=%.1f shown_fps=%.1f gpu_ms_avg=%.2f gpu_ms_max=%.2f cadence=%d\n",
++            "NWFRAMEGEN game_fps=%.1f shown_fps=%.1f gpu_ms_avg=%.2f gpu_ms_max=%.2f cadence=%d "
++            "switches=%u\n",
+             m_interp_game_frames / elapsed, m_interp_shown_frames / elapsed,
+-            times.count ? times.total_ms / times.count : 0.0, times.max_ms, m_interp_cadence);
++            times.count ? times.total_ms / times.count : 0.0, times.max_ms, m_interp_cadence,
++            m_interp_switches);
++    m_interp_switches = 0;
+     m_interp_log_start = now;
+     m_interp_game_frames = 0;
+     m_interp_shown_frames = 0;
+@@ -1165,6 +1192,8 @@ void Presenter::StopFrameInterpolation()
+   g_gfx->ResetFrameInterpolation();
+   m_interp_running = false;
+   m_interp_engaged = false;
++  m_interp_new_image = false;
++  m_interp_slots = 0.0;
+   m_interp_cadence = 0;
+   m_interp_last_frame = {};
+   m_interp_interval = 0.0;
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 06f613df9a..03845eefa6 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -144,7 +144,11 @@ private:
+ 
+   bool m_interp_running = false;
+   bool m_interp_engaged = false;
++  bool m_interp_new_image = false;
+   int m_interp_cadence = 0;
++  u32 m_interp_switches = 0;
++  double m_interp_slots = 0.0;
++  TimePoint m_interp_engaged_at{};
+   TimePoint m_interp_last_frame{};
+   double m_interp_interval = 0.0;
+   TimePoint m_interp_log_start{};

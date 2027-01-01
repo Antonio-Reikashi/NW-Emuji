@@ -1,0 +1,652 @@
+diff --git a/vita3k/modules/SceAtrac/SceAtrac.cpp b/vita3k/modules/SceAtrac/SceAtrac.cpp
+index c56ed7abca..14dad6bfcd 100644
+--- a/vita3k/modules/SceAtrac/SceAtrac.cpp
++++ b/vita3k/modules/SceAtrac/SceAtrac.cpp
+@@ -86,6 +86,9 @@ struct SceAtracStreamInfo {
+     SceUInt32 writableSize;
+ };
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "atrac_service.inc"
++#else
+ EXPORT(SceInt32, sceAtracAddStreamData, SceInt32 atracHandle, SceUInt32 addSize) {
+     TRACY_FUNC(sceAtracAddStreamData, atracHandle, addSize);
+     return UNIMPLEMENTED();
+@@ -371,3 +374,4 @@ EXPORT(SceInt32, sceAtracSetSubBuffer, SceInt32 atracHandle, Ptr<SceUChar8> pSub
+ 
+     return UNIMPLEMENTED();
+ }
++#endif
+diff --git a/vita3k/modules/SceAtrac/atrac_service.inc b/vita3k/modules/SceAtrac/atrac_service.inc
+new file mode 100644
+index 0000000000..1d929edd6e
+--- /dev/null
++++ b/vita3k/modules/SceAtrac/atrac_service.inc
+@@ -0,0 +1,603 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++
++#include <codec/state.h>
++#include <emuenv/state.h>
++#include <kernel/state.h>
++
++#include <array>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <vector>
++
++namespace {
++constexpr uint32_t atrac_handle_base = 0x20030000;
++constexpr uint32_t atrac_max_output = 2048;
++constexpr uint32_t atrac_loop_resettable = 1;
++constexpr uint32_t status_all_decoded = 1, status_all_on_memory = 2, status_nonloop_on_memory = 4;
++constexpr int atrac_infinite = -1;
++constexpr std::array<uint8_t, 16> at9_guid = {0xD2, 0x42, 0xE1, 0x47, 0xBA, 0x36, 0x8D, 0x4D, 0x88, 0xFC, 0x61, 0x65, 0x4F, 0x8C, 0x83, 0x6C};
++
++struct At9Header {
++    uint32_t channels = 0, rate = 0, block = 0, block_samples = 0, config = 0;
++    uint32_t total = 0, delay = 0;
++    int32_t loop_start = -1, loop_end = -1;
++    uint32_t data_offset = 0, data_size = 0;
++};
++
++uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24; }
++uint16_t le16(const uint8_t *p) { return uint16_t(p[0] | p[1] << 8); }
++
++uint32_t parse_at9(const uint8_t *p, uint32_t size, At9Header &h) {
++    if (size < 12)
++        return SCE_ATRAC_ERROR_READ_SIZE_IS_TOO_SMALL;
++    if (memcmp(p, "RIFF", 4) || memcmp(p + 8, "WAVE", 4))
++        return SCE_ATRAC_ERROR_INVALID_DATA;
++    bool fmt = false, fact = false;
++    uint32_t pos = 12;
++    for (;;) {
++        if (pos + 8 > size)
++            return SCE_ATRAC_ERROR_READ_SIZE_IS_TOO_SMALL;
++        const uint8_t *chunk = p + pos;
++        const uint32_t length = le32(chunk + 4);
++        if (!memcmp(chunk, "data", 4)) {
++            if (!fmt || !fact)
++                return SCE_ATRAC_ERROR_INVALID_DATA;
++            h.data_offset = pos + 8;
++            h.data_size = length;
++            return 0;
++        }
++        if (uint64_t(pos) + 8 + length > size)
++            return SCE_ATRAC_ERROR_READ_SIZE_IS_TOO_SMALL;
++        const uint8_t *body = chunk + 8;
++        if (!memcmp(chunk, "fmt ", 4)) {
++            if (length < 0x34 || le16(body) != 0xFFFE)
++                return SCE_ATRAC_ERROR_INVALID_DATA;
++            if (memcmp(body + 24, at9_guid.data(), at9_guid.size()))
++                return SCE_ATRAC_ERROR_UNSUPPORTED_DATA;
++            h.channels = le16(body + 2);
++            h.rate = le32(body + 4);
++            h.block = le16(body + 12);
++            h.block_samples = le16(body + 18);
++            h.config = le32(body + 44);
++            fmt = h.channels && h.block && h.block_samples;
++        } else if (!memcmp(chunk, "fact", 4)) {
++            if (length < 8)
++                return SCE_ATRAC_ERROR_INVALID_DATA;
++            h.total = le32(body);
++            h.delay = le32(body + 4);
++            fact = h.total != 0;
++        } else if (!memcmp(chunk, "smpl", 4)) {
++            if (length >= 36 + 24 && le32(body + 28)) {
++                h.loop_start = int32_t(le32(body + 36 + 8));
++                h.loop_end = int32_t(le32(body + 36 + 12));
++            }
++        }
++        pos += 8 + length + (length & 1);
++    }
++}
++
++struct AtracHandle {
++    At9Header header;
++    Address buffer = 0;
++    uint32_t buffer_size = 0;
++    uint32_t channels = 0, frame_samples = 0, bit_rate = 0;
++    bool on_memory = false;
++    std::unique_ptr<Atrac9DecoderState> decoder;
++    int32_t end = 0, loop_start = 0, loop_end = 0;
++    bool has_loop = false;
++    int32_t loop_num = 0;
++    uint32_t position = 0, output_samples = 0;
++    bool finished = false;
++    std::vector<uint8_t> pending;
++    uint32_t data_cursor = 0;
++    uint32_t frame_in_block = 0, block_left = 0;
++    std::vector<int16_t> decoded;
++    uint32_t decoded_skip = 0;
++    uint64_t decoded_at = 0;
++    uint32_t file_read = 0, write_offset = 0;
++};
++
++struct AtracState {
++    std::mutex mutex;
++    bool created = false;
++    uint32_t total_channels = 0, used_channels = 0;
++    std::map<int, AtracHandle> handles;
++};
++
++AtracHandle *find(AtracState &s, int id) {
++    auto it = s.handles.find(id);
++    return it == s.handles.end() ? nullptr : &it->second;
++}
++
++uint32_t block_of(const AtracHandle &a, uint64_t delayed_sample) { return uint32_t(delayed_sample / a.header.block_samples); }
++
++uint32_t block_offset(const AtracHandle &a, uint64_t delayed_sample) { return block_of(a, delayed_sample) * a.header.block; }
++
++int64_t remain(const AtracHandle &a) {
++    if (a.finished)
++        return 0;
++    if (a.has_loop && a.loop_num == atrac_infinite)
++        return -1;
++    int64_t left = int64_t(a.end) + 1 - a.position;
++    if (a.has_loop && a.loop_num > 0)
++        left += int64_t(a.loop_num) * (a.loop_end - a.loop_start + 1);
++    return left;
++}
++
++uint32_t status(const AtracHandle &a) {
++    uint32_t flags = a.finished ? status_all_decoded : 0;
++    if (a.on_memory)
++        flags |= status_all_on_memory;
++    else if (a.data_cursor + a.pending.size() >= a.header.data_size)
++        flags |= status_nonloop_on_memory;
++    return flags;
++}
++
++void seek(AtracHandle &a, uint32_t position) {
++    const uint64_t target = uint64_t(position) + a.header.delay;
++    const uint32_t first = block_of(a, target) ? block_of(a, target) - 1 : 0;
++    a.decoder = std::make_unique<Atrac9DecoderState>(a.header.config);
++    a.position = position;
++    a.decoded.clear();
++    a.decoded_at = uint64_t(first) * a.header.block_samples;
++    a.decoded_skip = uint32_t(target - a.decoded_at);
++    a.frame_in_block = 0;
++    a.block_left = a.header.block;
++    const uint32_t offset = first * a.header.block;
++    if (a.on_memory) {
++        a.data_cursor = offset;
++        a.pending.clear();
++    } else if (offset >= a.data_cursor && offset - a.data_cursor <= a.pending.size()) {
++        a.pending.erase(a.pending.begin(), a.pending.begin() + (offset - a.data_cursor));
++        a.data_cursor = offset;
++    } else {
++        a.pending.clear();
++        a.data_cursor = offset;
++        a.file_read = a.header.data_offset + offset;
++    }
++}
++
++uint32_t available(const AtracHandle &a, MemState &mem) {
++    if (a.on_memory)
++        return a.header.data_size - a.data_cursor;
++    return uint32_t(a.pending.size());
++}
++
++const uint8_t *data_at(const AtracHandle &a, MemState &mem) {
++    if (a.on_memory)
++        return Ptr<const uint8_t>(a.buffer + a.header.data_offset + a.data_cursor).get(mem);
++    return a.pending.data();
++}
++
++void consume(AtracHandle &a, uint32_t bytes) {
++    if (!a.on_memory)
++        a.pending.erase(a.pending.begin(), a.pending.begin() + std::min<size_t>(bytes, a.pending.size()));
++    a.data_cursor += bytes;
++}
++
++bool decode_frame(AtracHandle &a, MemState &mem) {
++    if (a.frame_in_block == 0) {
++        const uint32_t need = std::min(a.header.block, a.header.data_size - a.data_cursor);
++        if (!need || available(a, mem) < need)
++            return false;
++    }
++    const uint8_t *src = data_at(a, mem);
++    if (!a.decoder->send(src, 0))
++        return false;
++    uint32_t used = a.decoder->es_size_used;
++    std::vector<int16_t> frame(size_t(a.frame_samples) * a.channels);
++    DecoderSize size{};
++    a.decoder->receive(reinterpret_cast<uint8_t *>(frame.data()), &size);
++    a.decoded.insert(a.decoded.end(), frame.begin(), frame.end());
++    a.frame_in_block = (a.frame_in_block + 1) % (a.header.block_samples / a.frame_samples);
++    consume(a, std::min(used, a.header.data_size - a.data_cursor));
++    return true;
++}
++}
++
++LIBRARY_INIT(SceAtrac) {
++    emuenv.kernel.obj_store.create<AtracState>();
++}
++
++EXPORT(SceInt32, sceAtracQueryDecoderGroupMemSize, SceUInt32 atracType, const SceAtracDecoderGroup *group) {
++    if (!group)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (group->size != sizeof(SceAtracDecoderGroup))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_SIZE);
++    if (group->wordLength != SCE_ATRAC_WORD_LENGTH_16BITS)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_WORD_LENGTH);
++    if (atracType != SCE_ATRAC_TYPE_AT9)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_TYPE);
++    if (!group->totalCh || group->totalCh > SCE_ATRAC_AT9_MAX_TOTAL_CH)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_TOTAL_CH);
++    return SceInt32(0x400 * group->totalCh);
++}
++
++EXPORT(SceInt32, sceAtracCreateDecoderGroup, SceUInt32 atracType, const SceAtracDecoderGroup *group, Ptr<void> work, SceInt32 initAudiodec) {
++    if (!group)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (group->size != sizeof(SceAtracDecoderGroup))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_SIZE);
++    if (group->wordLength != SCE_ATRAC_WORD_LENGTH_16BITS)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_WORD_LENGTH);
++    if (!work)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (work.address() & (SCE_ATRAC_ALIGNMENT_SIZE - 1))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_ALIGNMENT);
++    if (atracType != SCE_ATRAC_TYPE_AT9)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_TYPE);
++    if (!group->totalCh || group->totalCh > SCE_ATRAC_AT9_MAX_TOTAL_CH)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_TOTAL_CH);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    if (s.created)
++        return RET_ERROR(SCE_ATRAC_ERROR_ALREADY_CREATED);
++    if (initAudiodec) {
++        SceAudiodecInitParam param{};
++        param.size = sizeof(param.at9);
++        param.at9.totalCh = group->totalCh;
++        const SceInt32 res = CALL_EXPORT(sceAudiodecInitLibrary, SCE_AUDIODEC_TYPE_AT9, &param);
++        if (res < 0)
++            return res;
++    }
++    s.created = true;
++    s.total_channels = group->totalCh;
++    s.used_channels = 0;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracDeleteDecoderGroup, SceUInt32 atracType, SceInt32 termAudiodec) {
++    if (atracType != SCE_ATRAC_TYPE_AT9)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_TYPE);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    if (!s.created)
++        return RET_ERROR(SCE_ATRAC_ERROR_NOT_CREATED);
++    if (!s.handles.empty())
++        return RET_ERROR(SCE_ATRAC_ERROR_REMAIN_VALID_HANDLE);
++    if (termAudiodec) {
++        const SceInt32 res = CALL_EXPORT(sceAudiodecTermLibrary, SCE_AUDIODEC_TYPE_AT9);
++        if (res < 0)
++            return res;
++    }
++    s.created = false;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracGetDecoderGroupInfo, SceUInt32 atracType, SceAtracDecoderGroup *created, SceAtracDecoderGroup *available) {
++    if (!created || !available)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (created->size != sizeof(SceAtracDecoderGroup) || available->size != sizeof(SceAtracDecoderGroup))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_SIZE);
++    if (atracType != SCE_ATRAC_TYPE_AT9)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_TYPE);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    if (!s.created)
++        return RET_ERROR(SCE_ATRAC_ERROR_NOT_CREATED);
++    created->wordLength = available->wordLength = SCE_ATRAC_WORD_LENGTH_16BITS;
++    created->totalCh = s.total_channels;
++    available->totalCh = s.total_channels - s.used_channels;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracSetDataAndAcquireHandle, Ptr<SceUChar8> buffer, SceUInt32 readSize, SceUInt32 bufferSize) {
++    if (!buffer)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (bufferSize & (SCE_ATRAC_ALIGNMENT_SIZE - 1))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_ALIGNMENT);
++    if (readSize > bufferSize)
++        return RET_ERROR(SCE_ATRAC_ERROR_READ_SIZE_OVER_BUFFER);
++    if (!is_valid_addr_len(emuenv.mem, buffer.address(), bufferSize))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    if (!s.created)
++        return RET_ERROR(SCE_ATRAC_ERROR_NOT_CREATED);
++    AtracHandle a;
++    if (const uint32_t err = parse_at9(buffer.get(emuenv.mem), readSize, a.header))
++        return RET_ERROR(err);
++    const auto &h = a.header;
++    if (!h.data_size || h.block_samples % 256 || h.delay >= h.total + h.block_samples)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_DATA);
++    if (h.channels > s.total_channels - s.used_channels)
++        return RET_ERROR(SCE_ATRAC_ERROR_SHORTAGE_OF_CH);
++    int id = atrac_handle_base;
++    while (s.handles.contains(id))
++        ++id;
++    a.buffer = buffer.address();
++    a.buffer_size = bufferSize;
++    a.decoder = std::make_unique<Atrac9DecoderState>(h.config);
++    a.channels = a.decoder->get(DecoderQuery::CHANNELS);
++    a.frame_samples = a.decoder->get(DecoderQuery::AT9_SAMPLE_PER_FRAME);
++    a.bit_rate = a.decoder->get(DecoderQuery::BIT_RATE);
++    if (a.channels != h.channels || !a.frame_samples || a.decoder->get(DecoderQuery::AT9_SAMPLE_PER_SUPERFRAME) != h.block_samples)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_DATA);
++    a.end = int32_t(h.total) - 1;
++    a.has_loop = h.loop_start >= int32_t(h.delay) && h.loop_end >= h.loop_start;
++    a.loop_start = a.has_loop ? h.loop_start - int32_t(h.delay) : 0;
++    a.loop_end = a.has_loop ? std::min(h.loop_end - int32_t(h.delay), a.end) : a.end;
++    a.output_samples = a.frame_samples;
++    a.on_memory = uint64_t(h.data_offset) + h.data_size <= readSize;
++    if (!a.on_memory) {
++        const uint32_t have = readSize > h.data_offset ? readSize - h.data_offset : 0;
++        const uint8_t *start = buffer.get(emuenv.mem) + h.data_offset;
++        a.pending.assign(start, start + have);
++        a.file_read = readSize;
++        a.write_offset = readSize % bufferSize;
++    }
++    seek(a, 0);
++    s.used_channels += h.channels;
++    s.handles.emplace(id, std::move(a));
++    return id;
++}
++
++EXPORT(SceInt32, sceAtracReleaseHandle, SceInt32 handle) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    s.used_channels -= a->header.channels;
++    s.handles.erase(handle);
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracGetContentInfo, SceInt32 handle, SceAtracContentInfo *info) {
++    if (!info)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (info->size != sizeof(SceAtracContentInfo))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_SIZE);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    const auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    const auto &h = a->header;
++    info->atracType = SCE_ATRAC_TYPE_AT9;
++    info->channel = h.channels;
++    info->samplingRate = h.rate;
++    info->endSample = a->end;
++    info->loopStartSample = a->loop_start;
++    info->loopEndSample = a->loop_end;
++    info->bitRate = a->bit_rate;
++    info->fixedEncBlockSize = h.block;
++    info->fixedEncBlockSample = h.block_samples;
++    info->frameSample = a->frame_samples;
++    const uint32_t first = block_offset(*a, uint64_t(a->loop_start) + h.delay);
++    const uint32_t last = block_offset(*a, uint64_t(a->loop_end) + h.delay) + h.block;
++    info->loopBlockOffset = h.data_offset + first;
++    info->loopBlockSize = std::min(last, h.data_size) - first;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracDecode, SceInt32 handle, Ptr<void> output, Ptr<SceUInt32> outputSamples, Ptr<SceUInt32> decoderStatus) {
++    if (!output || !outputSamples || !decoderStatus)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (output.address() & 1)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_ALIGNMENT);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    if (a->finished)
++        return RET_ERROR(SCE_ATRAC_ERROR_ALL_DATA_WAS_DECODED);
++    const bool repeats = a->has_loop && a->loop_num != 0;
++    const uint32_t stop = uint32_t((repeats ? a->loop_end : a->end) + 1);
++    const uint32_t want = std::min(a->output_samples, stop - a->position);
++    const size_t want_values = size_t(want) * a->channels;
++    if (!is_valid_addr_len(emuenv.mem, output.address(), uint32_t(want_values * 2)))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    while (a->decoded.size() < size_t(a->decoded_skip) * a->channels + want_values) {
++        if (!decode_frame(*a, emuenv.mem)) {
++            if (a->decoded.size() > size_t(a->decoded_skip) * a->channels)
++                break;
++            return RET_ERROR(SCE_ATRAC_ERROR_DATA_SHORTAGE_IN_BUFFER);
++        }
++        const size_t drop = std::min(a->decoded.size(), size_t(a->decoded_skip) * a->channels);
++        a->decoded.erase(a->decoded.begin(), a->decoded.begin() + drop);
++        a->decoded_skip -= uint32_t(drop / a->channels);
++    }
++    const size_t produced = std::min(want_values, a->decoded.size());
++    std::memcpy(output.get(emuenv.mem), a->decoded.data(), produced * 2);
++    a->decoded.erase(a->decoded.begin(), a->decoded.begin() + produced);
++    a->position += uint32_t(produced / a->channels);
++    if (a->position == stop) {
++        if (repeats) {
++            if (a->loop_num > 0)
++                --a->loop_num;
++            seek(*a, uint32_t(a->loop_start));
++        } else {
++            a->finished = true;
++        }
++    }
++    *outputSamples.get(emuenv.mem) = uint32_t(produced / a->channels);
++    *decoderStatus.get(emuenv.mem) = status(*a);
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracGetStreamInfo, SceInt32 handle, SceAtracStreamInfo *info) {
++    if (!info)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    if (info->size != sizeof(SceAtracStreamInfo))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_SIZE);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    const auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    if (a->on_memory || a->finished) {
++        info->pWritePosition = Ptr<SceUChar8>(a->buffer);
++        info->readPosition = 0;
++        info->writableSize = 0;
++        return 0;
++    }
++    const uint32_t file_end = a->header.data_offset + a->header.data_size;
++    const uint32_t queued = uint32_t(a->pending.size());
++    const uint32_t room = a->buffer_size > queued ? a->buffer_size - queued : 0;
++    const uint32_t contiguous = a->buffer_size - a->write_offset;
++    const uint32_t left = file_end > a->file_read ? file_end - a->file_read : 0;
++    info->pWritePosition = Ptr<SceUChar8>(a->buffer + a->write_offset);
++    info->readPosition = a->file_read;
++    info->writableSize = std::min({room, contiguous, left});
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracAddStreamData, SceInt32 handle, SceUInt32 addSize) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    if (a->on_memory)
++        return addSize ? RET_ERROR(SCE_ATRAC_ERROR_ADDED_DATA_IS_TOO_BIG) : 0;
++    const uint32_t file_end = a->header.data_offset + a->header.data_size;
++    const uint32_t queued = uint32_t(a->pending.size());
++    const uint32_t limit = std::min({a->buffer_size - std::min(queued, a->buffer_size), a->buffer_size - a->write_offset,
++        file_end > a->file_read ? file_end - a->file_read : 0u});
++    if (addSize > limit)
++        return RET_ERROR(SCE_ATRAC_ERROR_ADDED_DATA_IS_TOO_BIG);
++    const uint8_t *src = Ptr<const uint8_t>(a->buffer + a->write_offset).get(emuenv.mem);
++    a->pending.insert(a->pending.end(), src, src + addSize);
++    a->file_read += addSize;
++    a->write_offset = (a->write_offset + addSize) % a->buffer_size;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracIsSubBufferNeeded, SceInt32 handle) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    return find(s, handle) ? 0 : RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++}
++
++EXPORT(SceInt32, sceAtracGetSubBufferInfo, SceInt32 handle, Ptr<SceUInt32> readPosition, Ptr<SceUInt32> minSubBufferSize, Ptr<SceUInt32> dataSize) {
++    if (!readPosition || !minSubBufferSize || !dataSize)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    return find(s, handle) ? RET_ERROR(SCE_ATRAC_ERROR_NO_NEED_SUB_BUFFER) : RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++}
++
++EXPORT(SceInt32, sceAtracSetSubBuffer, SceInt32 handle, Ptr<SceUChar8> subBuffer, SceUInt32 subBufferSize) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    return find(s, handle) ? RET_ERROR(SCE_ATRAC_ERROR_NO_NEED_SUB_BUFFER) : RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++}
++
++EXPORT(SceInt32, sceAtracSetLoopNum, SceInt32 handle, SceInt32 loopNum) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    if (loopNum < atrac_infinite || (!a->has_loop && loopNum != 0))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_LOOP_NUM);
++    a->loop_num = loopNum;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracSetOutputSamples, SceInt32 handle, SceUInt32 samples) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    if (!samples || samples > atrac_max_output || samples % a->frame_samples)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_MAX_OUTPUT_SAMPLES);
++    a->output_samples = samples;
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracResetNextOutputPosition, SceInt32 handle, SceUInt32 sample) {
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    if (sample > uint32_t(a->end))
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_SAMPLE);
++    a->finished = false;
++    a->loop_num = 0;
++    seek(*a, sample);
++    return 0;
++}
++
++template <class T, class F>
++static SceInt32 atrac_query(EmuEnvState &emuenv, SceInt32 handle, Ptr<T> out, F &&value) {
++    if (!out)
++        return SceInt32(SCE_ATRAC_ERROR_INVALID_POINTER);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    const auto *a = find(s, handle);
++    if (!a)
++        return SceInt32(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    *out.get(emuenv.mem) = T(value(*a));
++    return 0;
++}
++
++EXPORT(SceInt32, sceAtracGetDecoderStatus, SceInt32 handle, Ptr<SceUInt32> out) {
++    return atrac_query(emuenv, handle, out, [](const AtracHandle &a) { return status(a); });
++}
++EXPORT(SceInt32, sceAtracGetInternalError, SceInt32 handle, Ptr<SceInt32> out) {
++    return atrac_query(emuenv, handle, out, [](const AtracHandle &) { return 0; });
++}
++EXPORT(SceInt32, sceAtracGetOutputSamples, SceInt32 handle, Ptr<SceUInt32> out) {
++    return atrac_query(emuenv, handle, out, [](const AtracHandle &a) { return a.output_samples; });
++}
++EXPORT(SceInt32, sceAtracGetRemainSamples, SceInt32 handle, Ptr<SceLong64> out) {
++    return atrac_query(emuenv, handle, out, [](const AtracHandle &a) { return remain(a); });
++}
++EXPORT(SceInt32, sceAtracGetOutputableSamples, SceInt32 handle, Ptr<SceLong64> out) {
++    return atrac_query(emuenv, handle, out, [](const AtracHandle &a) -> int64_t {
++        const int64_t left = remain(a);
++        if (a.on_memory || left <= 0)
++            return left;
++        const uint32_t frames = a.header.block_samples / a.frame_samples;
++        uint64_t bytes = a.pending.size();
++        uint64_t ready_frames = 0;
++        if (a.frame_in_block) {
++            const uint32_t current = uint32_t(std::max(0, a.decoder->superframe_data_left));
++            ready_frames = frames - a.frame_in_block;
++            bytes = bytes > current ? bytes - current : 0;
++        }
++        ready_frames += bytes / a.header.block * frames;
++        const int64_t ready = int64_t(ready_frames * a.frame_samples + a.decoded.size() / a.channels) - a.decoded_skip;
++        return std::max<int64_t>(0, std::min(ready, left));
++    });
++}
++EXPORT(SceInt32, sceAtracGetNextOutputPosition, SceInt32 handle, Ptr<SceUInt32> out) {
++    if (!out)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    const auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    *out.get(emuenv.mem) = a->position;
++    return a->finished ? RET_ERROR(SCE_ATRAC_ERROR_ALL_DATA_WAS_DECODED) : 0;
++}
++EXPORT(SceInt32, sceAtracGetLoopInfo, SceInt32 handle, Ptr<SceInt32> loopNum, Ptr<SceUInt32> loopStatus) {
++    if (!loopNum || !loopStatus)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_POINTER);
++    auto &s = *emuenv.kernel.obj_store.get<AtracState>();
++    const std::lock_guard lock(s.mutex);
++    const auto *a = find(s, handle);
++    if (!a)
++        return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
++    *loopNum.get(emuenv.mem) = a->loop_num;
++    *loopStatus.get(emuenv.mem) = a->finished ? 0 : atrac_loop_resettable;
++    return 0;
++}
++EXPORT(SceInt32, sceAtracGetVacantSize, SceInt32 handle, Ptr<SceUInt32> out) {
++    return atrac_query(emuenv, handle, out, [](const AtracHandle &a) -> uint32_t {
++        if (a.on_memory)
++            return 0;
++        const uint32_t queued = uint32_t(a.pending.size());
++        return a.buffer_size > queued ? a.buffer_size - queued : 0;
++    });
++}
+diff --git a/vita3k/modules/firmware_hle.h b/vita3k/modules/firmware_hle.h
+index bcbfff451e..4559903ee0 100644
+--- a/vita3k/modules/firmware_hle.h
++++ b/vita3k/modules/firmware_hle.h
+@@ -12,6 +12,7 @@ inline bool has_service(std::string_view path) {
+         return true;
+ #endif
+     return path == "vs0:sys/external/libsystemgesture.suprx"
++        || path == "vs0:sys/external/libatrac.suprx"
+         || path == "vs0:sys/external/libfiber.suprx"
+         || path == "vs0:sys/external/libsas.suprx"
+         || path == "vs0:sys/external/libpgf.suprx"
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index a91d20a406..0a261bbf70 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -24,6 +24,7 @@ LIBRARY(SceFiber)
+ LIBRARY(taihen)
+ LIBRARY(SceSharedFb)
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++LIBRARY(SceAtrac)
+ LIBRARY(SceNetAdhocMatching)
+ LIBRARY(ScePgf)
+ LIBRARY(SceSas)

@@ -1,0 +1,302 @@
+diff --git a/external/CMakeLists.txt b/external/CMakeLists.txt
+index ba27d08ff7..b98f8c536b 100644
+--- a/external/CMakeLists.txt
++++ b/external/CMakeLists.txt
+@@ -386,7 +386,9 @@ add_library(crypto INTERFACE)
+ target_link_libraries(crypto INTERFACE OpenSSL::Crypto)
+ 
+ # Must be after openssl
+-add_subdirectory(psvpfstools)
++if(NOT NWVITA_DECRYPTED_ONLY)
++	add_subdirectory(psvpfstools)
++endif()
+ 
+ find_package(CURL QUIET)
+ if(NOT CURL_FOUND)
+diff --git a/vita3k/app/src/app.cpp b/vita3k/app/src/app.cpp
+index 37e9b67d2d..39aefd1dbb 100644
+--- a/vita3k/app/src/app.cpp
++++ b/vita3k/app/src/app.cpp
+@@ -254,7 +254,6 @@ bool setup_game_launch(EmuEnvState &emuenv, const std::string &app_path, const b
+     if (!set_app_info(emuenv, app_path))
+         return false;
+ 
+-    get_license(emuenv, emuenv.io.title_id, emuenv.io.content_id);
+     if (update_last_time_used)
+         update_last_time_app_used(emuenv, app_path);
+     set_current_config(emuenv, app_path);
+diff --git a/vita3k/app/src/apps_list.cpp b/vita3k/app/src/apps_list.cpp
+index e24ff06394..e18a0e88ba 100644
+--- a/vita3k/app/src/apps_list.cpp
++++ b/vita3k/app/src/apps_list.cpp
+@@ -587,10 +587,6 @@ void delete_app(EmuEnvState &emuenv, const std::string &app_path) {
+         else if (shared_data.addcont)
+             LOG_WARN("Keeping addcont '{}' because another installed app uses it.", addcont_id);
+ 
+-        const auto license{ emuenv.vita_fs_path / "ux0/license" / title_id };
+-        if (fs::exists(license))
+-            fs::remove_all(license);
+-
+         const auto patch{ emuenv.vita_fs_path / "ux0/patch" / title_id };
+         if (fs::exists(patch))
+             fs::remove_all(patch);
+diff --git a/vita3k/config/src/config.cpp b/vita3k/config/src/config.cpp
+index d86c4dcf0f..0950032656 100644
+--- a/vita3k/config/src/config.cpp
++++ b/vita3k/config/src/config.cpp
+@@ -421,13 +421,6 @@ ExitCode init_config(Config &cfg, int argc, char **argv, const Root &root_paths,
+         ->default_str({})->group("Input");
+     input->add_option("--deleted-id,-d", command_line.delete_title_id, "Title ID of installed app to delete")
+         ->default_str({})->transform(installed_app_transformer)->group("Input");
+-    input->add_option("--firmware", command_line.pup_path, "Path to the firmware file (.pup extension) to install");
+-    auto input_pkg = input->add_option("--pkg", command_line.pkg_path, "Path to the app file (.pkg extension) to install")
+-        ->default_str({})->group("Input");
+-    auto input_zrif = input->add_option("--zrif", command_line.pkg_zrif, "zrif to decode the app (base64 format)")
+-        ->default_str({})->group("Input");
+-    input_pkg->needs(input_zrif);
+-    input_zrif->needs(input_pkg);
+ 
+     auto config = app.add_option_group("Configuration", "Modify Vita3K's config.yml file");
+     config->add_flag("--archive-log,-A", command_line.archive_log, "Make a duplicate of the log file with TITLE_ID and Game ID as title")
+@@ -483,15 +476,6 @@ ExitCode init_config(Config &cfg, int argc, char **argv, const Root &root_paths,
+         cfg.delete_title_id = std::move(command_line.delete_title_id);
+         return QuitRequested;
+     }
+-    if (command_line.pup_path.has_value()) {
+-        cfg.pup_path = std::move(command_line.pup_path);
+-        return QuitRequested;
+-    }
+-    if (command_line.pkg_path.has_value() && command_line.pkg_zrif.has_value()) {
+-        cfg.pkg_path = std::move(command_line.pkg_path);
+-        cfg.pkg_zrif = std::move(command_line.pkg_zrif);
+-        return QuitRequested;
+-    }
+     if (command_line.load_config || command_line.config_path != root_paths.get_config_path()) {
+         if (command_line.config_path.empty()) {
+             command_line.config_path = root_paths.get_config_path();
+diff --git a/vita3k/interface.cpp b/vita3k/interface.cpp
+index bd5265fef5..d08297aa6f 100644
+--- a/vita3k/interface.cpp
++++ b/vita3k/interface.cpp
+@@ -32,9 +32,7 @@
+ #include <io/vfs.h>
+ #include <kernel/state.h>
+ #include <lang/state.h>
+-#include <packages/pkg.h>
+ #include <packages/sfo.h>
+-#include <packages/vci.h>
+ #include <renderer/state.h>
+ #include <renderer/texture_cache.h>
+ 
+@@ -94,23 +92,6 @@ static std::string fallback_theme_root_name(const std::string &content_path) {
+     return (separator == std::string::npos) ? trimmed : trimmed.substr(separator + 1);
+ }
+ 
+-static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path) {
+-    const auto app_license_path{ emuenv.vita_fs_path / "ux0/license" / emuenv.app_info.app_title_id / fmt::format("{}.rif", emuenv.app_info.app_content_id) };
+-    const auto is_patch_found_app_license = (emuenv.app_info.app_category == "gp") && fs::exists(app_license_path);
+-    if (fs::exists(output_path / "sce_sys/package/work.bin") || is_patch_found_app_license) {
+-        fs::path licpath = is_patch_found_app_license ? app_license_path : output_path / "sce_sys/package/work.bin";
+-        LOG_INFO("Decrypt layer: {}", output_path);
+-        if (!decrypt_install_nonpdrm(emuenv, licpath, output_path)) {
+-            LOG_ERROR("NoNpDrm installation failed, deleting data!");
+-            fs::remove_all(output_path);
+-            return false;
+-        }
+-        return true;
+-    }
+-
+-    return false;
+-}
+-
+ static bool set_content_path(EmuEnvState &emuenv, const bool is_theme, fs::path &dest_path) {
+     if (emuenv.app_info.app_title_id.empty()) {
+         LOG_ERROR("param.sfo has no title ID, not installing it");
+@@ -247,13 +228,6 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
+         }
+     }
+ 
+-    if (fs::exists(output_path / "sce_sys/package/") && emuenv.app_info.app_title_id.starts_with("PCS")) {
+-        update_progress();
+-        if (is_nonpdrm(emuenv, output_path))
+-            decrypt_progress = 100.f;
+-        else
+-            return false;
+-    }
+     if (!copy_path(output_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
+         return false;
+ 
+@@ -298,14 +272,8 @@ static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
+ 
+ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &archive_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+     if (string_utils::tolower(archive_path.extension().string()) == ".vci") {
+-        const auto vci_progress = [&](float pct) {
+-            if (progress_callback)
+-                progress_callback({ 1.f, 1.f, pct });
+-        };
+-        const bool state = install_vci(archive_path, emuenv, vci_progress);
+-        std::vector<ContentInfo> content_installed{};
+-        content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, archive_path.string(), state });
+-        return content_installed;
++        LOG_ERROR("Game-card images are not supported in this build: {}", fs_utils::path_to_utf8(archive_path));
++        return {};
+     }
+ 
+     FILE *vpk_fp = FOPEN(archive_path.c_str(), "rb");
+@@ -397,9 +365,6 @@ static bool install_content(EmuEnvState &emuenv, const fs::path &content_path) {
+         return false;
+     }
+ 
+-    if (fs::exists(dst_path / "sce_sys/package/") && !is_nonpdrm(emuenv, dst_path))
+-        return false;
+-
+     if (!copy_path(dst_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
+         return false;
+ 
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 3e2b0de93c..ac17bb222f 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -294,10 +294,9 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+         return SCE_ERROR_ERRNO_ENOENT;
+     }
+ 
+-    // Decrypt module file if necessary
+-    module_buffer = decrypt_fself(module_buffer, emuenv.license.rif[emuenv.io.title_id].key);
++    module_buffer = plain_self_or_empty(module_buffer);
+     if (module_buffer.empty()) {
+-        LOG_ERROR("Failed to decrypt module file {}", module_path);
++        LOG_ERROR("encrypted module refused: {}", module_path);
+         return SCE_ERROR_ERRNO_ENOENT;
+     }
+ 
+diff --git a/vita3k/packages/CMakeLists.txt b/vita3k/packages/CMakeLists.txt
+index 396d151a29..dd2cc78616 100644
+--- a/vita3k/packages/CMakeLists.txt
++++ b/vita3k/packages/CMakeLists.txt
+@@ -1,21 +1,11 @@
+ add_library(packages STATIC
+-            src/exfat.cpp
+-            src/license.cpp
+-            src/pkg.cpp
+-            src/pup.cpp
+-            src/savedata.cpp
+             src/sce_utils.cpp
+             src/sfo.cpp
+-            src/vci.cpp
+-            include/packages/exfat.h
+             include/packages/license.h
+             include/packages/functions.h
+-            include/packages/pkg.h
+-            include/packages/savedata.h
+             include/packages/sce_types.h
+             include/packages/sfo.h
+-            include/packages/vci.h
+ )
+ target_include_directories(packages PUBLIC include)
+ target_link_libraries(packages PUBLIC emuenv util)
+-target_link_libraries(packages PRIVATE config crypto emuenv FAT16 io miniz psvpfsparser vita-toolchain)
++target_link_libraries(packages PRIVATE config emuenv io)
+diff --git a/vita3k/packages/include/packages/functions.h b/vita3k/packages/include/packages/functions.h
+index 3862b3c7d3..525c62b761 100644
+--- a/vita3k/packages/include/packages/functions.h
++++ b/vita3k/packages/include/packages/functions.h
+@@ -25,4 +25,3 @@
+ #include <functional>
+ #include <util/fs.h>
+ 
+-std::string install_pup(const fs::path &vita_fs_path, const fs::path &pup_path, const std::function<void(uint32_t)> &progress_callback = nullptr);
+diff --git a/vita3k/packages/include/packages/license.h b/vita3k/packages/include/packages/license.h
+index 2d25166585..93e7212ae7 100644
+--- a/vita3k/packages/include/packages/license.h
++++ b/vita3k/packages/include/packages/license.h
+@@ -57,7 +57,3 @@ struct License {
+     std::map<std::string, SceNpDrmLicense> rif;
+ };
+ 
+-bool validate_zrif(const std::string &zRIF);
+-bool copy_license(EmuEnvState &emuenv, const fs::path &license_path);
+-bool create_license(EmuEnvState &emuenv, const std::string &zRIF);
+-void get_license(EmuEnvState &emuenv, const std::string &title_id, const std::string &content_id);
+diff --git a/vita3k/packages/include/packages/sce_types.h b/vita3k/packages/include/packages/sce_types.h
+index 9165325d67..eadccc499d 100644
+--- a/vita3k/packages/include/packages/sce_types.h
++++ b/vita3k/packages/include/packages/sce_types.h
+@@ -649,10 +649,5 @@ public:
+     }
+ };
+ 
+-void register_keys(KeyStore &SCE_KEYS, int type);
+-void extract_fat(const fs::path &partition_path, const std::string &partition, const fs::path &vita_fs_path);
+-std::string decompress_segments(const std::vector<uint8_t> &decrypted_data, const uint64_t &size);
+-std::tuple<uint64_t, SelfType> get_key_type(std::ifstream &file, const SceHeader &sce_hdr);
+-std::vector<SceSegment> get_segments(const uint8_t *input, const SceHeader &sce_hdr, KeyStore &SCE_KEYS, uint64_t sysver = -1, SelfType self_type = static_cast<SelfType>(0), int keytype = 0, const uint8_t *klic = 0);
+-std::vector<uint8_t> decrypt_fself(const std::vector<uint8_t> &fself, const uint8_t *klic);
+-void decrypt_selfs(const fs::path &input_path, const fs::path &cache_path, const uint8_t *klic);
++bool is_plain_self(const uint8_t *data, size_t size);
++std::vector<uint8_t> plain_self_or_empty(const std::vector<uint8_t> &self);
+diff --git a/vita3k/packages/src/sce_utils.cpp b/vita3k/packages/src/sce_utils.cpp
+index 26f5fc4eea..026847371f 100644
+--- a/vita3k/packages/src/sce_utils.cpp
++++ b/vita3k/packages/src/sce_utils.cpp
+@@ -17,8 +17,28 @@
+ 
+ /**
+  * @file sce_utils.cpp
+  */
+ 
+ #include <packages/sce_types.h>
+ 
++#include <cstring>
++
++bool is_plain_self(const uint8_t *data, size_t size) {
++    if (size >= 4 && std::memcmp(data, "\x7F" "ELF", 4) == 0)
++        return true;
++    if (size < 0x60 || std::memcmp(data, "SCE", 4) != 0)
++        return false;
++    uint64_t section_info_offset = 0;
++    std::memcpy(&section_info_offset, data + 0x58, sizeof(section_info_offset));
++    if (section_info_offset > size || size - section_info_offset < 32)
++        return false;
++    uint64_t encryption = 0;
++    std::memcpy(&encryption, data + section_info_offset + 24, sizeof(encryption));
++    return encryption == 2;
++}
++
++std::vector<uint8_t> plain_self_or_empty(const std::vector<uint8_t> &self) {
++    if (is_plain_self(self.data(), self.size()))
++        return self;
++    return {};
+ }
+diff --git a/vita3k/regmgr/src/regmgr.cpp b/vita3k/regmgr/src/regmgr.cpp
+index f5f09fd9d0..8e1abdc640 100644
+--- a/vita3k/regmgr/src/regmgr.cpp
++++ b/vita3k/regmgr/src/regmgr.cpp
+@@ -27,10 +27,19 @@
+ 
+ namespace regmgr {
+ 
++static std::string read_plain_registry_file(const fs::path &reg_path) {
++    std::vector<char> data(0);
++    if (!fs_utils::read_data(reg_path, data)) {
++        LOG_WARN("No registry template at {}; using built-in registry defaults", reg_path);
+         return {};
+     }
++    const std::string text(data.begin(), data.end());
++    const auto base = text.find("[BASE");
++    if (base == std::string::npos || text.find("[REG-BAS", base) == std::string::npos) {
++        LOG_WARN("Registry template {} is not plain text; using built-in registry defaults", reg_path);
+         return {};
+     }
++    return text.substr(base);
+ }
+ 
+ static void init_reg_template(RegMgrState &regmgr, const std::string &reg) {
+@@ -361,6 +370,7 @@ void set_str_value(RegMgrState &regmgr, const std::string &category, const std::
+ 
+ void init_regmgr(RegMgrState &regmgr, const fs::path &vita_fs_path) {
+     // Load the registry template
++    const auto reg = read_plain_registry_file(vita_fs_path / "os0/kd/registry.db0");
+     if (reg.empty()) {
+         return;
+     }

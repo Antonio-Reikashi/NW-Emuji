@@ -1,0 +1,926 @@
+diff --git a/ares/scheduler/scheduler.cpp b/ares/scheduler/scheduler.cpp
+index bf444edba7..e552b760de 100644
+--- a/ares/scheduler/scheduler.cpp
++++ b/ares/scheduler/scheduler.cpp
+@@ -1,3 +1,6 @@
++#if NW_IDLE_SKIP
++inline unsigned __int128 nwClockBase = 0;
++#endif
+ inline auto Scheduler::reset() -> void {
+   _threads.clear();
+ }
+@@ -104,6 +107,9 @@ inline auto Scheduler::exit(Event event) -> void {
+   for(auto& thread : _threads) {
+     thread->_clock -= reduce;
+   }
++#if NW_IDLE_SKIP
++  nwClockBase += reduce;
++#endif
+ 
+   //return to the thread that entered the scheduler originally.
+   _event = event;
+diff --git a/ps1/accuracy.hpp b/ps1/accuracy.hpp
+index f3fcb0e8de..e71306a2e6 100644
+--- a/ps1/accuracy.hpp
++++ b/ps1/accuracy.hpp
+@@ -10,11 +10,15 @@ struct Accuracy {
+     static constexpr bool BusErrors = 1 | Reference;
+ 
+     //breakpoints are expensive and not used by any commercial games (but are used by Action Replay, etc)
++#if NW_NO_DEBUG
++    static constexpr bool Breakpoints = 0 | Reference;
++#else
+     static constexpr bool Breakpoints = 1 | Reference;
++#endif
+   };
+ 
+   struct GPU {
+     //performs GPU primitive rendering on a separate thread
+-    static constexpr bool Threaded = 1;
++    static constexpr bool Threaded = 0;
+   };
+ };
+diff --git a/ps1/cpu/cpu.cpp b/ps1/cpu/cpu.cpp
+index 69869e929e..6b6c5a5733 100644
+--- a/ps1/cpu/cpu.cpp
++++ b/ps1/cpu/cpu.cpp
+@@ -1,9 +1,19 @@
+ #include <ps1/ps1.hpp>
+ #include <bit>
+ 
++#ifdef NW_COUNT_INSTRUCTIONS
++unsigned long long nwInstructions;
++unsigned long long nwMainCalls[8];
++#endif
++#ifdef NW_PC_HISTOGRAM
++unsigned nwPcHistogram[0x80000];
++#endif
+ namespace ares::PlayStation {
+ 
+ CPU cpu;
++#if NW_IDLE_SKIP
++#include "nw-idle.cpp"
++#endif
+ #include "delay-slots.cpp"
+ #include "write-queue.cpp"
+ #include "memory.cpp"
+@@ -36,10 +46,12 @@ auto CPU::unload() -> void {
+ alwaysinline auto CPU::instructionPrologue(u32 instruction) -> void {
+   pipeline.address = ipu.pc;
+   pipeline.instruction = instruction;
++#if !NW_NO_DEBUG
+   if(unlikely(ipu.pc == 0xa0 || ipu.pc == 0xb0)) {
+     if(unlikely(debugger.tracer.message->enabled())) debugger.message();
+   }
+   if(unlikely(debugger.tracer.instruction->enabled())) debugger.instruction();
++#endif
+ }
+ 
+ alwaysinline auto CPU::instructionEpilogue() -> void {
+@@ -59,6 +71,9 @@ alwaysinline auto CPU::instructionEpilogue() -> void {
+ }
+ 
+ auto CPU::main() -> void {
++#ifdef NW_COUNT_INSTRUCTIONS
++  nwMainCalls[0]++;
++#endif
+   //we need to return periodically to allow save states/exit/etc to function
+   //re-entering has high function call overhead; but we can batch instructions
+   while(true) {
+@@ -78,6 +93,15 @@ auto CPU::main() -> void {
+     u32 instruction = fetch(ipu.pc);
+     if(unlikely(exception())) return (void)instructionEpilogue();
+ 
++#ifdef NW_COUNT_INSTRUCTIONS
++    nwInstructions++;
++#endif
++#ifdef NW_PC_HISTOGRAM
++    if((ipu.pc & 0x1fff'ffff) < 0x200000) nwPcHistogram[(ipu.pc & 0x1f'ffff) >> 2]++;
++#endif
++#if NW_IDLE_SKIP
++    if(unlikely(nwIdle.tracing)) nwIdleTrace(instruction);
++#endif
+     instructionPrologue(instruction);
+     decoderEXECUTE();
+     instructionEpilogue();
+@@ -144,6 +168,22 @@ auto CPU::ioSynchronize() -> void {
+   synchronize();
+ }
+ 
++#if NW_IO_SYNC
++auto CPU::nwSynchronizeWith(Thread& thread) -> void {
++  if(accruedCycles == 0) return;
++  resetNextEvent();
++  timer.step(accruedCycles);
++  disc.step(accruedCycles);
++  peripheral.step(accruedCycles);
++  if(u32 clocks = disc.nextEvent()) setNextEvent(clocks);
++  if(u32 clocks = peripheral.nextEvent()) setNextEvent(clocks);
++  if(unlikely(expansion.connected())) expansion.step(accruedCycles);
++  Thread::step(accruedCycles);
++  accruedCycles = 0;
++  Thread::synchronize(thread);
++}
++#endif
++
+ auto CPU::waitDMA() -> void {
+   while(dma.active()) {
+     step(min<u32>(dmaStallGranularity, dma.cpuReleaseWindow()));
+@@ -163,6 +203,9 @@ auto CPU::idle(u32 clocks) -> void {
+ }
+ 
+ auto CPU::power(bool reset) -> void {
++#if NW_IDLE_SKIP
++  nwIdle.clear();
++#endif
+   Thread::create(system.frequency(), std::bind_front(&CPU::main, this));
+   random.array({ram.data, ram.size});
+   random.array({scratchpad.data, scratchpad.size});
+@@ -288,3 +331,10 @@ auto CPU::power(bool reset) -> void {
+ }
+ 
+ }
++
++#if NW_IDLE_SKIP
++extern "C" double nwIdleStat(int which) { auto& d = ares::PlayStation::nwIdle; if(which >= 10) return (double)d.dbg[which - 10]; return which == 0 ? (double)d.skippedInstructions : which == 1 ? (double)d.skips : (double)d.skippedIterations; }
++#ifdef NW_SKIP_LOG
++extern "C" unsigned nwSkipLog(int which, int i) { using namespace ares::PlayStation; return which == 0 ? nwSkipHeads[i] : which == 1 ? nwSkipCount[i] : nwSkipLength[i]; }
++#endif
++#endif
+diff --git a/ps1/cpu/cpu.hpp b/ps1/cpu/cpu.hpp
+index 0ad9a1982d..07f66528e9 100644
+--- a/ps1/cpu/cpu.hpp
++++ b/ps1/cpu/cpu.hpp
+@@ -44,6 +44,9 @@ struct CPU : Thread {
+   auto resetNextEvent() -> void;
+   auto setNextEvent(u32 clocks) -> void;
+   auto ioSynchronize() -> void;
++#if NW_IO_SYNC
++  auto nwSynchronizeWith(Thread& thread) -> void;
++#endif
+   auto waitDMA() -> void;
+   auto idle(u32 clocks = 0) -> void;
+   alwaysinline auto beginBusTransaction(u32 address, u32 size) -> void;
+@@ -94,7 +97,11 @@ struct CPU : Thread {
+   const s32 forceSyncInterval = 1024;
+   const s32 relaxedSyncInterval = 4096;
+   const s32 branchCooldownCycles = 512;
++#if NW_DMA_STALL
++  static constexpr u32 dmaStallGranularity = NW_DMA_STALL;
++#else
+   static constexpr u32 dmaStallGranularity = 4;
++#endif
+ 
+   alwaysinline auto step(u32 clocks) -> void {
+     if constexpr(!lockstep) {
+@@ -108,6 +115,11 @@ struct CPU : Thread {
+   }
+   auto stepSlow(u32 clocks) -> void;
+ 
++  auto nwIdleTrace(u32 word) -> void;
++  auto nwIdleRead(u32 physical) -> u32;
++  auto nwIdleWrite(u32 physical, u32 data) -> void;
++  auto nwIdleArrive(u32 tail) -> void;
++
+   struct Pipeline {
+     u32 address = 0;
+     n32 instruction = 0;
+diff --git a/ps1/cpu/delay-slots.cpp b/ps1/cpu/delay-slots.cpp
+index bb377c4ffa..9fc8c5ba2c 100644
+--- a/ps1/cpu/delay-slots.cpp
++++ b/ps1/cpu/delay-slots.cpp
+@@ -50,14 +50,23 @@ alwaysinline auto CPU::processDelayLoad() -> void {
+ 
+ alwaysinline auto CPU::processDelayBranch() -> void {
+   if(unlikely(delay.branch[0].take)) {
++#if !NW_NO_DEBUG
+     if(unlikely(debugger.tracer.function->enabled())) debugger.function();
++#endif
+     if(unlikely(delay.branch[0].address == ipu.pc && ipu.pb == ipu.pc + 4)) {
+       if(peek(ipu.pb) == 0 && scc.status.frame[0].interruptEnable && !exception.interruptsPending()) {
++#if NW_NO_DEBUG
++        if(true) {
++#else
+         if(!breakpoint.active && !debugger.tracer.instruction->enabled()) {
++#endif
+           idle();
+         }
+       }
+     }
++#if NW_IDLE_SKIP
++    if(ipu.pc <= ipu.pb) nwIdleArrive(ipu.pb);
++#endif
+   }
+   if(delay.branch[1].take) {
+     ipu.pd = delay.branch[1].address;
+diff --git a/ps1/cpu/exceptions.cpp b/ps1/cpu/exceptions.cpp
+index 74cc814f29..ca0d35582d 100644
+--- a/ps1/cpu/exceptions.cpp
++++ b/ps1/cpu/exceptions.cpp
+@@ -2,6 +2,9 @@
+ 
+ auto CPU::Exception::trigger(u32 code, n1 hardwareBreakpoint) -> void {
+   triggered = true;
++#if NW_IDLE_SKIP && NW_IDLE_EXCEPTION
++  nwIdle.tracing = false; nwIdle.havePrevious = false;
++#endif
+   self.debugger.exception(code);
+ 
+   self.scc.status.frame[2] = self.scc.status.frame[1];
+diff --git a/ps1/cpu/nw-idle.cpp b/ps1/cpu/nw-idle.cpp
+new file mode 100644
+index 0000000000..b212fbebef
+--- /dev/null
++++ b/ps1/cpu/nw-idle.cpp
+@@ -0,0 +1,196 @@
++
++#include <cstring>
++struct NWIdle {
++  static constexpr u32 MaxTrace = 64;
++  struct Store { u32 address; u32 before; };
++  bool tracing = false;
++  u32 head = 0;
++  u64 startCycles = 0;
++  u32 startRegs[32];
++  u32 trace[MaxTrace], traceAddress[MaxTrace]; u32 traceLength = 0; bool traceRejected = false;
++  Store stores[4]; u32 storeCount = 0;
++  bool havePrevious = false;
++  u32 previousHash = 0, previousCycles = 0, previousStoreCount = 0;
++  s32 previousRegDelta[32]; s32 previousDelta[4]; u32 previousStoreAddress[4];
++  u64 skippedIterations = 0, skippedInstructions = 0, skips = 0;
++  u64 dbg[8] = {};
++  u32 rejectHead[64]; u64 rejectUntil[64]; u64 arrivals = 0;
++  auto clear() -> void { tracing = false; havePrevious = false; arrivals = 0; for(auto& h : rejectHead) h = 0; }
++} nwIdle;
++#ifdef NW_SKIP_LOG
++u32 nwSkipHeads[64], nwSkipCount[64], nwSkipLength[64];
++#endif
++
++static inline auto nwIdleMemory(u32 address) -> u32 {
++  u32 physical = address & 0x1fff'ffff;
++  if(address >= 0xc000'0000) return ~0u;
++  if(physical < 0x0080'0000) return physical & 0x1f'ffff;
++  if((physical & 0xffff'fc00) == 0x1f80'0000) return physical;
++  return ~0u;
++}
++
++inline auto CPU::nwIdleTrace(u32 word) -> void {
++  auto& d = nwIdle;
++  if(d.traceRejected) return;
++  if(d.traceLength >= NWIdle::MaxTrace) { d.traceRejected = true; d.dbg[6] = 0xffffffff; return; }
++  u32 n = d.traceLength++;
++  d.trace[n] = word; d.traceAddress[n] = 0;
++  u32 op = word >> 26, rs = word >> 21 & 31, rt = word >> 16 & 31, funct = word & 63;
++  s32 imm = (s16)word;
++  switch(op) {
++  case 0x00:
++    switch(funct) {
++    case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: case 0x08: case 0x09:
++    case 0x21: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x2a: case 0x2b: return;
++    }
++    break;
++  case 0x01: if(rt == 0 || rt == 1) return; break;
++  case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: return;
++  case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f: return;
++  case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: {
++    u32 address = ipu.r[rs] + imm;
++    if(nwIdleMemory(address) == ~0u || scc.status.cache.isolate) break;
++    d.traceAddress[n] = address;
++    return;
++  }
++  case 0x2b: {
++    u32 address = ipu.r[rs] + imm;
++    u32 physical = nwIdleMemory(address);
++    if(physical == ~0u || (address & 3) || scc.status.cache.isolate) break;
++    d.traceAddress[n] = address;
++    for(u32 i : range(d.storeCount)) if(d.stores[i].address == physical) return;
++    if(d.storeCount >= 4) break;
++    d.stores[d.storeCount++] = {physical, nwIdleRead(physical)};
++    return;
++  }
++  }
++  d.traceRejected = true; d.dbg[6] = word; d.dbg[4] = (d.dbg[4] & ~0xffffffffull) | ipu.pc;
++}
++
++inline auto CPU::nwIdleRead(u32 physical) -> u32 {
++  if(physical < 0x20'0000) return ram.readWord(physical);
++  return scratchpad.readWord(physical & 0x3ff);
++}
++
++inline auto CPU::nwIdleWrite(u32 physical, u32 data) -> void {
++  if(physical < 0x20'0000) return ram.writeWord(physical, data);
++  scratchpad.writeWord(physical & 0x3ff, data);
++}
++
++static auto nwIdleCountersSafe(const NWIdle& d, const s32 regDelta[32], const s32 delta[4]) -> bool {
++  u32 taint = 0;
++  for(u32 r : range(32)) if(regDelta[r]) taint |= 1u << r;
++  taint &= ~1u;
++  if(!taint) { bool any = false; for(u32 n : range(d.storeCount)) any |= delta[n] != 0; if(!any) return true; }
++  for(u32 n : range(d.traceLength)) {
++    u32 w = d.trace[n], op = w >> 26, rs = w >> 21 & 31, rt = w >> 16 & 31, rd = w >> 11 & 31, funct = w & 63;
++    bool ts = taint >> rs & 1, tt = taint >> rt & 1;
++    auto set = [&](u32 r, bool t) { if(r) { if(t) taint |= 1u << r; else taint &= ~(1u << r); } };
++    if(!w) continue;
++    switch(op) {
++    case 0x00:
++      switch(funct) {
++      case 0x21: case 0x23: case 0x2a: case 0x2b: set(rd, ts || tt); break;
++      case 0x25: if(rs == 0 || rt == 0) { set(rd, ts || tt); break; } if(ts || tt) return false; set(rd, false); break;
++      case 0x08: if(ts) return false; break;
++      case 0x09: if(ts) return false; set(rd, false); break;
++      default: if(ts || tt) return false; set(rd, false); break;
++      }
++      break;
++    case 0x03: set(31, false); break;
++    case 0x09: set(rt, ts); break;
++    case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: if(ts) return false; set(rt, false); break;
++    case 0x0f: set(rt, false); break;
++    case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: {
++      if(ts) return false;
++      bool counter = false;
++      u32 physical = nwIdleMemory(d.traceAddress[n]);
++      for(u32 i : range(d.storeCount)) if(delta[i] && (d.stores[i].address & ~3u) == (physical & ~3u)) counter = true;
++      if(counter && op != 0x23) return false;
++      set(rt, counter);
++      break;
++    }
++    case 0x2b: if(ts) return false; break;
++    default: break;
++    }
++  }
++  return true;
++}
++
++auto CPU::nwIdleArrive(u32 tail) -> void {
++  auto& d = nwIdle;
++  u32 target = ipu.pc;
++  d.dbg[0]++;
++  if(tail - target > 4 * NWIdle::MaxTrace) return;
++#ifdef NW_IDLE_ONLY
++  if(!(NW_IDLE_ONLY)) return;
++#endif
++  u32 slot = target >> 2 & 63;
++  d.arrivals++;
++  if(d.rejectHead[slot] == target && (s64)(d.rejectUntil[slot] - d.arrivals) > 0) { d.dbg[7]++; if(d.head == target) d.tracing = false; return; }
++
++  u64 now = (u64)(((unsigned __int128)clock() + nwClockBase) / scalar()) + accruedCycles;
++  bool complete = d.tracing && d.head == target && !d.traceRejected;
++  bool idle = false;
++  u32 hash = 0, cycles = 0; s32 delta[4] = {}, regDelta[32]; u32 addresses[4] = {};
++  if(complete) {
++    d.dbg[1]++;
++    for(u32 n : range(d.traceLength)) hash = ((hash ^ d.trace[n]) * 0x0100'0193 ^ d.traceAddress[n]) * 0x0100'0193 + n;
++    cycles = (u32)(now - d.startCycles);
++    for(u32 r : range(32)) regDelta[r] = (s32)(ipu.r[r] - d.startRegs[r]);
++    for(u32 n : range(d.storeCount)) { addresses[n] = d.stores[n].address; delta[n] = (s32)(nwIdleRead(addresses[n]) - d.stores[n].before); }
++    if(d.havePrevious && d.previousHash == hash && d.previousCycles == cycles && d.previousStoreCount == d.storeCount
++    && !std::memcmp(d.previousRegDelta, regDelta, sizeof(regDelta))) {
++      idle = true;
++      for(u32 n : range(d.storeCount)) if(d.previousStoreAddress[n] != addresses[n] || d.previousDelta[n] != delta[n]) idle = false;
++      if(idle) d.dbg[2]++;
++      if(idle && !nwIdleCountersSafe(d, regDelta, delta)) { idle = false; d.dbg[3]++; }
++    }
++    d.havePrevious = true;
++    d.previousHash = hash; d.previousCycles = cycles; d.previousStoreCount = d.storeCount;
++    std::memcpy(d.previousRegDelta, regDelta, sizeof(regDelta));
++    for(u32 n : range(d.storeCount)) { d.previousStoreAddress[n] = addresses[n]; d.previousDelta[n] = delta[n]; }
++  } else if(d.tracing && d.head == target && d.traceRejected) {
++    d.rejectHead[slot] = target; d.rejectUntil[slot] = d.arrivals + 4096;
++#ifdef NW_SKIP_LOG
++    for(u32 i : range(64)) { if(nwSkipHeads[i] == (target | 1) || !nwSkipHeads[i]) { nwSkipHeads[i] = target | 1; nwSkipCount[i]++; nwSkipLength[i] = d.dbg[6]; break; } }
++#endif
++    d.tracing = false; d.havePrevious = false;
++    return;
++  } else if(d.head != target) {
++    d.havePrevious = false;
++  }
++
++  if(idle) d.dbg[5]++;
++  if(idle && cycles > 0 && !exception.interruptsPending() && !(writeQueue.count | writeQueue.remaining | mulDivRemaining | gte.remaining)
++  && !delay.loadPending && !delay.branch[1].slot && cyclesUntilForcedSync > 0) {
++    u64 k = ((u32)cyclesUntilForcedSync - 1) / cycles;
++    auto boundCounter = [&](u32 value, s32 change) {
++      u32 magnitude = change < 0 ? -(s64)change : change;
++      auto bound = [&](u32 c) {
++        u32 distance = change < 0 ? value - c : c - value;
++        s64 limit = (s64)(distance / magnitude) - 2;
++        if(limit < 0) limit = 0;
++        if((u64)limit < k) k = limit;
++      };
++      bound(0); bound(~0u); bound(1); bound(0x7fff'ffff); bound(0x8000'0000);
++      for(u32 r : range(32)) if(!regDelta[r]) bound(ipu.r[r]);
++    };
++    for(u32 n : range(d.storeCount)) if(delta[n]) boundCounter(nwIdleRead(addresses[n]), delta[n]);
++    for(u32 r : range(1, 32)) if(regDelta[r]) boundCounter(ipu.r[r], regDelta[r]);
++    if(k > 0) {
++      for(u32 n : range(d.storeCount)) if(delta[n]) nwIdleWrite(addresses[n], nwIdleRead(addresses[n]) + (u32)(k * (s64)delta[n]));
++      for(u32 r : range(1, 32)) if(regDelta[r]) ipu.r[r] += (u32)(k * (s64)regDelta[r]);
++      step((u32)(k * cycles));
++      d.skippedIterations += k; d.skippedInstructions += k * d.traceLength; d.skips++;
++#ifdef NW_SKIP_LOG
++      for(u32 i : range(64)) { if(nwSkipHeads[i] == target || !nwSkipHeads[i]) { nwSkipHeads[i] = target; nwSkipCount[i]++; nwSkipLength[i] = d.traceLength; break; } }
++#endif
++      now = (u64)(((unsigned __int128)clock() + nwClockBase) / scalar()) + accruedCycles;
++    }
++  }
++
++  d.tracing = true; d.head = target; d.startCycles = now;
++  std::memcpy(d.startRegs, ipu.r, sizeof(d.startRegs));
++  d.traceLength = 0; d.traceRejected = false; d.storeCount = 0;
++}
+diff --git a/ps1/cpu/serialization.cpp b/ps1/cpu/serialization.cpp
+index 74d594a5c5..26eab88d78 100644
+--- a/ps1/cpu/serialization.cpp
++++ b/ps1/cpu/serialization.cpp
+@@ -1,4 +1,7 @@
+ auto CPU::serialize(serializer& s) -> void {
++#if NW_IDLE_SKIP
++  nwIdle.clear();
++#endif
+   Thread::serialize(s);
+ 
+   s(ram);
+diff --git a/ps1/disc/disc.cpp b/ps1/disc/disc.cpp
+index 53944ba844..8874e6c43b 100644
+--- a/ps1/disc/disc.cpp
++++ b/ps1/disc/disc.cpp
+@@ -85,8 +85,7 @@ auto Disc::connect() -> void {
+   std::vector<u8> subchannel;
+   subchannel.resize(sectors * 96);
+   for(u32 sector : range(sectors)) {
+-    fd->seek(sector * 2448 + 2352);
+-    fd->read({subchannel.data() + sector * 96, 96});
++    nwDiscRead(fd, sector * 2448ull + 2352, {subchannel.data() + sector * 96, 96});
+   }
+   session.decode(subchannel, 96);
+   ssr.motorOn = 1;
+diff --git a/ps1/disc/disc.hpp b/ps1/disc/disc.hpp
+index 58e318159d..717892c2aa 100644
+--- a/ps1/disc/disc.hpp
++++ b/ps1/disc/disc.hpp
+@@ -1,3 +1,5 @@
++auto nwDiscRead(VFS::File& file, u64 offset, std::span<u8> bytes) -> void;
++
+ struct Disc : Memory::Interface {
+   Node::Object node;
+   Node::Port tray;
+diff --git a/ps1/disc/drive.cpp b/ps1/disc/drive.cpp
+index e22b5189a9..7d9ac72b18 100644
+--- a/ps1/disc/drive.cpp
++++ b/ps1/disc/drive.cpp
+@@ -17,8 +17,7 @@ auto Disc::Drive::distance() const -> u32 {
+ 
+ auto Disc::Drive::updateSubQ() -> void {
+   u8 qbuf[12];
+-  self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(lba.current)) + 2352 + 12);
+-  self.fd->read({qbuf, 12});
++  nwDiscRead(self.fd, 2448ull * (CD::LeadInSectors + CD::LBAtoABA(lba.current)) + 2352 + 12, {qbuf, 12});
+ 
+   const u8 adr = qbuf[0] & 0x0f;
+   const u16 crc = (u16)qbuf[10] << 8 | qbuf[11];
+@@ -28,8 +27,7 @@ auto Disc::Drive::updateSubQ() -> void {
+ 
+ auto Disc::Drive::updateHeader(s32 target) -> void {
+   target = max(target, -150);
+-  self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(target)));
+-  self.fd->read({sector.data, 2448});
++  nwDiscRead(self.fd, 2448ull * (CD::LeadInSectors + CD::LBAtoABA(target)), {sector.data, 2448});
+ }
+ 
+ auto Disc::Drive::clockSector() -> void {
+@@ -143,8 +141,7 @@ auto Disc::Drive::clockSector() -> void {
+   if(self.ssr.reading) {
+     headerLag = 0;
+     self.debugger.read(lba.current);
+-    self.fd->seek(2448ull * (CD::LeadInSectors + CD::LBAtoABA(lba.current++)));
+-    self.fd->read({sector.data, 2448});
++    nwDiscRead(self.fd, 2448ull * (CD::LeadInSectors + CD::LBAtoABA(lba.current++)), {sector.data, 2448});
+ 
+     if(auto trackID = session->inTrack(lba.current)) {
+       sector.track = *trackID;
+diff --git a/ps1/dma/channel.cpp b/ps1/dma/channel.cpp
+index 58fc60a5cf..3168f1650b 100644
+--- a/ps1/dma/channel.cpp
++++ b/ps1/dma/channel.cpp
+@@ -267,6 +267,9 @@ auto DMA::Channel::transferChain() -> void {
+   u32 startingAddress = address;
+   u32 clocks = 0;
+ 
++#if NW_DMA_CHAIN_BATCH
++  u32 batchNodes = 0;
++#endif
+   u32 clocksPerWord = 0;
+   switch(id) {
+     case 0: clocksPerWord = bus.calcAccessTime<false,true>(startingAddress, 4)
+@@ -301,7 +304,13 @@ auto DMA::Channel::transferChain() -> void {
+ 
+     clocks += clocksPerWord;
+ 
+-    if(!chain.length) { address = chain.address; break; }
++    if(!chain.length) {
++      address = chain.address;
++#if NW_DMA_CHAIN_BATCH
++      if(id == 2 && ++batchNodes < NW_DMA_CHAIN_BATCH && !(address & 0x800000) && dmaRequest()) continue;
++#endif
++      break;
++    }
+   } while(true);
+ 
+   dma.counter = clocks;
+diff --git a/ps1/dma/dma.cpp b/ps1/dma/dma.cpp
+index 670f8c256f..55e55132d3 100644
+--- a/ps1/dma/dma.cpp
++++ b/ps1/dma/dma.cpp
+@@ -20,8 +20,14 @@ auto DMA::unload() -> void {
+ }
+ 
+ auto DMA::main() -> void {
++#ifdef NW_COUNT_INSTRUCTIONS
++  nwMainCalls[4]++;
++#endif
+   u8 active = enabledMask | runningMask;
+   if(!active) {
++#if NW_SLEEP
++    if(counter <= 0) { nwSleeping = true; return step(NWSleepClocks); }
++#endif
+     return step(counter > 0 ? (u32)counter : 128u);
+   }
+ 
+@@ -34,7 +40,11 @@ auto DMA::main() -> void {
+     }
+   }
+ 
++#if NW_DMA_POLL
++  step(blocked ? (u32)NW_DMA_POLL : counter > 0 ? (u32)counter : 128u);
++#else
+   step(blocked ? 1u : counter > 0 ? (u32)counter : 128u);
++#endif
+ }
+ 
+ 
+diff --git a/ps1/dma/dma.hpp b/ps1/dma/dma.hpp
+index 8874606543..48e158b85c 100644
+--- a/ps1/dma/dma.hpp
++++ b/ps1/dma/dma.hpp
+@@ -20,6 +20,11 @@ struct DMA : Thread, Memory::Interface {
+   auto skipBusWait(u64 time) -> void;
+   auto skipBusWait(u64 time, bool allowed) -> void;
+   auto step(u32 clocks) -> void;
++#if NW_SLEEP
++  static constexpr u32 NWSleepClocks = 1 << 20;
++  bool nwSleeping = false;
++  auto nwWake() -> void { if(!nwSleeping) return; nwSleeping = false; u64 now = nwNow(); if(clock() > now) setClock(now); }
++#endif
+   auto power(bool reset) -> void;
+ 
+   auto active() const -> bool { return runningMask != 0; }
+diff --git a/ps1/dma/io.cpp b/ps1/dma/io.cpp
+index 2f3391e926..e8ba78857f 100644
+--- a/ps1/dma/io.cpp
++++ b/ps1/dma/io.cpp
+@@ -1,4 +1,7 @@
+ auto DMA::readByte(u32 address) -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data;
+   auto& channel = channels[address >> 4 & 7];
+   if((address & 0x1fff'ff8f) == 0x1f80'1084) return data = channel.length.byte(0);
+@@ -10,6 +13,9 @@ auto DMA::readByte(u32 address) -> u32 {
+ }
+ 
+ auto DMA::readHalf(u32 address) -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data;
+   auto& channel = channels[address >> 4 & 7];
+   if((address & 0x1fff'ff8e) == 0x1f80'1084) return data = channel.length;
+@@ -19,6 +25,9 @@ auto DMA::readHalf(u32 address) -> u32 {
+ }
+ 
+ auto DMA::readWord(u32 address) -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data;
+ 
+   //DPCR: DMA Control
+@@ -112,6 +121,9 @@ auto DMA::readWord(u32 address) -> u32 {
+ }
+ 
+ auto DMA::writeByte(u32 address, u32 value) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data = value;
+   auto& channel = channels[address >> 4 & 7];
+   if((address & 0x1fff'ff8f) == 0x1f80'1084) { channel.length.byte(0) = data; return; }
+@@ -123,6 +135,9 @@ auto DMA::writeByte(u32 address, u32 value) -> void {
+ }
+ 
+ auto DMA::writeHalf(u32 address, u32 value) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data = value;
+   auto& channel = channels[address >> 4 & 7];
+   if((address & 0x1fff'ff8e) == 0x1f80'1084) { channel.length = data; return; }
+@@ -132,6 +147,9 @@ auto DMA::writeHalf(u32 address, u32 value) -> void {
+ }
+ 
+ auto DMA::writeWord(u32 address, u32 value) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data = value;
+ 
+   //DPCR: DMA Control
+diff --git a/ps1/dma/serialization.cpp b/ps1/dma/serialization.cpp
+index 077bde8da3..dfb37935f3 100644
+--- a/ps1/dma/serialization.cpp
++++ b/ps1/dma/serialization.cpp
+@@ -1,4 +1,7 @@
+ auto DMA::serialize(serializer& s) -> void {
++#if NW_SLEEP
++  if(s.reading()) nwSleeping = false; else nwWake();
++#endif
+   Thread::serialize(s);
+ 
+   s(irq.force);
+diff --git a/ps1/gpu/gpu.cpp b/ps1/gpu/gpu.cpp
+index fa15999694..9d1edc6ffd 100644
+--- a/ps1/gpu/gpu.cpp
++++ b/ps1/gpu/gpu.cpp
+@@ -57,6 +57,9 @@ auto GPU::unload() -> void {
+ }
+ 
+ auto GPU::main() -> void {
++#ifdef NW_COUNT_INSTRUCTIONS
++  nwMainCalls[1]++;
++#endif
+   u32 htotal = nextHtotal();
+   u32 timerHblankClock = min(hblankStart(), htotal);
+   io.hcounter = 0;
+@@ -120,7 +123,11 @@ auto GPU::frame() -> void {
+ }
+ 
+ auto GPU::step(u32 clocks) -> void {
++#if NW_GPU_QUANTUM
++  static constexpr u32 SyncQuantum = NW_GPU_QUANTUM;
++#else
+   static constexpr u32 SyncQuantum = 128;
++#endif
+   const double clocksPerTime = 1.0 / (double)scalar();
+   bool timerDotclock = timer.timers[0].clock == 1;
+   bool needsPixelStepping = timerDotclock || scanout.lineVisible || io.dividerClocks;
+@@ -156,7 +163,11 @@ auto GPU::step(u32 clocks) -> void {
+         if(!syncClocks) {
+           skipDMAWait = dma.canSkipWait();
+           u64 dmaDeadline = skipDMAWait ? cpu.clock() : dma.clock();
++#if NW_GPU_DEADLINE
++          u64 deadline = min(cpu.clock(), dmaDeadline);
++#else
+           u64 deadline = min(cpu.clock(), dmaDeadline, spu.clock(), mdec.clock());
++#endif
+           syncClocks = 1;
+           if(deadline >= clock()) {
+             u64 delta = deadline - clock();
+diff --git a/ps1/gpu/gpu.hpp b/ps1/gpu/gpu.hpp
+index d3b5acb0fa..8285681757 100644
+--- a/ps1/gpu/gpu.hpp
++++ b/ps1/gpu/gpu.hpp
+@@ -1,3 +1,6 @@
++#if NW_FRAME_ONCE
++auto nwPresentFrame(ares::Core::Video::Screen& screen, const u32* input, u32 pitch, u32 viewX, u32 viewY, u32 width, u32 height) -> void;
++#endif
+ //Graphics Processing Unit
+ 
+ struct GPU : Thread, Memory::Interface {
+diff --git a/ps1/gpu/scanout.cpp b/ps1/gpu/scanout.cpp
+index 3590abbd0c..e3b60bb59c 100644
+--- a/ps1/gpu/scanout.cpp
++++ b/ps1/gpu/scanout.cpp
+@@ -42,7 +42,15 @@ auto GPU::Scanout::queue() -> void {
+   self.screen->setAspect(4.0 * activeHeight, 3.0 * activeWidth);
+   self.screen->setSize(viewWidth, viewHeight);
+   self.screen->setViewport((viewX1 - activeX1) / ClockScale, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
++#if NW_FRAME_ONCE
++  if(!interleaved) {
++    auto pixels = self.screen->pixels(0);
++    nwPresentFrame(*self.screen, pixels.data(), OutputPitch, (viewX1 - activeX1) / ClockScale, (viewY1 - activeY1) * LineScale, viewWidth, viewHeight);
++    memory::fill<u32>(pixels.data(), pixels.size(), self.screen->fillColor());
++  } else self.screen->frame();
++#else
+   self.screen->frame();
++#endif
+   scheduler.exit(Event::Frame);
+ }
+ 
+diff --git a/ps1/mdec/io.cpp b/ps1/mdec/io.cpp
+index f3e2ae4d8f..660a50268f 100644
+--- a/ps1/mdec/io.cpp
++++ b/ps1/mdec/io.cpp
+@@ -7,6 +7,9 @@ auto MDEC::canWriteDMA() -> bool {
+ }
+ 
+ auto MDEC::readDMA() -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   return readWord(0x1f80'1820);
+ }
+ 
+@@ -24,22 +27,34 @@ auto MDEC::dmaAddress(u32 address) const -> u32 {
+ }
+ 
+ auto MDEC::writeDMA(u32 data) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   return writeWord(0x1f80'1820, data);
+ }
+ 
+ auto MDEC::readByte(u32 address) -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data;
+   debug(unhandled, "MDEC::readByte(", hex(address, 8L), ") -> ", hex(data, 2L));
+   return data;
+ }
+ 
+ auto MDEC::readHalf(u32 address) -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data;
+   debug(unhandled, "MDEC::readHalf(", hex(address, 8L), ") -> ", hex(data, 4L));
+   return data;
+ }
+ 
+ auto MDEC::readWord(u32 address) -> u32 {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data;
+ 
+   if(address == 0x1f80'1820) {
+@@ -76,10 +91,16 @@ auto MDEC::readWord(u32 address) -> u32 {
+ }
+ 
+ auto MDEC::writeByte(u32 address, u32 data) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   debug(unhandled, "MDEC::writeByte(", hex(address, 8L), ", ", hex(data, 2L), ")");
+ }
+ 
+ auto MDEC::writeHalf(u32 address, u32 data) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   debug(unhandled, "MDEC::writeHalf(", hex(address, 8L), ", ", hex(data, 4L), ")");
+ }
+ 
+@@ -148,6 +169,9 @@ auto MDEC::processInput() -> void {
+ }
+ 
+ auto MDEC::writeWord(u32 address, u32 value) -> void {
++#if NW_SLEEP
++  nwWake();
++#endif
+   n32 data = value;
+ 
+   if(address == 0x1f80'1820) {
+diff --git a/ps1/mdec/mdec.cpp b/ps1/mdec/mdec.cpp
+index ca0fd4d841..1cdc6eb000 100644
+--- a/ps1/mdec/mdec.cpp
++++ b/ps1/mdec/mdec.cpp
+@@ -17,8 +17,14 @@ auto MDEC::unload() -> void {
+ }
+ 
+ auto MDEC::main() -> void {
++#ifdef NW_COUNT_INSTRUCTIONS
++  nwMainCalls[3]++;
++#endif
+   io.resetPending = 0;
+   processInput();
++#if NW_SLEEP
++  if(io.mode == Mode::Idle && fifo.input.size() < 2 && !io.resetPending) { nwSleeping = true; step(NWSleepClocks); return; }
++#endif
+   if(io.mode == Mode::Idle) { step(128); return; }
+ 
+   if(io.mode == Mode::DecodeMacroblock) {
+diff --git a/ps1/mdec/mdec.hpp b/ps1/mdec/mdec.hpp
+index d80a2e025d..e378c7e2d5 100644
+--- a/ps1/mdec/mdec.hpp
++++ b/ps1/mdec/mdec.hpp
+@@ -10,6 +10,11 @@ struct MDEC : Thread, Memory::Interface {
+   auto power(bool reset) -> void;
+   auto main() -> void;
+   auto step(u32 cycles) -> void;
++#if NW_SLEEP
++  static constexpr u32 NWSleepClocks = 1 << 20;
++  bool nwSleeping = false;
++  auto nwWake() -> void { if(!nwSleeping) return; nwSleeping = false; u64 now = nwNow(); if(clock() > now) setClock(now); }
++#endif
+ 
+   //decoder.cpp
+   auto decodeMacroblock() -> bool;
+diff --git a/ps1/mdec/serialization.cpp b/ps1/mdec/serialization.cpp
+index 5d3854d362..73a954dedd 100644
+--- a/ps1/mdec/serialization.cpp
++++ b/ps1/mdec/serialization.cpp
+@@ -1,4 +1,7 @@
+ auto MDEC::serialize(serializer& s) -> void {
++#if NW_SLEEP
++  if(s.reading()) nwSleeping = false; else nwWake();
++#endif
+   Thread::serialize(s);
+ 
+   s(fifo.input);
+diff --git a/ps1/memory/bus.hpp b/ps1/memory/bus.hpp
+index 6fdc87fbe1..7c270a986b 100644
+--- a/ps1/memory/bus.hpp
++++ b/ps1/memory/bus.hpp
+@@ -5,7 +5,18 @@ inline auto Bus::mmio(u32 address) -> Memory::Interface& {
+   if(address >= 0x1f80'1000 && address <= 0x1f80'1023) return memory;
+   if(address >= 0x1f80'1060 && address <= 0x1f80'1063) return memory;
+ 
++#if NW_IO_SYNC
++  if(cpu.active()) {
++    Thread* only = nullptr;
++    if(address >= 0x1f80'1810 && address <= 0x1f80'1817) only = &gpu;
++    else if(address >= 0x1f80'1820 && address <= 0x1f80'1827) only = &mdec;
++    else if((address & 0xffff'fc00) == 0x1f80'1c00) only = &spu;
++    else if((address & 0xffff'fff0) >= 0x1f80'1080 && (address & 0xffff'fff0) <= 0x1f80'10ff) only = &dma;
++    if(only) cpu.nwSynchronizeWith(*only); else cpu.ioSynchronize();
++  }
++#else
+   if(cpu.active()) cpu.ioSynchronize();
++#endif
+ 
+   if(address >= 0x1f80'1070 && address <= 0x1f80'1077)                                 return interrupt;
+   if((address & ~memory.exp1Mask) == memory.exp1Address) {
+diff --git a/ps1/ps1.hpp b/ps1/ps1.hpp
+index 1026b2ebd2..aa2c2ae3aa 100644
+--- a/ps1/ps1.hpp
++++ b/ps1/ps1.hpp
+@@ -8,6 +8,9 @@
+ #include <component/processor/m68hc05/m68hc05.hpp>
+ #include <component/eeprom/parallel-flash/parallel-flash.hpp>
+ 
++#ifdef NW_COUNT_INSTRUCTIONS
++extern unsigned long long nwMainCalls[8];
++#endif
+ namespace ares::PlayStation {
+   #include <ares/inline.hpp>
+   auto enumerate() -> std::vector<string>;
+@@ -24,6 +27,9 @@ namespace ares::PlayStation {
+   };
+ 
+   #include <ps1/accuracy.hpp>
++#if NW_SLEEP
++  inline auto nwNow() -> u64;
++#endif
+   #include <ps1/memory/memory.hpp>
+   #include <ps1/system/system.hpp>
+   #include <ps1/expansion/expansion.hpp>
+@@ -37,4 +43,14 @@ namespace ares::PlayStation {
+   #include <ps1/dma/dma.hpp>
+   #include <ps1/timer/timer.hpp>
+   #include <ps1/memory/bus.hpp>
++#if NW_SLEEP
++  inline auto nwNow() -> u64 {
++    if(cpu.Thread::active()) return cpu.clock();
++    if(dma.Thread::active()) return dma.clock();
++    if(gpu.Thread::active()) return gpu.clock();
++    if(spu.Thread::active()) return spu.clock();
++    if(mdec.Thread::active()) return mdec.clock();
++    return cpu.clock();
++  }
++#endif
+ }
+diff --git a/ps1/spu/spu.cpp b/ps1/spu/spu.cpp
+index 34f272d1fa..5d17f3b866 100644
+--- a/ps1/spu/spu.cpp
++++ b/ps1/spu/spu.cpp
+@@ -44,6 +44,16 @@ auto SPU::unload() -> void {
+ }
+ 
+ auto SPU::main() -> void {
++#if NW_SPU_BATCH
++  if(transfer.samplePhase == 0 && transfer.mode != 2 && transfer.mode != 3) {
++    sample();
++    step(3);
++    return;
++  }
++#endif
++#ifdef NW_COUNT_INSTRUCTIONS
++  nwMainCalls[2]++;
++#endif
+   if(transfer.mode == 2 && !fifo.empty()) {
+     if(fifo.size() >= 8) fifoWriteBlock();
+     else if(transfer.type == 2) fifoWriteManual();

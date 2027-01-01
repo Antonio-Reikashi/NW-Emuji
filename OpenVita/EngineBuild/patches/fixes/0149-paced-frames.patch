@@ -1,0 +1,90 @@
+--- a/vita3k/display/include/display/state.h
++++ b/vita3k/display/include/display/state.h
+@@ -45,6 +45,15 @@
+ 
+ struct KernelState;
+ 
++struct FramePacing {
++    std::atomic<SceUID> thread{ 0 };
++    std::atomic<uint32_t> waits{ 0 };
++    std::atomic<bool> late{ false };
++    std::atomic<uint64_t> interval{ 0 };
++    std::atomic<uint64_t> frames{ 0 };
++    std::atomic<uint64_t> on_time{ 0 };
++};
++
+ struct DisplayState {
+     int viewport_drawable_w = 0;
+     int viewport_drawable_h = 0;
+@@ -69,6 +78,7 @@
+     // vblank start callbacks are registered to
+     SceUID vblank_event = 0;
+     std::atomic<uint64_t> last_setframe_vblank_count = 0;
++    FramePacing frame_pacing;
+ 
+     // if set to true, make sceDisplayWaitVblankStartMulti/sceDisplayWaitSetFrameBufMulti behave as sceDisplayWaitVblankStart/sceDisplayWaitSetFrameBuf
+     // this allows some game running at 30fps to run at 60fps without any issue
+--- a/vita3k/modules/SceDisplay/SceDisplay.cpp
++++ b/vita3k/modules/SceDisplay/SceDisplay.cpp
+@@ -34,6 +34,32 @@
+ #include <util/tracy.h>
+ TRACY_MODULE_NAME(SceDisplay);
+ 
++static uint64_t display_wait_deadline(const DisplayState &display, const ThreadState &thread, uint64_t vcount, bool is_since_setbuf) {
++    const auto &waits = thread.display_waits;
++    return vcount + (is_since_setbuf ? display.last_setframe_vblank_count.load()
++                                     : waits.bases[std::min<size_t>(waits.depth, std::size(waits.bases) - 1)]);
++}
++
++static void record_display_wait(DisplayState &display, SceUID thread_id, uint64_t vcount, uint64_t deadline, bool is_since_setbuf) {
++    FramePacing &pacing = display.frame_pacing;
++    if (pacing.thread != thread_id)
++        return;
++    if (display.vblank_count > deadline || (is_since_setbuf && pacing.interval > vcount))
++        pacing.late = true;
++    ++pacing.waits;
++}
++
++static void record_paced_frame(DisplayState &display, SceUID thread_id, uint64_t now) {
++    FramePacing &pacing = display.frame_pacing;
++    const bool waited = pacing.waits.exchange(0) != 0;
++    const bool late = pacing.late.exchange(false);
++    if (waited && !late)
++        ++pacing.on_time;
++    ++pacing.frames;
++    pacing.interval = now - display.last_setframe_vblank_count;
++    pacing.thread = thread_id;
++}
++
+ static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, int vcount, const bool is_since_setbuf, const bool is_cb) {
+     const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+ 
+@@ -42,12 +68,17 @@
+         // thus doing this can allow some games to run at 60fps
+         vcount = 1;
+ 
++    const uint64_t count = std::max(vcount, 1);
++    const uint64_t deadline = display_wait_deadline(emuenv.display, *thread, count, is_since_setbuf);
++
+     const SceInt32 result = is_since_setbuf
+         ? wait_until_vblank(emuenv, *thread, emuenv.display.last_setframe_vblank_count + vcount, is_cb)
+         : wait_vblank_start(emuenv, *thread, vcount, is_cb);
+     if (result < 0)
+         return result;
+ 
++    record_display_wait(emuenv.display, thread_id, count, deadline, is_since_setbuf);
++
+     if (emuenv.display.abort.load())
+         return SCE_DISPLAY_ERROR_NO_PIXEL_DATA;
+ 
+@@ -151,7 +182,9 @@
+     info.image_size.y = pFrameBuf->height;
+     update_prediction(emuenv, info);
+ 
+-    emuenv.display.last_setframe_vblank_count = emuenv.display.vblank_count.load();
++    const uint64_t now = emuenv.display.vblank_count;
++    record_paced_frame(emuenv.display, thread_id, now);
++    emuenv.display.last_setframe_vblank_count = now;
+     emuenv.frame_count++;
+ #ifndef NWVITA_IOS_NATIVE
+     nwvita::official::record_guest_frame(emuenv);

@@ -1,0 +1,71 @@
+diff --git a/vita3k/codec/include/codec/avplayer_file.h b/vita3k/codec/include/codec/avplayer_file.h
+index cea964265a..65efdcee35 100644
+--- a/vita3k/codec/include/codec/avplayer_file.h
++++ b/vita3k/codec/include/codec/avplayer_file.h
+@@ -8,6 +8,7 @@
+ #ifdef __APPLE__
+ #include <dirent.h>
+ #include <fcntl.h>
++#include <sys/file.h>
+ #include <sys/stat.h>
+ #include <sys/xattr.h>
+ #include <unistd.h>
+@@ -18,6 +19,30 @@ class AvPlayerCacheLease {
+     int owner = -1;
+     std::string leaf;
+ 
++    class DirectoryLock {
++        int fd;
++        bool locked = false;
++
++    public:
++        explicit DirectoryLock(int directory)
++            : fd(directory) {
++            int result;
++            do {
++                result = flock(fd, LOCK_EX);
++            } while (result < 0 && errno == EINTR);
++            locked = result == 0;
++        }
++
++        DirectoryLock(const DirectoryLock &) = delete;
++        DirectoryLock &operator=(const DirectoryLock &) = delete;
++
++        explicit operator bool() const { return locked; }
++        ~DirectoryLock() {
++            if (locked)
++                flock(fd, LOCK_UN);
++        }
++    };
++
+     static void unlink_same_file(int directory, const char *name, int fd) {
+         struct stat opened{}, named{};
+         if (fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode) &&
+@@ -68,10 +93,14 @@ public:
+     static void recover(const fs::path &cache) {
+         const auto private_cache = cache / "avplayer-staging-v1";
+         const int folder = open(private_cache.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+-        if (folder >= 0) {
+-            collect(folder);
+-            close(folder);
++        if (folder < 0)
++            return;
++        {
++            const DirectoryLock lock(folder);
++            if (lock)
++                collect(folder);
+         }
++        close(folder);
+     }
+ 
+     bool create(const fs::path &cache, fs::path &path, std::FILE *&stream) {
+@@ -81,6 +110,9 @@ public:
+         directory = open(private_cache.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+         if (directory < 0)
+             return false;
++        const DirectoryLock lock(directory);
++        if (!lock)
++            return false;
+         collect(directory);
+         static std::atomic<uint64_t> next_id{0};
+         do {

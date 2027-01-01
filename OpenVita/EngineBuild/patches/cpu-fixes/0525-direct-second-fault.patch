@@ -1,0 +1,88 @@
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 28b60ea881..45d3754593 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -1347,6 +1347,35 @@ struct DirectReplay {
+     DirectReplayMemory memory;
+     Engine engine{memory};
+ };
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++struct DirectTrialMemory final : MemoryAccess {
++    Engine* owner=nullptr;
++    bool trial=true;
++    uint32_t fault=0;
++    std::unordered_map<uint32_t,uint8_t> stored;
++    uint64_t read(uint32_t address,unsigned bytes) const override {
++        uint64_t v=0;
++        if(!trial) {
++            try{return owner->read(address,bytes);}
++            catch(const MemoryFault& f){if(f.address==fault)throw;return 0;}
++        }
++        v=owner->read(address,bytes);
++        if(!stored.empty())for(unsigned i=0;i<bytes;i++)
++            if(const auto b=stored.find(address+i);b!=stored.end())v=(v&~(uint64_t(0xff)<<(8*i)))|(uint64_t(b->second)<<(8*i));
++        return v;
++    }
++    void write(uint32_t address,uint64_t value,unsigned bytes) override {
++        if(!trial){owner->write(address,value,bytes);return;}
++        (void)owner->read(address,bytes);
++        for(unsigned i=0;i<bytes;i++)stored[address+i]=uint8_t(value>>(8*i));
++    }
++    std::optional<uint32_t> read_code(uint32_t) const override {return std::nullopt;}
++};
++struct DirectTrial {
++    DirectTrialMemory memory;
++    Engine engine{memory};
++};
++#endif
+ }
+ 
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+@@ -1361,11 +1390,43 @@ bool Engine::direct_restart(const PrivateExecutable* input,const DirectOp* recor
+     ++direct_counters.faults_replayed;
+ #endif
+     const A32::LocationDescriptor loc{IR::LocationDescriptor{p.descriptor}};
+-    auto it=loc.IT();
+-    for(unsigned i=0;i<k;i++)it=it.Advance();
+-    const A32::LocationDescriptor at=loc.SetPC(p.guest_code[k].pc).SetIT(it);
++    const unsigned n=unsigned(p.guest_code.size());
++    const auto location=[&](unsigned index) {
++        auto it=loc.IT();
++        for(unsigned i=0;i<index;i++)it=it.Advance();
++        return loc.SetPC(p.guest_code[index].pc).SetIT(it);
++    };
++    const A32::LocationDescriptor at=location(k);
+     apply_location(at);
+-    execute(compile_program(at,unsigned(p.guest_code.size()-k),&p.guest_code));
++    const Program rest=compile_program(at,n-k,&p.guest_code);
++    if(!rest.uses_exclusive) {
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        struct HostFlags{uint64_t v=host_fp::get_fpsr();~HostFlags(){host_fp::set_fpsr(v);}} host_flags;
++#endif
++        const auto trial=std::make_unique<DirectTrial>();
++        DirectTrial& t=*trial;
++        t.memory.owner=this;t.engine.optimize=optimize;t.engine.state=state;
++#if OPENVITA_CPU_OPT_HOST_FPCR
++        t.engine.host_fp_enabled=false;
++#endif
++        bool faults=false;
++        try{t.engine.execute(rest);}
++        catch(const MemoryFault& f){faults=true;t.memory.fault=f.address;}
++        catch(const std::exception&){}
++        if(faults) {
++#if !OPENVITA_CPU_OMIT_PUBLIC_IR_COUNTER
++            executed_ir+=t.engine.executed_ir;
++#endif
++            t.memory.trial=false;t.engine.state=state;
++            for(unsigned i=k;i<n;i++) {
++                state=t.engine.state;apply_location(location(i));
++                t.engine.state=state;
++                t.engine.execute(compile_program(location(i),1,&p.guest_code));
++            }
++            state=t.engine.state;return true;
++        }
++    }
++    execute(rest);
+     return true;
+ }
+ #endif

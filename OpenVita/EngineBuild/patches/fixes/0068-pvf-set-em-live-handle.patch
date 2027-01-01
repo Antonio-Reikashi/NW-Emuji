@@ -1,0 +1,20 @@
+diff --git a/vita3k/modules/ScePvf/ScePvfHLE.cpp b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+index 0cc3587753..4a80acddd0 100644
+--- a/vita3k/modules/ScePvf/ScePvfHLE.cpp
++++ b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+@@ -403,11 +403,12 @@ EXPORT(int, scePvfSetEM, Address libID, float emValue) {
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const auto it = state->libs.find(libID);
+-    if (it == state->libs.end())
++    if (it == state->libs.end() && !find_font(*state, libID))
+         return RET_ERROR(SCE_PVF_ERROR_LIBID);
+-    if (!(emValue > 0.0f) || !std::isfinite(emValue))
++    if (emValue < 0.0f)
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
+-    it->second.em = emValue;
++    if (it != state->libs.end() && std::isfinite(emValue))
++        it->second.em = emValue;
+     return 0;
+ }
+ 

@@ -1,0 +1,138 @@
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 6b753b83ce..c68dab8788 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -955,6 +955,9 @@ void RasterizerVulkan::SyncAndUploadLUTsLF() {
+         pica.fog.lut_dirty = false;
+     }
+ 
++#ifdef NW_AZAHAR_SIMULATOR_TEXEL_BUFFERS
++    if (bytes_used) renderpass_cache.EndRendering();
++#endif
+     texture_lf_buffer.Commit(static_cast<u32>(bytes_used));
+ }
+ 
+@@ -1029,6 +1032,9 @@ void RasterizerVulkan::SyncAndUploadLUTs() {
+ 
+     pica.proctex.table_dirty = 0;
+ 
++#ifdef NW_AZAHAR_SIMULATOR_TEXEL_BUFFERS
++    if (bytes_used) renderpass_cache.EndRendering();
++#endif
+     texture_buffer.Commit(static_cast<u32>(bytes_used));
+ }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+index 640b8f7f25..f5bc04ae70 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.cpp
+@@ -101,11 +101,39 @@ StreamBuffer::StreamBuffer(const Instance& instance_, Scheduler& scheduler_,
+     : instance{instance_}, scheduler{scheduler_}, device{instance.GetDevice()},
+       stream_buffer_size{size}, usage{usage_}, type{type_} {
+     CreateBuffers(size);
++#ifdef NW_AZAHAR_SIMULATOR_TEXEL_BUFFERS
++    if (usage & vk::BufferUsageFlagBits::eUniformTexelBuffer) {
++        private_texel_buffer = device.createBuffer({
++            .size = stream_buffer_size,
++            .usage = usage | vk::BufferUsageFlagBits::eTransferDst,
++        });
++        const auto requirements = device.getBufferMemoryRequirements(private_texel_buffer);
++        const auto properties = instance.GetPhysicalDevice().getMemoryProperties();
++        std::optional<u32> private_type;
++        for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
++            const auto flags = properties.memoryTypes[i].propertyFlags;
++            if ((requirements.memoryTypeBits & (1u << i)) &&
++                (flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
++                !(flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
++                private_type = i;
++                break;
++            }
++        }
++        ASSERT_MSG(private_type.has_value(), "Simulator has no private texel-buffer memory");
++        private_texel_memory = device.allocateMemory({
++            .allocationSize = requirements.size,
++            .memoryTypeIndex = *private_type,
++        });
++        device.bindBufferMemory(private_texel_buffer, private_texel_memory, 0);
++    }
++#endif
+     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
+     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
+ }
+ 
+ StreamBuffer::~StreamBuffer() {
++    if (private_texel_buffer) device.destroyBuffer(private_texel_buffer);
++    if (private_texel_memory) device.freeMemory(private_texel_memory);
+     device.unmapMemory(memory);
+     device.destroyBuffer(buffer);
+     device.freeMemory(memory);
+@@ -163,6 +191,33 @@ void StreamBuffer::Commit(u32 size) {
+         device.flushMappedMemoryRanges(range);
+     }
+ 
++    if (private_texel_buffer && size) {
++        const auto source = buffer;
++        const auto destination = private_texel_buffer;
++        const u64 start = offset;
++        scheduler.Record([source, destination, start, size](vk::CommandBuffer command) {
++            const vk::BufferMemoryBarrier before{
++                .srcAccessMask = vk::AccessFlagBits::eHostWrite,
++                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .buffer = source, .offset = start, .size = size,
++            };
++            command.pipelineBarrier(vk::PipelineStageFlagBits::eHost,
++                vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0, nullptr);
++            const vk::BufferCopy copy{.srcOffset=start, .dstOffset=start, .size=size};
++            command.copyBuffer(source, destination, 1, &copy);
++            const vk::BufferMemoryBarrier after{
++                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .buffer = destination, .offset = start, .size = size,
++            };
++            command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++                vk::PipelineStageFlagBits::eFragmentShader, {}, 0, nullptr, 1, &after, 0, nullptr);
++        });
++    }
+     offset += size;
+ 
+     if (current_watch_cursor + 1 >= current_watches.size()) {
+@@ -198,7 +253,12 @@ void StreamBuffer::CreateBuffers(u64 preferred_size) {
+             // Create buffer with current attempt size
+             buffer = device.createBuffer({
+                 .size = attempt_size,
+-                .usage = usage,
++                .usage = usage
++#ifdef NW_AZAHAR_SIMULATOR_TEXEL_BUFFERS
++                    | ((usage & vk::BufferUsageFlagBits::eUniformTexelBuffer)
++                        ? vk::BufferUsageFlagBits::eTransferSrc : vk::BufferUsageFlags{})
++#endif
++                ,
+             });
+ 
+             const auto requirements_chain = device.getBufferMemoryRequirements2<
+diff --git a/src/video_core/renderer_vulkan/vk_stream_buffer.h b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+index 6b56210b54..0fb44456d8 100644
+--- a/src/video_core/renderer_vulkan/vk_stream_buffer.h
++++ b/src/video_core/renderer_vulkan/vk_stream_buffer.h
+@@ -41,7 +41,7 @@ public:
+     void Commit(u32 size);
+ 
+     vk::Buffer Handle() const noexcept {
+-        return buffer;
++        return private_texel_buffer ? private_texel_buffer:buffer;
+     }
+ 
+ private:
+@@ -64,6 +64,8 @@ private:
+ 
+     vk::Device device;
+     vk::Buffer buffer;        ///< Mapped buffer.
++    vk::Buffer private_texel_buffer{};
++    vk::DeviceMemory private_texel_memory{};
+     vk::DeviceMemory memory;  ///< Memory allocation.
+     u8* mapped{};             ///< Pointer to the mapped memory
+     u64 stream_buffer_size{}; ///< Stream buffer size.

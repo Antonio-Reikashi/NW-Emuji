@@ -1,0 +1,97 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+index 98e0af0..abe614b 100644
+--- a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+@@ -31,6 +31,7 @@
+ #include <array>
+ #include <memory>
+ #include <mutex>
++#include <shared_mutex>
+ #include <atomic>
+ #include <limits>
+ #include <map>
+@@ -95,7 +96,8 @@ private:
+     VKState &state;
+     std::shared_ptr<OfficialWarmCache> warm;
+     std::recursive_mutex entries_mutex;
+-    std::mutex cache_io_mutex;
++    std::shared_mutex cache_io_mutex;
++    std::vector<std::vector<uint8_t>> warm_records;
+ 
+     // are we performing pipeline compilation on a parallel thread?
+     bool use_async_compilation = false;
+@@ -181,6 +183,7 @@ public:
+ 
+     void read_pipeline_cache();
+     void save_pipeline_cache();
++    size_t load_warm_pipelines();
+     void replay_warm_pipelines();
+     std::atomic<bool> disk_cache_disabled{false};
+     void disable_disk_cache();
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index 5f1ec0a..82189e0 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -221,6 +221,8 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState
+     graphics.active=graphics.enabled.load();
+     if(!graphics.enabled){state.precompile_queue.clear();state.precompile_requested=false;}
+     graphics.total=state.precompile_queue.size();
++    if(state.current_backend==Backend::Vulkan)
++        graphics.total+=static_cast<vulkan::VKState &>(state).pipeline_cache.load_warm_pipelines();
+     if (state.precompile_requested) {
+         const int total = static_cast<int>(state.precompile_queue.size());
+         state.precompile_total = total;
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index 5c35994..9f5fdaf 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -1312,7 +1312,7 @@ vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool s
+ 
+ namespace renderer::vulkan {
+ vk::Pipeline PipelineCache::create_warm_pipeline(const vk::GraphicsPipelineCreateInfo &info) {
+-    const std::lock_guard lock(cache_io_mutex);
++    const std::shared_lock lock(cache_io_mutex);
+     try {
+         auto result=state.device.createGraphicsPipeline(pipeline_cache,info);
+         return result.result==vk::Result::eSuccess?result.value:vk::Pipeline{};
+@@ -1321,12 +1321,18 @@ vk::Pipeline PipelineCache::create_warm_pipeline(const vk::GraphicsPipelineCreat
+         return nullptr;
+     }
+ }
++size_t PipelineCache::load_warm_pipelines() {
++    warm_records=nwvita::graphics::load(state.shaders_path/"pipeline-keys-v1.dat",warm->version(state));
++    {const std::lock_guard lock(warm->mutex);warm->used.insert(warm_records.begin(),warm_records.end());}
++    return nwvita::graphics::progress.enabled?warm_records.size():0;
++}
+ void PipelineCache::replay_warm_pipelines() {
+     auto &progress=nwvita::graphics::progress;
+-    auto records=nwvita::graphics::load(state.shaders_path/"pipeline-keys-v1.dat",warm->version(state));
+-    {const std::lock_guard lock(warm->mutex);warm->used.insert(records.begin(),records.end());}
++    const auto records=std::move(warm_records);
++    warm_records.clear();
+     if(!progress.enabled || !nwvita::graphics::can_compile())return;
+-    progress.total.fetch_add(records.size(),std::memory_order_relaxed);
++    std::mutex code_mutex;
++    std::map<Bytes,Bytes> codes;
+     std::atomic<size_t> next{0};
+     auto work=[&] {
+         set_current_thread_name("Pipeline preparation");
+@@ -1337,12 +1343,18 @@ void PipelineCache::replay_warm_pipelines() {
+             const auto &key=records[n];
+             try {
+                 auto recipe=OfficialWarmCache::Recipe::decode(key,[&](const Bytes &hash) {
++                    {
++                        const std::lock_guard lock(code_mutex);
++                        if(auto it=codes.find(hash);it!=codes.end())return it->second;
++                    }
+                     Sha256Hash digest;std::copy_n(hash.begin(),32,digest.begin());
+                     const auto path=state.shaders_path/"pipeline-spirv"/(hex_string(digest)+".spv");
+                     std::error_code ec;auto size=fs::file_size(path,ec);
+                     if(ec || size>nwvita::graphics::max_record)return Bytes{};
+                     Bytes code(size);std::ifstream in(path,std::ios::binary);
+                     if(!in.read(reinterpret_cast<char*>(code.data()),size))return Bytes{};
++                    const std::lock_guard lock(code_mutex);
++                    codes.emplace(hash,code);
+                     return code;
+                 });
+                 if(state.render_abort || !nwvita::graphics::can_compile())break;

@@ -1,0 +1,60 @@
+diff --git a/vita3k/mem/include/mem/state.h b/vita3k/mem/include/mem/state.h
+index d15395e..3cad093 100644
+--- a/vita3k/mem/include/mem/state.h
++++ b/vita3k/mem/include/mem/state.h
+@@ -66,6 +66,7 @@ struct MemExternalMapping {
+ struct MemState {
+     std::mutex generation_mutex;
+     std::mutex protect_mutex;
++    bool access_is_write = false;
+ 
+     uint32_t host_page_size = 0;
+     Memory memory;
+diff --git a/vita3k/mem/src/mem.cpp b/vita3k/mem/src/mem.cpp
+index f400760..bc20380 100644
+--- a/vita3k/mem/src/mem.cpp
++++ b/vita3k/mem/src/mem.cpp
+@@ -290,6 +290,7 @@ static bool release_host_pages(MemState &state, Address vaddr, bool write) {
+     const auto [begin, size] = host_page_span(state.protect_tree, vaddr, state.host_page_size, starts);
+     if (starts.empty())
+         return false;
++    state.access_is_write = write;
+     for (const Address start : starts) {
+         auto it = state.protect_tree.find(start);
+         const bool hit = vaddr >= start && vaddr < start + it->second.size;
+@@ -315,7 +316,16 @@ void prepare_native_write_locked(MemState &state, Address address, uint32_t size
+ }
+ 
+ static thread_local std::function<void()> after_access_violation;
+-void set_after_access_violation(std::function<void()> hook) { after_access_violation = std::move(hook); }
++void set_after_access_violation(std::function<void()> hook) {
++    if (!after_access_violation) {
++        after_access_violation = std::move(hook);
++        return;
++    }
++    after_access_violation = [first = std::move(after_access_violation), second = std::move(hook)] {
++        first();
++        second();
++    };
++}
+ void run_after_access_violation() {
+     if (after_access_violation) {
+         auto hook = std::move(after_access_violation);
+diff --git a/vita3k/renderer/src/vulkan/surface_cache.cpp b/vita3k/renderer/src/vulkan/surface_cache.cpp
+index 4cb1bb6..3c83fdd 100644
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -284,9 +284,12 @@ static void protect_surface(MemState &mem, ColorSurfaceCacheInfo &info, VKState
+                 if (fault >= rb_address && fault < surface_end)
+                     *written = true;
+             }
++            const bool neighbour_read = write && !dirty && !mem.access_is_write;
++            if (write && !dirty)
++                *rearm = true;
+             if (need_sync)
+                 *need_sync = true;
+-            if (rb_state && !write && !(dirty && *dirty))
++            if (rb_state && (!write || neighbour_read) && !(dirty && *dirty))
+                 set_after_access_violation([rb_state, rb_address, rearm, &mem] { nwvita_surface_readback_wait(*rb_state, mem, rb_address, rearm); });
+             return true;
+         });

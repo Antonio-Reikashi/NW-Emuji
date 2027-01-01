@@ -1,0 +1,141 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 28f24feb5f..a793978b8e 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -266,6 +266,8 @@ struct PlayerState {
+     bool input_eof = false;
+     bool audio_finished = true;
+     bool video_finished = true;
++    bool audio_enabled = true;
++    bool video_enabled = true;
+     int32_t video_stream_id = -1;
+     int32_t audio_stream_id = -1;
+ 
+@@ -280,6 +282,7 @@ struct PlayerState {
+     uint32_t last_sample_rate = 0;
+     uint32_t last_sample_count = 0;
+ 
++    bool set_stream_enabled(uint32_t stream_no, bool enabled);
+     bool has_audio_track() const;
+     bool has_video_track() const;
+     struct AudioInfo {
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 970b9162de..5c27d52ee9 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -39,6 +39,33 @@ bool PlayerState::has_video_track() const {
+     return video_context && avcodec_is_open(video_context);
+ }
+ 
++bool PlayerState::set_stream_enabled(uint32_t index, bool enabled) {
++    const bool video = has_video_track() && index == 0;
++    if (!video && (!has_audio_track() || index != static_cast<uint32_t>(has_video_track())))
++        return false;
++    bool &selected = video ? video_enabled : audio_enabled;
++    if (selected == enabled)
++        return true;
++    selected = enabled;
++    if (!enabled) {
++        auto &packets = video ? video_packets : audio_packets;
++        while (!packets.empty()) {
++            av_packet_free(&packets.front());
++            packets.pop();
++        }
++        avcodec_flush_buffers(video ? video_context : audio_context);
++        if (!video)
++            swr_free(&audio_converter);
++        const bool available = (audio_enabled && has_audio_track()) || (video_enabled && has_video_track());
++        if (input_eof && available && (!audio_enabled || audio_finished) && (!video_enabled || video_finished)) {
++            free_video();
++            while (video_playing.empty() && !videos_queue.empty())
++                pop_video();
++        }
++    }
++    return true;
++}
++
+ PlayerState::AudioInfo PlayerState::audio_info() const {
+     if (!has_audio_track())
+         return {};
+@@ -103,6 +130,7 @@ void PlayerState::free_video() {
+     last_timestamp = last_video_timestamp = last_audio_timestamp = 0;
+     audio_stream_id = video_stream_id = -1;
+     audio_finished = video_finished = true;
++    audio_enabled = video_enabled = true;
+     input_eof = false;
+ 
+     swr_free(&audio_converter);
+@@ -181,9 +209,9 @@ int PlayerState::send_next_packet(int32_t stream_id) {
+             input_eof = true;
+             break;
+         }
+-        if (packet->stream_index == video_stream_id && !video_finished)
++        if (packet->stream_index == video_stream_id && video_enabled && !video_finished)
+             video_packets.push(packet);
+-        else if (packet->stream_index == audio_stream_id && !audio_finished)
++        else if (packet->stream_index == audio_stream_id && audio_enabled && !audio_finished)
+             audio_packets.push(packet);
+         else
+             av_packet_free(&packet);
+@@ -204,7 +232,7 @@ bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
+     while (!video_playing.empty()) {
+         auto *decoder = audio ? audio_context : video_context;
+         bool &finished = audio ? audio_finished : video_finished;
+-        if (!decoder || finished)
++        if (!decoder || finished || !(audio ? audio_enabled : video_enabled))
+             return false;
+         int err = avcodec_receive_frame(decoder, &frame);
+         if (!err)
+@@ -217,7 +245,7 @@ bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
+                 return false;
+         }
+         finished = true;
+-        if (!audio_finished || !video_finished)
++        if ((audio_enabled && !audio_finished) || (video_enabled && !video_finished))
+             return false;
+         free_video();
+         while (video_playing.empty() && !videos_queue.empty())
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index b4710a3d19..6906c7e99a 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -371,8 +371,19 @@ EXPORT(uint64_t, sceAvPlayerCurrentTime, SceUID player_handle) {
+     return lock ? player_info->player.last_timestamp : 0;
+ }
+ 
+-EXPORT(int, sceAvPlayerDisableStream) {
+-    return UNIMPLEMENTED();
++static int32_t set_stream_enabled(EmuEnvState &env, SceUID handle, uint32_t index, bool enabled) {
++    if (!handle)
++        return SCE_AVPLAYER_ERROR_ILLEGAL_ADDR;
++    const auto registry = env.kernel.obj_store.get<AvPlayerState>();
++    const auto player = registry->find(handle);
++    auto lock = lock_player(player);
++    if (!lock || !player->player.set_stream_enabled(index, enabled))
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++    return 0;
++}
++
++EXPORT(int, sceAvPlayerDisableStream, SceUID player_handle, uint32_t stream_no) {
++    return set_stream_enabled(emuenv, player_handle, stream_no, false);
+ }
+ 
+ EXPORT(int32_t, sceAvPlayerStreamCount, SceUID player_handle) {
+@@ -385,16 +396,7 @@ EXPORT(int32_t, sceAvPlayerStreamCount, SceUID player_handle) {
+ }
+ 
+ EXPORT(int32_t, sceAvPlayerEnableStream, SceUID player_handle, uint32_t stream_no) {
+-    if (player_handle == 0) {
+-        return SCE_AVPLAYER_ERROR_ILLEGAL_ADDR;
+-    }
+-    const int32_t count = CALL_EXPORT(sceAvPlayerStreamCount, player_handle);
+-    if (count < 0)
+-        return count;
+-    if (stream_no >= static_cast<uint32_t>(count)) {
+-        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    }
+-    return UNIMPLEMENTED();
++    return set_stream_enabled(emuenv, player_handle, stream_no, true);
+ }
+ 
+ EXPORT(bool, sceAvPlayerGetAudioData, SceUID player_handle, SceAvPlayerFrameInfo *frame_info) {

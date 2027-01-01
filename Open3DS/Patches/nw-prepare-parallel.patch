@@ -1,0 +1,56 @@
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -323,6 +323,8 @@
+     ~GraphicsPipeline();
+ 
+     bool TryBuild(bool wait_built);
++
++    void QueueBuild();
+ 
+     bool Build(bool fail_on_compile_required = false);
+ 
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -105,6 +105,14 @@
+     worker->QueueWork([this] { Build(); });
+     is_pending = true;
+     return wait_built;
++}
++
++void GraphicsPipeline::QueueBuild() {
++    if (is_pending) {
++        return;
++    }
++    worker->QueueWork([this] { Build(); });
++    is_pending = true;
+ }
+ 
+ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -1504,6 +1504,9 @@
+             // The cached shaders are compiled above, so a pipeline that is not built yet was queued
+             NWPacing::counters.prepare_total.fetch_add(1, std::memory_order_relaxed);
+             if (NWPacing::counters.prepare_skip.load(std::memory_order_relaxed)) {
++            } else if (NWPacing::counters.prepare_blocking.load(std::memory_order_relaxed)) {
++                it_pl.value()->QueueBuild();
++                loaded_cached_pipelines.push_back(it_pl.value().get());
+             } else if (!it_pl.value()->TryBuild(false)) {
+                 loaded_cached_pipelines.push_back(it_pl.value().get());
+             } else {
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -155,6 +155,13 @@
+ 
+ void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
+                               const VideoCore::DiskResourceLoadCallback& callback) {
++    auto& nw = NWPacing::counters;
++    if (Settings::values.use_disk_shader_cache &&
++        nw.prepare_blocking.load(std::memory_order_relaxed)) {
++        nw.prepare_total.store(0, std::memory_order_relaxed);
++        nw.prepare_done.store(0, std::memory_order_relaxed);
++        nw.preparing.store(true, std::memory_order_release);
++    }
+     const bool flag_set = SetCacheLoadFlag(GetProgramID());
+     LoadDriverPipelineDiskCache(stop_loading, callback);
+     LoadDiskCache(stop_loading, callback);

@@ -1,0 +1,415 @@
+{
+ "vcpkg": {
+  "url": "https://github.com/microsoft/vcpkg",
+  "revision": "77df67cfff9c12ccfdb52284e07c87c75092f723"
+ },
+ "triplets": [
+  "arm64-ios-wayfinder"
+ ],
+ "ports": [
+  "boost-algorithm",
+  "boost-any",
+  "boost-array",
+  "boost-assert",
+  "boost-bind",
+  "boost-cmake",
+  "boost-concept-check",
+  "boost-config",
+  "boost-container",
+  "boost-container-hash",
+  "boost-conversion",
+  "boost-core",
+  "boost-date-time",
+  "boost-describe",
+  "boost-detail",
+  "boost-exception",
+  "boost-function",
+  "boost-function-types",
+  "boost-functional",
+  "boost-fusion",
+  "boost-headers",
+  "boost-icl",
+  "boost-integer",
+  "boost-intrusive",
+  "boost-io",
+  "boost-iterator",
+  "boost-lexical-cast",
+  "boost-move",
+  "boost-mp11",
+  "boost-mpl",
+  "boost-numeric-conversion",
+  "boost-optional",
+  "boost-predef",
+  "boost-preprocessor",
+  "boost-program-options",
+  "boost-range",
+  "boost-rational",
+  "boost-regex",
+  "boost-smart-ptr",
+  "boost-static-assert",
+  "boost-throw-exception",
+  "boost-tokenizer",
+  "boost-tuple",
+  "boost-type-index",
+  "boost-type-traits",
+  "boost-typeof",
+  "boost-uninstall",
+  "boost-unordered",
+  "boost-utility",
+  "boost-variant",
+  "boost-winapi",
+  "curl",
+  "ffmpeg",
+  "ffmpeg-bin2c",
+  "openssl",
+  "pkgconf",
+  "vcpkg-boost",
+  "vcpkg-cmake",
+  "vcpkg-cmake-config",
+  "vcpkg-cmake-get-vars",
+  "vcpkg-pkgconfig-get-modules",
+  "vcpkg-tool-meson",
+  "zlib"
+ ],
+ "overlayPorts": [
+  "curl"
+ ],
+ "archives": [
+  {
+   "port": "boost-algorithm",
+   "file": "boostorg-algorithm-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/algorithm/archive/boost-1.90.0.tar.gz",
+   "sha512": "ff28a21c3ccebcb27e1d33615d90359926c71e0e7ed0eca42d91d944b582a04ef97aa59d5f50785689f06430825cca4d081c414e1853490c56a9d9bfdb8eaa63"
+  },
+  {
+   "port": "boost-any",
+   "file": "boostorg-any-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/any/archive/boost-1.90.0.tar.gz",
+   "sha512": "ba2b69c259ad5f3311ec8f417c42244eebeed37d609a6b586c0ee549070292cabc5d874bddef3513ca975d457f6cc8e7881946c4b737b46ecc5ea856277c629e"
+  },
+  {
+   "port": "boost-array",
+   "file": "boostorg-array-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/array/archive/boost-1.90.0.tar.gz",
+   "sha512": "964d6b8bc25ea2f97f1c8b657d449839e8a49de8777367712d5c1fe8975ab88c90dd835993c44cb7df272848d9ef70fb6e7a34189c4721c0e297951182a957dd"
+  },
+  {
+   "port": "boost-assert",
+   "file": "boostorg-assert-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/assert/archive/boost-1.90.0.tar.gz",
+   "sha512": "8b0e85105d723d1ad660e0f59c4ac4a0eec25d75563b55579a278a3d672e85854211351bba1d46fe89ab30d0f140b7c757de958f06594b74cb768769630e5a39"
+  },
+  {
+   "port": "boost-bind",
+   "file": "boostorg-bind-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/bind/archive/boost-1.90.0.tar.gz",
+   "sha512": "0f46e00c7c6846b8a31fe56b63484a6fab840816d2395f4a70742e9677f9e4b969ff81796c001ddc4b2a0ba483905ee5c7881d37207388e0dd32ad311c76e1a0"
+  },
+  {
+   "port": "boost-cmake",
+   "file": "boostorg-cmake-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/cmake/archive/boost-1.90.0.tar.gz",
+   "sha512": "5476734b7dc6e7a932d7affb4009c98744d67028ee43e538026eb9744d5ab10c536b2209fb7a141867097608206ce8ac4f8a3cffe33baf0507a1b406442a1faa"
+  },
+  {
+   "port": "boost-concept-check",
+   "file": "boostorg-concept_check-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/concept_check/archive/boost-1.90.0.tar.gz",
+   "sha512": "229c68a3be6ab4391d85000229a73b305c9861c10d38772fecb6b96dcd234b0e562c81798cbc6682ba7366f1a0a0431cc731685aa2d77fe53d3c45b79c814907"
+  },
+  {
+   "port": "boost-config",
+   "file": "boostorg-config-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/config/archive/boost-1.90.0.tar.gz",
+   "sha512": "88c3b8c4e678dcd665d2327275020f6a8dfa04c8b1e3721c5f690d428cd5270bc2dd45b9066ecd61820faf65cad52656e57f6fcb5e5052b773fcd1a9e6b795d2"
+  },
+  {
+   "port": "boost-container",
+   "file": "boostorg-container-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/container/archive/boost-1.90.0.tar.gz",
+   "sha512": "35ff7d7435704d3b004970b321ffff1d59db976723de2d6543ab0788a349d9acca894655136835ed6bbd3d5027872a2b5e4faba8202adf1834688bec9ed39a1c"
+  },
+  {
+   "port": "boost-container-hash",
+   "file": "boostorg-container_hash-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/container_hash/archive/boost-1.90.0.tar.gz",
+   "sha512": "c92d3c79ddbbb6504f90f753d17495381b7ec96e3e2b72c5503c979c5808599399471c760ecb238aecfe69e17a501f0ceaf85d4e980ac0adb55e47da179e98ec"
+  },
+  {
+   "port": "boost-conversion",
+   "file": "boostorg-conversion-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/conversion/archive/boost-1.90.0.tar.gz",
+   "sha512": "e393dc411c59a0d28470cf61d81b7adfeb5d96d9fe180126943c5d6576ef15be114dc7a1d9e3a33f231d3f564c0d58432e1d275851fd34441d1956465fa7086b"
+  },
+  {
+   "port": "boost-core",
+   "file": "boostorg-core-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/core/archive/boost-1.90.0.tar.gz",
+   "sha512": "97cad0ab032833f4627c8d6275c18410a37854cd4e12da7b9f6638b8fd16433201b4c9a863a312049152a124883a9720292453cc5c546090d813f7abff756100"
+  },
+  {
+   "port": "boost-date-time",
+   "file": "boostorg-date_time-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/date_time/archive/boost-1.90.0.tar.gz",
+   "sha512": "5f373b04e994c0b7e8163dab97ae11947825d1fbfcea826a6e458a501b7322dbe4633fa478d0954bb77b60097e7cb8e1f628fb367c954784be5e3c0665940974"
+  },
+  {
+   "port": "boost-describe",
+   "file": "boostorg-describe-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/describe/archive/boost-1.90.0.tar.gz",
+   "sha512": "5116c1659fe6ea6d9d11fec8d60b0a66befbc84aa4fd2662fd9c05ce5ed1b93ca16e9bb41d191fc0d98b7c5f5f7e02629e6a8ede51b22d65da135b04e30c40d6"
+  },
+  {
+   "port": "boost-detail",
+   "file": "boostorg-detail-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/detail/archive/boost-1.90.0.tar.gz",
+   "sha512": "99f8b30229834d012e8d5c831848807524a787b2020b746c642f380f18d8db41fc80a32674364a0693758e098644ca1ceae78ddb885bfe90f5674a4d5032035c"
+  },
+  {
+   "port": "boost-exception",
+   "file": "boostorg-exception-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/exception/archive/boost-1.90.0.tar.gz",
+   "sha512": "5cbacd8c88b48141eee4e67c3b13bdf0d0592e63a38d7a748ca77cabac109a6094e478dc441ebe934c1c606c4230ab87c382f3dd9ffd95cfea416dc58591d9c0"
+  },
+  {
+   "port": "boost-function",
+   "file": "boostorg-function-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/function/archive/boost-1.90.0.tar.gz",
+   "sha512": "9c39ecd12e64f8ed3f79e1fa233222bdf3fdc6dd338ca7a8479da948062ecb64840fba69008fe534385713e2a1fdb428d0c8c52d2eddae5a6638ef99c28ffd6f"
+  },
+  {
+   "port": "boost-function-types",
+   "file": "boostorg-function_types-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/function_types/archive/boost-1.90.0.tar.gz",
+   "sha512": "e2f8f1963766d8b5f7e317780dd224632af548b9529f584bc232f2dd5742ca0a3749135ac5a1ee4fedfe61e665836e8729f0ac377a953e66e6629a4abd97ef12"
+  },
+  {
+   "port": "boost-functional",
+   "file": "boostorg-functional-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/functional/archive/boost-1.90.0.tar.gz",
+   "sha512": "1d4f96a5765ccdf840942983103a880cee590345dbd1cbb006a385fe84d9dfb6af5f12dc8bd9490ee78aed973c8924077f4e25dc2b5403a44b005206d409b94a"
+  },
+  {
+   "port": "boost-fusion",
+   "file": "boostorg-fusion-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/fusion/archive/boost-1.90.0.tar.gz",
+   "sha512": "ec4a37bde625c84417ea4335bc7a5d39d0afc567cf7e4f644fab479090fb5b9fc331645cd089c47b32a9d3b4f8ab7715dcc4e201518edc89694fc7c06cdca287"
+  },
+  {
+   "port": "boost-headers",
+   "file": "boostorg-headers-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/headers/archive/boost-1.90.0.tar.gz",
+   "sha512": "4ef845775e2277a8104ded6ddf749aa262ce52cf8438042869a048f9a0156dd772fbbcfa74efa1378fecef339b7286f6fe4b4feb5c45d49966b35d08e3e83507"
+  },
+  {
+   "port": "boost-icl",
+   "file": "boostorg-icl-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/icl/archive/boost-1.90.0.tar.gz",
+   "sha512": "bc00be02482262c0c3280109a59532c0af23fbb26a5618b07fe04908ce67cef240531905ecf95a038f4d23ca698921b1f5355400e8963e4f8a628a2b4c402c75"
+  },
+  {
+   "port": "boost-integer",
+   "file": "boostorg-integer-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/integer/archive/boost-1.90.0.tar.gz",
+   "sha512": "a8f7f707fa82d7b471a6b16600719ed049e1abe05861d6d88397602f7c5311afbb54572300c10edf1e052c467ae930c6ee38126f4c95c0fa1fae213afbd83651"
+  },
+  {
+   "port": "boost-intrusive",
+   "file": "boostorg-intrusive-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/intrusive/archive/boost-1.90.0.tar.gz",
+   "sha512": "38fc4a5125a1a5363c312056df331577e42ab39d1a61ea5d6365f3525be4864baf0b3a3a27352161e43ddfcf96439e3b5fe963ab3476a24689ea99c09d1b54c0"
+  },
+  {
+   "port": "boost-io",
+   "file": "boostorg-io-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/io/archive/boost-1.90.0.tar.gz",
+   "sha512": "9198afa4c91e1b68474920d75265eaf53694878e189dd27c0e202a8a78b4bdb2e00f84ba4b1d4aa36c544df5f21bb39f88ddb881b20de22ae740f1463b6990d6"
+  },
+  {
+   "port": "boost-iterator",
+   "file": "boostorg-iterator-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/iterator/archive/boost-1.90.0.tar.gz",
+   "sha512": "f3496a8fb703439fb120c183a25f2d4e4cc1b64d115994a5228f2fbf776c0577348d1bbfbb098a19f8ea29056aca32c4e41149a419d12b06d3edccb1d3256364"
+  },
+  {
+   "port": "boost-lexical-cast",
+   "file": "boostorg-lexical_cast-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/lexical_cast/archive/boost-1.90.0.tar.gz",
+   "sha512": "14c81e1a80c5091a4ba25a7d447dccb855599e45e7299f74cfa9366237c6e0cbb0436af6350f7a1eed576ddd6053966c49ea7b9fdcd0b22f82616b4f155ca307"
+  },
+  {
+   "port": "boost-move",
+   "file": "boostorg-move-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/move/archive/boost-1.90.0.tar.gz",
+   "sha512": "b41f098dbcb11e4e2b9fe103b41a7bd399bdca30d38d252c674b8db56ce7ed31d2bafda9482ac14557118c9eabfafb961c0fc5d518c9d9232542677d56fd801f"
+  },
+  {
+   "port": "boost-mp11",
+   "file": "boostorg-mp11-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/mp11/archive/boost-1.90.0.tar.gz",
+   "sha512": "46563aa599249cb754a33bd4af551d787ac02e85fad3ee7a5986130b0797027d8bc8b3f143b2298e120dbf1e5301bc6a6d3d2f688deb23f91705834b4b5f189b"
+  },
+  {
+   "port": "boost-mpl",
+   "file": "boostorg-mpl-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/mpl/archive/boost-1.90.0.tar.gz",
+   "sha512": "3ab87f5105f795827a979314c8aa3297f58ae3547ac38ed93ca55fc5ab986dc3cc1b016311212e8a426d102ba3310aec2c1e663237d38c357d4d90efc033b1df"
+  },
+  {
+   "port": "boost-numeric-conversion",
+   "file": "boostorg-numeric_conversion-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/numeric_conversion/archive/boost-1.90.0.tar.gz",
+   "sha512": "5af80e29a29187e73d4617d19d05aa679bd9ab7b232155830525621a0686766a8285b9d98b9f6ad92d91dcf28822b083c9c28e0d1df784cf022f0ba051e49d6a"
+  },
+  {
+   "port": "boost-optional",
+   "file": "boostorg-optional-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/optional/archive/boost-1.90.0.tar.gz",
+   "sha512": "4cbd6e1b47e2f65fc543a4783126c1cfabb5b25c41f8ec2e79c4687fadb515c8006119158007f24458c7b005f3ce3976d73375ab7a7ae15068805c3550dd9e4a"
+  },
+  {
+   "port": "boost-predef",
+   "file": "boostorg-predef-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/predef/archive/boost-1.90.0.tar.gz",
+   "sha512": "8c6ced3db730d98067d393d7669bc16d19eb4b05aad19d59addd2e0087dac54917d097159d39c619f5398ffc5d7cef43f9af94f376ab0734f8910e69e1c7a592"
+  },
+  {
+   "port": "boost-preprocessor",
+   "file": "boostorg-preprocessor-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/preprocessor/archive/boost-1.90.0.tar.gz",
+   "sha512": "849be36a7106538cc2ad1eed1cfe5d5dff69d6f006bd9f4ce6c010cfca7d82bc3f5c52b2e38f746f7f6ae39dd40fca04e28b10af5d876000e4066623335f502d"
+  },
+  {
+   "port": "boost-program-options",
+   "file": "boostorg-program_options-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/program_options/archive/boost-1.90.0.tar.gz",
+   "sha512": "1d75b12b53304b08b7af184b0c6028788bd925aada10f0dcb4f5324e1d424be80fb054767889bc628b356f9cdfa4ca855a575447950ccb1859538c0108ad3318"
+  },
+  {
+   "port": "boost-range",
+   "file": "boostorg-range-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/range/archive/boost-1.90.0.tar.gz",
+   "sha512": "74001dccbf4a0dc49edf9282410ebe08db8f25dc523da6d2ccab45c4b0d70058ce1a56e1910d7546335280c0a3057ba61e03234df7e4ac0b7c4c77d3185ad8e4"
+  },
+  {
+   "port": "boost-rational",
+   "file": "boostorg-rational-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/rational/archive/boost-1.90.0.tar.gz",
+   "sha512": "50c9e1405b8e0322b342408d5934122abcb96cf19060e832b484c6a95991e9bf201cc0ff10929aa65c75a81bb0f4b593089bc8ee6efefc9c8b04ffc10d62847c"
+  },
+  {
+   "port": "boost-regex",
+   "file": "boostorg-regex-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/regex/archive/boost-1.90.0.tar.gz",
+   "sha512": "e60551fc42f4f6f64600e0dbd31ccbe4b13192514f5d4db3c55f052b95178455568840a124a565518a5159e48971e956420f9fd76b534582a3966a9cf22a21fa"
+  },
+  {
+   "port": "boost-smart-ptr",
+   "file": "boostorg-smart_ptr-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/smart_ptr/archive/boost-1.90.0.tar.gz",
+   "sha512": "b3aefee7d014f7baae1d37bcb671f4787d145c9837d2d048365addfb9308fc7cb6dfdbc4c67e1540cb3cd14c32aa4483caec9f67b6c2431766e6db4dab896211"
+  },
+  {
+   "port": "boost-static-assert",
+   "file": "boostorg-static_assert-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/static_assert/archive/boost-1.90.0.tar.gz",
+   "sha512": "f71a39ae962bece12d2e89c1925590bc5fd2de305eafabad104f085d21e91389471d5e3a8de629ad5bd23d8e70ac42a1d0b4794dc28d2ea20d89a9a99a71f5d1"
+  },
+  {
+   "port": "boost-throw-exception",
+   "file": "boostorg-throw_exception-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/throw_exception/archive/boost-1.90.0.tar.gz",
+   "sha512": "05ee0e8b1899564249a6267bf1f5fe2b23f01e76803a1770a383755ebbdce38eb0b5a89d4da199c70099dd371499e1aa345997a57dd50af78c171b6a44e043dd"
+  },
+  {
+   "port": "boost-tokenizer",
+   "file": "boostorg-tokenizer-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/tokenizer/archive/boost-1.90.0.tar.gz",
+   "sha512": "3cb26b9038d4ed33e83afa34abf1d20f69c78fb3f657301c782a4be1fb9ebaf17d9319e58d3566821df0e9f67c859678f4bfd180e1dde6326e18ddf0821313b3"
+  },
+  {
+   "port": "boost-tuple",
+   "file": "boostorg-tuple-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/tuple/archive/boost-1.90.0.tar.gz",
+   "sha512": "caee7e554c15db672c58c4267123a59769485810680757450491d4bf4c91ccfdf600066b78caf3ebb3707d15ed9452d1ac2d736db3a32a1f11fa912c2ed5a311"
+  },
+  {
+   "port": "boost-type-index",
+   "file": "boostorg-type_index-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/type_index/archive/boost-1.90.0.tar.gz",
+   "sha512": "e757d4d1e1eab318c9bb9ef13e9a9de042fbc191356cc15b798e6c3154b1d6c7f9e7ad8321e6ec064509b6d0ef8939b2cecce9b4312499664181c54501c94b67"
+  },
+  {
+   "port": "boost-type-traits",
+   "file": "boostorg-type_traits-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/type_traits/archive/boost-1.90.0.tar.gz",
+   "sha512": "18665014535f6e8a65481f00422b418c0a15f6ea7286593e96ed939a74040f209539f241197316ac953c15b2ddc70e3bae33b297a1b83d78b73768a366fc7226"
+  },
+  {
+   "port": "boost-typeof",
+   "file": "boostorg-typeof-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/typeof/archive/boost-1.90.0.tar.gz",
+   "sha512": "8a6eaccafda47d51adb3cf2eebfb872869de576b4b23e499b62be8625e18690c024170cfbf3ca17ab765adfcd47b41eea70b650cb46126468f42dafad55fcd64"
+  },
+  {
+   "port": "boost-unordered",
+   "file": "boostorg-unordered-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/unordered/archive/boost-1.90.0.tar.gz",
+   "sha512": "5b71cbfdb28051d1b1cda92df1d25e0be02d999e118b9ce8c95bdee2373a00bcac785b3917d33b0cc15a6eaa7b48e126b170ff4380e5a555f1534cf997640d30"
+  },
+  {
+   "port": "boost-utility",
+   "file": "boostorg-utility-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/utility/archive/boost-1.90.0.tar.gz",
+   "sha512": "93e76aa0eb7ebaf50a8f19ba4d7110b608e41983176be6f556ae4c28f4eed02155ccf4f7d43754ae23bb427271f0af7b950acba531c73030d8359fc52edab87d"
+  },
+  {
+   "port": "boost-variant",
+   "file": "boostorg-variant-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/variant/archive/boost-1.90.0.tar.gz",
+   "sha512": "7aa0182d2056d4b30899eecc5959f5e338802b305e0b0f0840bf75baeb526f7f8278acfbeed90dc16f424ecf2804a2689fcc0f0c1b9cf691befbd5066a5b56f2"
+  },
+  {
+   "port": "boost-winapi",
+   "file": "boostorg-winapi-boost-1.90.0.tar.gz",
+   "url": "https://github.com/boostorg/winapi/archive/boost-1.90.0.tar.gz",
+   "sha512": "0526ccab2595b1067f294499858a35885ee762411af40426ac90fdf85dacda05475dc4f470c7f7a14266007977af0a45eb5ffc93570ffb6c7712c325f80777f0"
+  },
+  {
+   "port": "curl",
+   "file": "curl-curl-curl-8_19_0.tar.gz",
+   "url": "https://github.com/curl/curl/archive/curl-8_19_0.tar.gz",
+   "sha512": "1ce097d400da48e038f64e637ed338ab5873b2a961b1837b615ef890e530fd711fe44d47527eecbc3652e67e09bed2bb81bb2045b8e0f5b5137236e74b458f96"
+  },
+  {
+   "port": "ffmpeg",
+   "file": "ffmpeg-ffmpeg-n8.1.tar.gz",
+   "url": "https://github.com/ffmpeg/ffmpeg/archive/n8.1.tar.gz",
+   "sha512": "1dee3967057619dd7f2f78c63de85bb97af16c974bd9225c2336d42c7c8765c04f77490aac36af2daf953bc52c7faa37750a09265e133708f6a1709028573834"
+  },
+  {
+   "port": "ffmpeg-bin2c",
+   "file": "ffmpeg-ffmpeg-n8.1.tar.gz",
+   "url": "https://github.com/ffmpeg/ffmpeg/archive/n8.1.tar.gz",
+   "sha512": "1dee3967057619dd7f2f78c63de85bb97af16c974bd9225c2336d42c7c8765c04f77490aac36af2daf953bc52c7faa37750a09265e133708f6a1709028573834"
+  },
+  {
+   "port": "zlib",
+   "file": "madler-zlib-v1.3.1.tar.gz",
+   "url": "https://github.com/madler/zlib/archive/v1.3.1.tar.gz",
+   "sha512": "8c9642495bafd6fad4ab9fb67f09b268c69ff9af0f4f20cf15dfc18852ff1f312bd8ca41de761b3f8d8e90e77d79f2ccacd3d4c5b19e475ecf09d021fdfe9088"
+  },
+  {
+   "port": "openssl",
+   "file": "openssl-openssl-openssl-3.6.1.tar.gz",
+   "url": "https://github.com/openssl/openssl/archive/openssl-3.6.1.tar.gz",
+   "sha512": "07cfcc71336ece71e713aab8be4a05e2b474bfab175d4c7a4ebcf378f4b1478bcf0e4a46ec88fc6163454fdf7fdf375ab856a5de1c444a41420a02510ae1ac7b"
+  },
+  {
+   "port": "pkgconf",
+   "file": "pkgconf-pkgconf-pkgconf-2.5.1.tar.gz",
+   "url": "https://github.com/pkgconf/pkgconf/archive/pkgconf-2.5.1.tar.gz",
+   "sha512": "53244f372ea21125a1d97c5b89a84299740b55a66165782e807ed23adab3a07408a1547f1f40156e3060359660d07f49846c8b4893beef10ac9440ab7e8611cc"
+  }
+ ]
+}

@@ -1,0 +1,526 @@
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index fdbf174147..27df9a9ca5 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -812,6 +812,9 @@ void nwd_set_option(int option, int value)
+     s_smooth_presentation = value != 0;
+     Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
+     break;
++  case NWD_OPT_FRAME_INTERPOLATION:
++    g_nw_frame_interpolation.store(value < 0 || value > 2 ? 0 : value, std::memory_order_relaxed);
++    break;
+   case NWD_OPT_WII_LANGUAGE:
+     s_wii_language = (value < 0 || value > 9) ? -1 : value;
+     break;
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index 0221cf72b5..9a1f3e979b 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -49,6 +49,7 @@ typedef enum nwd_option : int32_t
+   NWD_OPT_WII_SPEAKER = 17,
+   NWD_OPT_WII_GC_PADS = 18,
+   NWD_OPT_PREPARE_CAP_SECONDS = 19,
++  NWD_OPT_FRAME_INTERPOLATION = 20,
+ } nwd_option;
+ 
+ typedef struct nwd_disc_info
+diff --git a/Source/Core/VideoBackends/Metal/CMakeLists.txt b/Source/Core/VideoBackends/Metal/CMakeLists.txt
+index db633a0380..2fc8efb271 100644
+--- a/Source/Core/VideoBackends/Metal/CMakeLists.txt
++++ b/Source/Core/VideoBackends/Metal/CMakeLists.txt
+@@ -41,3 +41,15 @@ PRIVATE
+ )
+ 
+ target_compile_options(videometal PRIVATE -fno-objc-arc)
++
++set(NW_FRAMEGEN_DIR "" CACHE PATH "Directory of NWFrameInterpolator.mm (frame interpolation)")
++if(NW_FRAMEGEN_DIR)
++  if(NOT EXISTS "${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm")
++    message(FATAL_ERROR "NW_FRAMEGEN_DIR has no NWFrameInterpolator.mm: ${NW_FRAMEGEN_DIR}")
++  endif()
++  target_sources(videometal PRIVATE "${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm")
++  set_source_files_properties("${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm"
++    PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++  target_include_directories(videometal PRIVATE "${NW_FRAMEGEN_DIR}")
++  target_compile_definitions(videometal PRIVATE NW_FRAMEGEN=1)
++endif()
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.h b/Source/Core/VideoBackends/Metal/MTLGfx.h
+index fc9fca0c68..e903cc3d86 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.h
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <memory>
++
+ #include <Metal/Metal.h>
+ #include <QuartzCore/QuartzCore.h>
+ 
+@@ -71,6 +73,14 @@ public:
+                              u32 groupsize_z, u32 groups_x, u32 groups_y, u32 groups_z) override;
+   bool BindBackbuffer(const ClearColor& clear_color = {}) override;
+   void PresentBackbuffer() override;
++  void PresentBackbufferAfter(double min_interval) override;
++
++  bool PrepareFrameInterpolation() override;
++  const AbstractTexture* InterpolateFrame(const AbstractTexture* frame,
++                                          const MathUtil::Rectangle<int>& rect,
++                                          float phase) override;
++  void ResetFrameInterpolation() override;
++  FrameInterpolationTimes TakeFrameInterpolationTimes() override;
+ 
+   SurfaceInfo GetSurfaceInfo() const override;
+ 
+@@ -83,6 +93,10 @@ private:
+   u32 m_staging_texture_counter = 0;
+   std::array<u32, 4> m_shader_counter = {};
+ 
++  struct FrameInterpolation;
++  std::unique_ptr<FrameInterpolation> m_interpolation;
++  bool m_interpolation_unavailable = false;
++
+   void CheckForSurfaceChange();
+   void CheckForSurfaceResize();
+   void SetupSurface();
+diff --git a/Source/Core/VideoBackends/Metal/MTLGfx.mm b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+index efd99a17ca..5758364d2d 100644
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -16,7 +16,29 @@
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/VideoBackendBase.h"
+ 
++#include <algorithm>
+ #include <fstream>
++#include <mutex>
++#include <utility>
++
++#ifdef NW_FRAMEGEN
++#include "NWFrameInterpolator.h"
++#endif
++
++struct Metal::Gfx::FrameInterpolation
++{
++  struct Times
++  {
++    std::mutex mutex;
++    FrameInterpolationTimes value;
++  };
++
++#ifdef NW_FRAMEGEN
++  NWFrameInterpolator interpolator;
++#endif
++  std::unique_ptr<AbstractTexture> output;
++  std::shared_ptr<Times> times = std::make_shared<Times>();
++};
+ 
+ Metal::Gfx::Gfx(MRCOwned<CAMetalLayer*> layer) : m_layer(std::move(layer))
+ {
+@@ -490,6 +512,117 @@ static MTLTextureType FromAbstract(AbstractTextureType type, bool multisample)
+   }
+ }
+ 
++void Metal::Gfx::PresentBackbufferAfter(double min_interval)
++{
++  @autoreleasepool
++  {
++    g_state_tracker->EndRenderPass();
++    if (m_drawable)
++    {
++#if TARGET_OS_SIMULATOR
++      [g_state_tracker->GetRenderCmdBuf() presentDrawable:m_drawable
++                                                   atTime:CACurrentMediaTime() + min_interval];
++#else
++      [g_state_tracker->GetRenderCmdBuf() presentDrawable:m_drawable
++                                     afterMinimumDuration:min_interval];
++#endif
++      m_backbuffer->UpdateBackbufferTexture(nullptr);
++      m_drawable = nullptr;
++    }
++    g_state_tracker->FlushEncoders();
++  }
++}
++
++bool Metal::Gfx::PrepareFrameInterpolation()
++{
++#ifdef NW_FRAMEGEN
++  if (!m_interpolation && !m_interpolation_unavailable)
++  {
++    @autoreleasepool
++    {
++      auto interpolation = std::make_unique<FrameInterpolation>();
++      if (interpolation->interpolator.Prepare(g_device, nil))
++        m_interpolation = std::move(interpolation);
++      else
++        m_interpolation_unavailable = true;
++    }
++  }
++#endif
++  return m_interpolation != nullptr;
++}
++
++const AbstractTexture* Metal::Gfx::InterpolateFrame(const AbstractTexture* frame,
++                                                    const MathUtil::Rectangle<int>& rect,
++                                                    float phase)
++{
++#ifdef NW_FRAMEGEN
++  if (!m_interpolation || rect.GetWidth() <= 0 || rect.GetHeight() <= 0)
++    return nullptr;
++  @autoreleasepool
++  {
++    NWFrameInterpolator& interpolator = m_interpolation->interpolator;
++    g_state_tracker->FlushEncoders();
++    id<MTLCommandBuffer> cmdbuf = [g_queue commandBuffer];
++    [cmdbuf setLabel:@"Frame Interpolation"];
++    interpolator.Push(cmdbuf, static_cast<const Texture*>(frame)->GetMTLTexture(),
++                      MTLOriginMake(rect.left, rect.top, 0),
++                      MTLSizeMake(rect.GetWidth(), rect.GetHeight(), 1));
++    const bool synthesize = phase >= 0.0f && interpolator.HasPair();
++    if (synthesize)
++    {
++      interpolator.Estimate(cmdbuf);
++      interpolator.Synthesize(cmdbuf, phase);
++
++      const u32 width = static_cast<u32>(rect.GetWidth());
++      const u32 height = static_cast<u32>(rect.GetHeight());
++      AbstractTexture* output = m_interpolation->output.get();
++      if (!output || output->GetWidth() != width || output->GetHeight() != height ||
++          output->GetFormat() != frame->GetFormat())
++      {
++        m_interpolation->output =
++            CreateTexture(TextureConfig(width, height, 1, 1, 1, frame->GetFormat(), 0,
++                                        AbstractTextureType::Texture_2DArray),
++                          "Frame Interpolation Output");
++        output = m_interpolation->output.get();
++      }
++      if (output)
++      {
++        NWFrameInterpolator::Copy(cmdbuf, interpolator.Output(),
++                                  static_cast<Texture*>(output)->GetMTLTexture(),
++                                  MTLOriginMake(0, 0, 0));
++      }
++    }
++    [cmdbuf addCompletedHandler:[times = m_interpolation->times](id<MTLCommandBuffer> buf) {
++      const double ms = ([buf GPUEndTime] - [buf GPUStartTime]) * 1000.0;
++      std::lock_guard<std::mutex> guard(times->mutex);
++      times->value.count++;
++      times->value.total_ms += ms;
++      times->value.max_ms = std::max(times->value.max_ms, ms);
++    }];
++    [cmdbuf commit];
++    return synthesize ? m_interpolation->output.get() : nullptr;
++  }
++#else
++  return nullptr;
++#endif
++}
++
++void Metal::Gfx::ResetFrameInterpolation()
++{
++#ifdef NW_FRAMEGEN
++  if (m_interpolation)
++    m_interpolation->interpolator.Reset();
++#endif
++}
++
++AbstractGfx::FrameInterpolationTimes Metal::Gfx::TakeFrameInterpolationTimes()
++{
++  if (!m_interpolation)
++    return {};
++  std::lock_guard<std::mutex> guard(m_interpolation->times->mutex);
++  return std::exchange(m_interpolation->times->value, {});
++}
++
+ void Metal::Gfx::CheckForSurfaceChange()
+ {
+   if (!g_presenter->SurfaceChangedTestAndClear())
+diff --git a/Source/Core/VideoCommon/AbstractGfx.h b/Source/Core/VideoCommon/AbstractGfx.h
+index 3a3c72c684..b763b33f20 100644
+--- a/Source/Core/VideoCommon/AbstractGfx.h
++++ b/Source/Core/VideoCommon/AbstractGfx.h
+@@ -110,6 +110,23 @@ public:
+   // Presents the backbuffer to the window system, or "swaps buffers".
+   virtual void PresentBackbuffer() {}
+ 
++  virtual void PresentBackbufferAfter(double min_interval) { PresentBackbuffer(); }
++
++  virtual bool PrepareFrameInterpolation() { return false; }
++  virtual const AbstractTexture* InterpolateFrame(const AbstractTexture* frame,
++                                                  const MathUtil::Rectangle<int>& rect, float phase)
++  {
++    return nullptr;
++  }
++  virtual void ResetFrameInterpolation() {}
++  struct FrameInterpolationTimes
++  {
++    u32 count = 0;
++    double total_ms = 0.0;
++    double max_ms = 0.0;
++  };
++  virtual FrameInterpolationTimes TakeFrameInterpolationTimes() { return {}; }
++
+   // Shader modules/objects.
+   virtual std::unique_ptr<AbstractShader>
+   CreateShaderFromSource(ShaderStage stage, std::string_view source,
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 34cff05490..a1bcd3b5f0 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -3,7 +3,10 @@
+ 
+ #include "VideoCommon/Present.h"
+ 
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
++#include <optional>
+ 
+ #include "Common/ChunkFile.h"
+ #include "Core/Config/GraphicsSettings.h"
+@@ -27,9 +30,15 @@
+ #include "VideoCommon/Widescreen.h"
+ 
+ std::unique_ptr<VideoCommon::Presenter> g_presenter;
++std::atomic<int> g_nw_frame_interpolation{0};
+ 
+ namespace VideoCommon
+ {
++static double InterpolationPeriod()
++{
++  return g_nw_frame_interpolation.load(std::memory_order_relaxed) == 2 ? 1.0 / 30.0 : 1.0 / 60.0;
++}
++
+ // Stretches the native/internal analog resolution aspect ratio from ~4:3 to ~16:9
+ static float SourceAspectRatioToWidescreen(float source_aspect)
+ {
+@@ -945,19 +954,28 @@ void Presenter::Present(PresentInfo* present_info)
+ 
+   UpdateDrawRectangle();
+ 
++  const AbstractTexture* in_between = nullptr;
++  std::optional<TimePoint> present_time;
++  if (g_nw_frame_interpolation.load(std::memory_order_relaxed) == 0)
++  {
++    StopFrameInterpolation();
++  }
++  else if (present_info != nullptr)
++  {
++    present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
++    if (!UpdateFrameInterpolation(*present_info, *present_time, &in_between))
++    {
++      present_info->actual_present_time = *present_time;
++      return;
++    }
++  }
++
+   g_gfx->BeginUtilityDrawing();
+   const bool backbuffer_bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+ 
+   // Render the XFB to the screen.
+   if (backbuffer_bound && m_xfb_entry)
+-  {
+-    // Adjust the source rectangle instead of using an oversized viewport to render the XFB.
+-    MathUtil::Rectangle<int> render_target_rc = GetTargetRectangle();
+-    MathUtil::Rectangle<int> render_source_rc = AdjustForCustomCrop(m_xfb_rect);
+-    AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc, m_backbuffer_width,
+-                                m_backbuffer_height);
+-    RenderXFBToScreen(render_target_rc, m_xfb_entry->texture.get(), render_source_rc);
+-  }
++    DrawXFB(in_between);
+ 
+   if (m_onscreen_ui)
+   {
+@@ -972,9 +990,10 @@ void Presenter::Present(PresentInfo* present_info)
+ 
+     if (present_info != nullptr)
+     {
+-      const auto present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
++      if (!present_time)
++        present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
+ 
+-      Core::System::GetInstance().GetCoreTiming().SleepUntil(present_time);
++      Core::System::GetInstance().GetCoreTiming().SleepUntil(*present_time);
+ 
+       // Perhaps in the future a more accurate time can be acquired from the various backends.
+       present_info->actual_present_time = Clock::now();
+@@ -984,6 +1003,20 @@ void Presenter::Present(PresentInfo* present_info)
+     g_gfx->PresentBackbuffer();
+   }
+ 
++  if (in_between)
++  {
++    const bool real_bound = g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
++    if (real_bound)
++    {
++      DrawXFB(nullptr);
++      if (m_onscreen_ui)
++        m_onscreen_ui->DrawImGui();
++    }
++
++    std::lock_guard<std::mutex> guard(m_swap_mutex);
++    g_gfx->PresentBackbufferAfter(InterpolationPeriod() * 0.9);
++  }
++
+   if (m_xfb_entry)
+   {
+     // Update the window size based on the frame that was just rendered.
+@@ -998,12 +1031,117 @@ void Presenter::Present(PresentInfo* present_info)
+   g_gfx->EndUtilityDrawing();
+ }
+ 
++void Presenter::DrawXFB(const AbstractTexture* in_between)
++{
++  // Adjust the source rectangle instead of using an oversized viewport to render the XFB.
++  MathUtil::Rectangle<int> render_target_rc = GetTargetRectangle();
++  MathUtil::Rectangle<int> render_source_rc = AdjustForCustomCrop(m_xfb_rect);
++  if (in_between)
++  {
++    render_source_rc.left -= m_xfb_rect.left;
++    render_source_rc.right -= m_xfb_rect.left;
++    render_source_rc.top -= m_xfb_rect.top;
++    render_source_rc.bottom -= m_xfb_rect.top;
++  }
++  AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc, m_backbuffer_width,
++                              m_backbuffer_height);
++  RenderXFBToScreen(render_target_rc, in_between ? in_between : m_xfb_entry->texture.get(),
++                    render_source_rc);
++}
++
++bool Presenter::UpdateFrameInterpolation(const PresentInfo& present_info, TimePoint present_time,
++                                         const AbstractTexture** in_between)
++{
++  if (!m_xfb_entry || g_ActiveConfig.stereo_mode != StereoMode::Off ||
++      !g_gfx->PrepareFrameInterpolation())
++  {
++    StopFrameInterpolation();
++    return true;
++  }
++
++  const TimePoint now = std::max(Clock::now(), present_time);
++  if (!m_interp_running)
++  {
++    m_interp_running = true;
++    m_interp_log_start = now;
++    m_interp_game_frames = 0;
++    m_interp_shown_frames = 0;
++    g_gfx->TakeFrameInterpolationTimes();
++  }
++
++  if (present_info.reason == PresentInfo::PresentReason::VideoInterfaceDuplicate)
++  {
++    if (m_interp_engaged)
++      return false;
++    m_interp_shown_frames++;
++    return true;
++  }
++
++  const double interval = m_interp_last_frame == TimePoint{} ?
++                              0.0 :
++                              std::chrono::duration<double>(now - m_interp_last_frame).count();
++  m_interp_last_frame = now;
++  m_interp_game_frames++;
++
++  if (interval <= 0.0 || interval > 0.25)
++  {
++    g_gfx->ResetFrameInterpolation();
++    m_interp_interval = 0.0;
++    m_interp_engaged = false;
++  }
++  else
++  {
++    m_interp_interval = m_interp_interval == 0.0 ?
++                            interval :
++                            m_interp_interval + (interval - m_interp_interval) * 0.25;
++    const double refreshes = m_interp_interval / InterpolationPeriod();
++    if (!m_interp_engaged && refreshes > 1.6)
++      m_interp_engaged = true;
++    else if (m_interp_engaged && refreshes < 1.3)
++      m_interp_engaged = false;
++  }
++  m_interp_cadence =
++      !m_interp_engaged ? 1 : (m_interp_interval / InterpolationPeriod() > 2.5 ? 3 : 2);
++
++  float phase = -1.0f;
++  if (m_interp_engaged && interval / InterpolationPeriod() >= 1.3)
++    phase = m_interp_cadence == 3 ? 1.0f / 3.0f : 0.5f;
++  *in_between = g_gfx->InterpolateFrame(m_xfb_entry->texture.get(), m_xfb_rect, phase);
++  m_interp_shown_frames += *in_between ? 2 : 1;
++
++  const double elapsed = std::chrono::duration<double>(now - m_interp_log_start).count();
++  if (elapsed >= 2.0)
++  {
++    const auto times = g_gfx->TakeFrameInterpolationTimes();
++    fprintf(stdout,
++            "NWFRAMEGEN game_fps=%.1f shown_fps=%.1f gpu_ms_avg=%.2f gpu_ms_max=%.2f cadence=%d\n",
++            m_interp_game_frames / elapsed, m_interp_shown_frames / elapsed,
++            times.count ? times.total_ms / times.count : 0.0, times.max_ms, m_interp_cadence);
++    m_interp_log_start = now;
++    m_interp_game_frames = 0;
++    m_interp_shown_frames = 0;
++  }
++  return true;
++}
++
++void Presenter::StopFrameInterpolation()
++{
++  if (!m_interp_running)
++    return;
++  g_gfx->ResetFrameInterpolation();
++  m_interp_running = false;
++  m_interp_engaged = false;
++  m_interp_cadence = 0;
++  m_interp_last_frame = {};
++  m_interp_interval = 0.0;
++}
++
+ TimePoint Presenter::GetUpdatedPresentationTime(TimePoint intended_presentation_time)
+ {
+   const auto now = Clock::now();
+   const auto arrival_offset = std::min(now - intended_presentation_time, DT{});
+ 
+-  if (!Config::Get(Config::MAIN_SMOOTH_EARLY_PRESENTATION))
++  if (!Config::Get(Config::MAIN_SMOOTH_EARLY_PRESENTATION) || m_interp_engaged)
+   {
+     m_presentation_time_offset = arrival_offset;
+ 
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 91ba870967..825350bdf7 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -12,6 +12,7 @@
+ #include "VideoCommon/VideoCommon.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <tuple>
+@@ -132,6 +133,21 @@ private:
+   std::tuple<MathUtil::Rectangle<int>, MathUtil::Rectangle<int>>
+   ConvertStereoRectangle(const MathUtil::Rectangle<int>& rc) const;
+ 
++  void DrawXFB(const AbstractTexture* in_between);
++
++  bool UpdateFrameInterpolation(const PresentInfo& present_info, TimePoint present_time,
++                                const AbstractTexture** in_between);
++  void StopFrameInterpolation();
++
++  bool m_interp_running = false;
++  bool m_interp_engaged = false;
++  int m_interp_cadence = 0;
++  TimePoint m_interp_last_frame{};
++  double m_interp_interval = 0.0;
++  TimePoint m_interp_log_start{};
++  u32 m_interp_game_frames = 0;
++  u32 m_interp_shown_frames = 0;
++
+   std::mutex m_swap_mutex;
+ 
+   // Backbuffer (window) size and render area
+@@ -198,3 +214,5 @@ private:
+ }  // namespace VideoCommon
+ 
+ extern std::unique_ptr<VideoCommon::Presenter> g_presenter;
++
++extern std::atomic<int> g_nw_frame_interpolation;

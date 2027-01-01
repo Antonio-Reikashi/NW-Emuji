@@ -1,0 +1,603 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 383cba84c1..f5f39b17cf 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -512,6 +512,7 @@ add_library(core
+   PowerPC/BreakPoints.h
+   PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++  PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.h
+   PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+diff --git a/Source/Core/Core/HW/VideoInterface.cpp b/Source/Core/Core/HW/VideoInterface.cpp
+index 4fa1ac5428..cf7bbb232b 100644
+--- a/Source/Core/Core/HW/VideoInterface.cpp
++++ b/Source/Core/Core/HW/VideoInterface.cpp
+@@ -91,6 +91,22 @@ static NWThreadCounts NWReadSelfCounts()
+ #endif
+ }
+ 
++#include <atomic>
++#include "Core/PowerPC/NWSprintConfig.h"
++#if NW_CI_IDLE_EXT
++extern std::atomic<unsigned long long> g_nw_idle_ext_fires, g_nw_idle_ext_checks;
++extern bool g_nw_idle_ext_enabled;
++extern std::atomic<u32> g_nw_idle_ext_heads[16];
++extern std::atomic<unsigned long long> g_nw_idle_ext_head_fires[16];
++static void NWPrintIdleHeads()
++{
++  fprintf(stdout, "NWIDLEHEADS");
++  for (int i = 0; i < 16 && g_nw_idle_ext_heads[i].load() != 0; i++)
++    fprintf(stdout, " %08x:%llu", g_nw_idle_ext_heads[i].load(), g_nw_idle_ext_head_fires[i].load());
++  fprintf(stdout, "\n");
++}
++#endif
++
+ namespace VideoInterface
+ {
+ VideoInterfaceManager::VideoInterfaceManager(Core::System& system) : m_system(system)
+@@ -996,11 +1012,57 @@ void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
+                 n, emu, wall, 100.0 * emu / wall, cpu_s, ins / n / 1e6, (cp + ce) / n / 1e6,
+                 cp / n / 1e6, ce / n / 1e6, (cp + ce) > 0 ? ins / (cp + ce) : 0,
+                 cpu_s > 0 ? (cp + ce) / cpu_s / 1e9 : 0);
++#if NW_CI_IDLE_EXT
++        fprintf(stdout, "NWIDLE ext_enabled=%d fires=%llu checks=%llu idle_ticks=%llu\n",
++                int(g_nw_idle_ext_enabled), g_nw_idle_ext_fires.load(), g_nw_idle_ext_checks.load(),
++                (unsigned long long)m_system.GetCoreTiming().GetIdleTicks());
++        NWPrintIdleHeads();
++#endif
+         fflush(stdout);
+         if (getenv("NW_PERFEXIT"))
+           kill(getpid(), SIGTERM);
+       }
+     }
++    {
++      static const std::vector<u64> nw_dump_vis = [] {
++        std::vector<u64> v;
++        if (const char* e = getenv("NW_MEMDUMP"))
++        {
++          for (const char* p = e; *p;)
++          {
++            v.push_back(strtoull(p, const_cast<char**>(&p), 10));
++            if (*p == ',')
++              ++p;
++            else
++              break;
++          }
++        }
++        return v;
++      }();
++      if (std::find(nw_dump_vis.begin(), nw_dump_vis.end(), nw_vi) != nw_dump_vis.end())
++      {
++        auto& mem = m_system.GetMemory();
++        const char* pre = getenv("NW_MEMDUMP_PREFIX");
++        const std::string path =
++            std::string(pre ? pre : "/tmp/nwmem") + "_" + std::to_string(nw_vi) + ".bin";
++        if (FILE* f = fopen(path.c_str(), "wb"))
++        {
++          fwrite(mem.GetRAM(), 1, mem.GetRamSizeReal(), f);
++          const auto& ps = m_system.GetPPCState();
++          fwrite(ps.gpr, 1, sizeof(ps.gpr), f);
++          fclose(f);
++        }
++      }
++    }
++#if NW_CI_IDLE_EXT
++    if (nw_vihash && nw_vi % 300 == 0)
++      fprintf(stdout, "NWIDLE vi=%llu ext_enabled=%d fires=%llu checks=%llu idle_ticks=%llu\n",
++              (unsigned long long)nw_vi, int(g_nw_idle_ext_enabled), g_nw_idle_ext_fires.load(),
++              g_nw_idle_ext_checks.load(),
++              (unsigned long long)m_system.GetCoreTiming().GetIdleTicks());
++    if (nw_vi % 600 == 0 && getenv("NW_IDLE_HEADS"))
++      NWPrintIdleHeads();
++#endif
+     if (nw_vihash)
+     {
+       auto& mem = m_system.GetMemory();
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index 690d835bdf..6d3ac40303 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -553,6 +553,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ 
+       if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
+         WriteT<CallbackCast(CheckIdle)>({m_system.GetCoreTiming(), js.blockStart});
++#if NW_CI_IDLE_EXT
++      else if (op.canEndBlock)
++        NWWriteIdleExt(op);
++#endif
+       if (op.canEndBlock)
+       {
+         const UGeckoInstruction inst = op.inst;
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index 9f2654a523..a283eec7d5 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -64,6 +64,11 @@ private:
+   void WriteEndBlock(int num_exits = 0, u32 exit0 = 0, u32 exit1 = 0);
+   bool NWWriteSpecialized(const PPCAnalyst::CodeOp& op);
+   bool NWWriteHot(const PPCAnalyst::CodeOp& op);
++#if NW_CI_IDLE_EXT
++  struct NWIdleExtOperands;
++  bool NWWriteIdleExt(const PPCAnalyst::CodeOp& op);
++  static s32 NWCheckIdleExt(PowerPC::PowerPCState& ppc_state, const NWIdleExtOperands& operands);
++#endif
+   bool NWDeferCmp(const PPCAnalyst::CodeOp& op, u8 kind, u8 crf, u8 a, u8 b, u32 imm);
+   struct
+   {
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
+new file mode 100644
+index 0000000000..57df98894d
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
+@@ -0,0 +1,370 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++
++#if NW_CI_IDLE_EXT
++
++#include <array>
++#include <bit>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++
++#include "Common/Swap.h"
++#include "Core/CoreTiming.h"
++#include "Core/HW/Memmap.h"
++#include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/MMU.h"
++#include "Core/PowerPC/PowerPC.h"
++#include "Core/System.h"
++
++std::atomic<unsigned long long> g_nw_idle_ext_fires{0}, g_nw_idle_ext_checks{0};
++std::atomic<u32> g_nw_idle_ext_heads[16];
++std::atomic<unsigned long long> g_nw_idle_ext_head_fires[16];
++bool g_nw_idle_ext_enabled = [] {
++  if (const char* e = getenv("NW_IDLE_EXT"))
++    return e[0] == '1';
++  return NW_CI_IDLE_EXT_DEFAULT != 0;
++}();
++
++namespace
++{
++constexpr u32 kMaxBody = 32;
++constexpr u32 kMaxLeaf = 8;
++constexpr u32 kMaxSteps = 96;
++constexpr u32 kBlr = 0x4e800020;
++
++enum class Kind
++{
++  Bad,
++  Plain,
++  Branch,
++  Call,
++  Return,
++};
++
++Kind Classify(UGeckoInstruction inst)
++{
++  switch (inst.OPCD)
++  {
++  case 7:
++  case 10:
++  case 11:
++  case 14:
++  case 15:
++  case 21:
++  case 24:
++  case 25:
++  case 28:
++  case 32:
++  case 34:
++  case 40:
++  case 42:
++    return Kind::Plain;
++  case 16:
++    if (inst.LK || (inst.BO & BO_DONT_DECREMENT_FLAG) == 0)
++      return Kind::Bad;
++    return Kind::Branch;
++  case 18:
++    return inst.LK ? Kind::Call : Kind::Branch;
++  case 19:
++    return inst.hex == kBlr ? Kind::Return : Kind::Bad;
++  case 31:
++    switch (inst.SUBOP10)
++    {
++    case 0:
++    case 32:
++      return Kind::Plain;
++    case 23:
++    case 87:
++    case 279:
++    case 28:
++    case 40:
++    case 266:
++    case 444:
++      return (inst.Rc || inst.OE) ? Kind::Bad : Kind::Plain;
++    default:
++      return Kind::Bad;
++    }
++  default:
++    return Kind::Bad;
++  }
++}
++
++struct Ctx
++{
++  PowerPC::PowerPCState* ps;
++  Memory::MemoryManager* memory;
++  const u32* dbat;
++  const u32* ibat;
++};
++
++bool ReadRAM(const Ctx& c, u32 address, u32 size, u32* out, bool fetch = false)
++{
++  if ((address & PowerPC::HW_PAGE_MASK) > PowerPC::HW_PAGE_SIZE - size || (address & (size - 1)))
++    return false;
++  u32 pa = address;
++  if (fetch ? c.ps->msr.IR : c.ps->msr.DR)
++  {
++    const u32 b = (fetch ? c.ibat : c.dbat)[address >> PowerPC::BAT_INDEX_SHIFT];
++    if ((b & PowerPC::BAT_MAPPED_BIT) == 0 || (b & PowerPC::BAT_PHYSICAL_BIT) == 0)
++      return false;
++    pa = (b & PowerPC::BAT_RESULT_MASK) | (address & (PowerPC::BAT_PAGE_SIZE - 1));
++  }
++  u8* ram = c.memory->GetRAM();
++  if (ram == nullptr || pa >= c.memory->GetRamSizeReal())
++    return false;
++  if (size == 4)
++  {
++    u32 v;
++    std::memcpy(&v, ram + pa, 4);
++    *out = Common::swap32(v);
++  }
++  else if (size == 2)
++  {
++    u16 v;
++    std::memcpy(&v, ram + pa, 2);
++    *out = Common::swap16(v);
++  }
++  else
++  {
++    *out = ram[pa];
++  }
++  return true;
++}
++
++struct DryState
++{
++  std::array<u32, 32> gpr;
++  u32 cr;
++  u32 lr;
++  bool operator==(const DryState&) const = default;
++};
++
++inline u32 CrField(u32 cr, u32 f)
++{
++  return (cr >> (28 - 4 * f)) & 0xF;
++}
++inline void SetCrField(u32& cr, u32 f, u32 v)
++{
++  const u32 shift = 28 - 4 * f;
++  cr = (cr & ~(0xFu << shift)) | ((v & 0xF) << shift);
++}
++inline u32 CmpBits(bool lt, bool gt, u32 so)
++{
++  return (lt ? 8u : gt ? 4u : 2u) | (so & 1);
++}
++
++bool DryRun(const Ctx& c, u32 head, DryState& s)
++{
++  const u32 so = c.ps->GetXER_SO();
++  u32 pc = head;
++  for (u32 step = 0; step < kMaxSteps; step++)
++  {
++    u32 word;
++    if (!ReadRAM(c, pc, 4, &word, true))
++      return false;
++    const UGeckoInstruction inst(word);
++    u32 next = pc + 4;
++    const u32 ra0 = inst.RA ? s.gpr[inst.RA] : 0;
++    switch (Classify(inst))
++    {
++    case Kind::Bad:
++      return false;
++    case Kind::Return:
++      next = s.lr & ~3u;
++      break;
++    case Kind::Call:
++      s.lr = pc + 4;
++      [[fallthrough]];
++    case Kind::Branch:
++      if (inst.OPCD == 18)
++      {
++        next = u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : pc);
++      }
++      else
++      {
++        const u32 bo = inst.BO;
++        const bool cond = ((bo >> 4) & 1) || (((s.cr >> (31 - inst.BI)) & 1) == ((bo >> 3) & 1));
++        if (cond)
++          next = u32(SignExt16(s16(inst.BD << 2))) + (inst.AA ? 0 : pc);
++      }
++      break;
++    case Kind::Plain:
++      switch (inst.OPCD)
++      {
++      case 7: s.gpr[inst.RD] = u32(s32(s.gpr[inst.RA]) * inst.SIMM_16); break;
++      case 10:
++        SetCrField(s.cr, inst.CRFD, CmpBits(s.gpr[inst.RA] < u32(inst.UIMM), s.gpr[inst.RA] > u32(inst.UIMM), so));
++        break;
++      case 11:
++        SetCrField(s.cr, inst.CRFD, CmpBits(s32(s.gpr[inst.RA]) < s32(inst.SIMM_16), s32(s.gpr[inst.RA]) > s32(inst.SIMM_16), so));
++        break;
++      case 14: s.gpr[inst.RD] = ra0 + u32(s32(inst.SIMM_16)); break;
++      case 15: s.gpr[inst.RD] = ra0 + u32(inst.SIMM_16 << 16); break;
++      case 21:
++        s.gpr[inst.RA] = std::rotl(s.gpr[inst.RS], inst.SH) & MakeRotationMask(inst.MB, inst.ME);
++        if (inst.Rc)
++          SetCrField(s.cr, 0, CmpBits(s32(s.gpr[inst.RA]) < 0, s32(s.gpr[inst.RA]) > 0, so));
++        break;
++      case 24: s.gpr[inst.RA] = s.gpr[inst.RS] | inst.UIMM; break;
++      case 25: s.gpr[inst.RA] = s.gpr[inst.RS] | (u32(inst.UIMM) << 16); break;
++      case 28:
++        s.gpr[inst.RA] = s.gpr[inst.RS] & inst.UIMM;
++        SetCrField(s.cr, 0, CmpBits(s32(s.gpr[inst.RA]) < 0, s32(s.gpr[inst.RA]) > 0, so));
++        break;
++      case 32: case 34: case 40: case 42:
++      {
++        const u32 size = inst.OPCD == 32 ? 4 : inst.OPCD == 34 ? 1 : 2;
++        u32 v;
++        if (!ReadRAM(c, ra0 + u32(s32(inst.SIMM_16)), size, &v))
++          return false;
++        s.gpr[inst.RD] = inst.OPCD == 42 ? u32(s32(s16(v))) : v;
++        break;
++      }
++      case 31:
++        switch (inst.SUBOP10)
++        {
++        case 0:
++          SetCrField(s.cr, inst.CRFD, CmpBits(s32(s.gpr[inst.RA]) < s32(s.gpr[inst.RB]), s32(s.gpr[inst.RA]) > s32(s.gpr[inst.RB]), so));
++          break;
++        case 32:
++          SetCrField(s.cr, inst.CRFD, CmpBits(s.gpr[inst.RA] < s.gpr[inst.RB], s.gpr[inst.RA] > s.gpr[inst.RB], so));
++          break;
++        case 23: case 87: case 279:
++        {
++          const u32 size = inst.SUBOP10 == 23 ? 4 : inst.SUBOP10 == 87 ? 1 : 2;
++          u32 v;
++          if (!ReadRAM(c, ra0 + s.gpr[inst.RB], size, &v))
++            return false;
++          s.gpr[inst.RD] = v;
++          break;
++        }
++        case 28: s.gpr[inst.RA] = s.gpr[inst.RS] & s.gpr[inst.RB]; break;
++        case 40: s.gpr[inst.RD] = s.gpr[inst.RB] - s.gpr[inst.RA]; break;
++        case 266: s.gpr[inst.RD] = s.gpr[inst.RA] + s.gpr[inst.RB]; break;
++        case 444: s.gpr[inst.RA] = s.gpr[inst.RS] | s.gpr[inst.RB]; break;
++        default: return false;
++        }
++        break;
++      default:
++        return false;
++      }
++      break;
++    }
++    if (next == head)
++      return true;
++    pc = next;
++  }
++  return false;
++}
++}
++
++struct CachedInterpreter::NWIdleExtOperands
++{
++  CoreTiming::CoreTimingManager& core_timing;
++  PowerPC::MMU& mmu;
++  Memory::MemoryManager& memory;
++  PowerPC::PowerPCManager& power_pc;
++  u32 head;
++  mutable u16 misses;
++  mutable u16 skip;
++};
++
++s32 CachedInterpreter::NWCheckIdleExt(PowerPC::PowerPCState& ppc_state, const NWIdleExtOperands& o)
++{
++  if (ppc_state.npc == o.head && g_nw_idle_ext_enabled && !o.power_pc.GetMemChecks().HasAny())
++  {
++    if (o.skip != 0)
++    {
++      o.skip--;
++      return sizeof(AnyCallback) + sizeof(o);
++    }
++    g_nw_idle_ext_checks.fetch_add(1, std::memory_order_relaxed);
++    const Ctx c{&ppc_state, &o.memory, o.mmu.GetDBATTable().data(), o.mmu.GetIBATTable().data()};
++    DryState before;
++    std::memcpy(before.gpr.data(), ppc_state.gpr, sizeof(ppc_state.gpr));
++    before.cr = ppc_state.cr.Get();
++    before.lr = LR(ppc_state);
++    DryState after = before;
++    if (DryRun(c, o.head, after) && after == before)
++    {
++      g_nw_idle_ext_fires.fetch_add(1, std::memory_order_relaxed);
++      for (int i = 0; i < 16; i++)
++      {
++        u32 h = g_nw_idle_ext_heads[i].load(std::memory_order_relaxed);
++        if (h == 0)
++        {
++          g_nw_idle_ext_heads[i].store(o.head, std::memory_order_relaxed);
++          h = o.head;
++        }
++        if (h == o.head)
++        {
++          g_nw_idle_ext_head_fires[i].fetch_add(1, std::memory_order_relaxed);
++          break;
++        }
++      }
++      o.misses = 0;
++      o.core_timing.Idle();
++    }
++    else
++    {
++      if (o.misses < 6)
++        o.misses++;
++      o.skip = u16((1u << o.misses) - 1);
++    }
++  }
++  return sizeof(AnyCallback) + sizeof(o);
++}
++
++bool CachedInterpreter::NWWriteIdleExt(const PPCAnalyst::CodeOp& op)
++{
++  if (IsDebuggingEnabled() || IsProfilingEnabled())
++    return false;
++  const UGeckoInstruction inst = op.inst;
++  if (Classify(inst) != Kind::Branch)
++    return false;
++  const u32 head = inst.OPCD == 18 ? u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : op.address) :
++                                     u32(SignExt16(s16(inst.BD << 2))) + (inst.AA ? 0 : op.address);
++  if (head > op.address || (op.address - head) / 4 >= kMaxBody)
++    return false;
++  const Ctx c{&m_ppc_state, &m_system.GetMemory(), m_mmu.GetDBATTable().data(),
++              m_mmu.GetIBATTable().data()};
++  for (u32 a = head; a < op.address; a += 4)
++  {
++    u32 word;
++    if (!ReadRAM(c, a, 4, &word, true))
++      return false;
++    const UGeckoInstruction body(word);
++    const Kind k = Classify(body);
++    if (k == Kind::Bad || k == Kind::Return)
++      return false;
++    if (k == Kind::Call)
++    {
++      const u32 callee = u32(SignExt26(body.LI << 2)) + (body.AA ? 0 : a);
++      bool leaf = false;
++      for (u32 i = 0; i < kMaxLeaf; i++)
++      {
++        u32 w;
++        if (!ReadRAM(c, callee + 4 * i, 4, &w, true))
++          return false;
++        const Kind kk = Classify(UGeckoInstruction(w));
++        if (kk == Kind::Return)
++        {
++          leaf = true;
++          break;
++        }
++        if (kk != Kind::Plain)
++          return false;
++      }
++      if (!leaf)
++        return false;
++    }
++  }
++  WriteT<CallbackCast(NWCheckIdleExt)>(
++      {m_system.GetCoreTiming(), m_mmu, m_system.GetMemory(), m_system.GetPowerPC(), head, 0, 0});
++  return true;
++}
++
++#endif
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index 5abab15556..6dbf1f2f0a 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -43,3 +43,10 @@
+ #ifndef NW_CI_FUSE_CMPBC
+ #define NW_CI_FUSE_CMPBC 0
+ #endif
++
++#ifndef NW_CI_IDLE_EXT
++#define NW_CI_IDLE_EXT 1
++#endif
++#ifndef NW_CI_IDLE_EXT_DEFAULT
++#define NW_CI_IDLE_EXT_DEFAULT 1
++#endif
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 43fdb3c1f7..e842cf35e2 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -4,6 +4,7 @@
+ #include "NWDolphin/NWDolphin.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstring>
+@@ -24,6 +25,7 @@
+ #include "Common/WindowSystemInfo.h"
+ #include "Core/Boot/Boot.h"
+ #include "Core/BootManager.h"
++#include "Core/PowerPC/NWSprintConfig.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
+@@ -41,6 +43,11 @@
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/VideoConfig.h"
+ 
++
++#if NW_CI_IDLE_EXT
++extern std::atomic<unsigned long long> g_nw_idle_ext_fires;
++extern bool g_nw_idle_ext_enabled;
++#endif
+ namespace
+ {
+ class HostThread
+@@ -241,6 +248,9 @@ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+     if (!Core::IsUninitialized(system))
+       return 0;
+     Core::Shutdown(system);
++#if NW_CI_IDLE_EXT
++    g_nw_idle_ext_fires.store(0, std::memory_order_relaxed);
++#endif
+     ApplyFixedConfig();
+     Config::SetCurrent(Config::MAIN_CPU_THREAD, s_dual_core);
+     ciface::NW::ReleaseAll();
+@@ -410,6 +420,11 @@ void nwd_set_option(int option, int value)
+     s_smooth_presentation = value != 0;
+     Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
+     break;
++  case NWD_OPT_IDLE_SKIP_EXT:
++#if NW_CI_IDLE_EXT
++    g_nw_idle_ext_enabled = value != 0;
++#endif
++    break;
+   default:
+     break;
+   }
+@@ -430,6 +445,9 @@ void nwd_get_stats(nwd_stats* stats)
+   stats->fps = perf.GetFPS();
+   stats->vps = perf.GetVPS();
+   stats->speed = perf.GetSpeed() * 100.0;
++#if NW_CI_IDLE_EXT
++  stats->idle_skips = g_nw_idle_ext_fires.load(std::memory_order_relaxed);
++#endif
+ }
+ 
+ }
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index 5ded5dd194..38f3b88e2e 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -38,6 +38,7 @@ typedef enum nwd_option : int32_t
+   NWD_OPT_SHADER_MODE = 6,
+   NWD_OPT_WAIT_FOR_SHADERS = 7,
+   NWD_OPT_SMOOTH_PRESENTATION = 8,
++  NWD_OPT_IDLE_SKIP_EXT = 9,
+ } nwd_option;
+ 
+ typedef struct nwd_disc_info
+@@ -58,6 +59,7 @@ typedef struct nwd_stats
+   double speed;
+   int32_t running;
+   int32_t paused;
++  uint64_t idle_skips;
+ } nwd_stats;
+ 
+ NWD_API int nwd_init(const char* user_dir);

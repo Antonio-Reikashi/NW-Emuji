@@ -1,0 +1,355 @@
+diff --git a/vita3k/interface.cpp b/vita3k/interface.cpp
+index d08297aa6f..f7258d3959 100644
+--- a/vita3k/interface.cpp
++++ b/vita3k/interface.cpp
+@@ -543,7 +543,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
+         if ((process_preload_disabled & code) == 0) {
+             if (is_lle_module(name, emuenv)) {
+                 const auto module_name_file = fmt::format("{}.suprx", name);
+-                if (load_from_app && fs::exists(module_app_path / module_name_file))
++                if (load_from_app && (fs::exists(module_app_path / module_name_file) || packed_exists(emuenv.vita_fs_path, module_app_path / module_name_file)))
+                     lib_load_list.emplace_back(fmt::format("app0:sce_module/{}", module_name_file));
+                 else if (fs::exists(emuenv.vita_fs_path / "vs0/sys/external" / module_name_file))
+                     lib_load_list.emplace_back(fmt::format("vs0:sys/external/{}", module_name_file));
+diff --git a/vita3k/io/include/io/functions.h b/vita3k/io/include/io/functions.h
+index b4b46b2a8c..a464eaf8cb 100644
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -28,6 +28,7 @@
+ #include <util/fs.h>
+ 
+ #include <string>
++#include <vector>
+ 
+ struct IOState;
+ 
+@@ -40,6 +41,9 @@ void io_deinit(IOState &io);
+ 
+ fs::path resolve_case_insensitive(IOState &io, const fs::path &root, const fs::path &system_path);
+ 
++bool packed_exists(const fs::path &vita_fs_path, const fs::path &host_path);
++bool packed_read(const fs::path &vita_fs_path, const fs::path &host_path, std::vector<uint8_t> &buf);
++
+ fs::path expand_path(IOState &io, const char *path, const fs::path &vita_fs_path);
+ std::string translate_path(const char *path, VitaIoDevice &device, const IOState::DevicePaths &device_paths);
+ 
+diff --git a/vita3k/io/include/io/state.h b/vita3k/io/include/io/state.h
+index 5db4b75fd9..26591109f1 100644
+--- a/vita3k/io/include/io/state.h
++++ b/vita3k/io/include/io/state.h
+@@ -24,6 +24,7 @@
+ #include <map>
+ #include <mutex>
+ #include <unordered_map>
++#include <vector>
+ 
+ // Class for all needed information to access files on Vita3K.
+ class FileStats : public VitaStats {
+@@ -99,6 +100,10 @@ public:
+         return get_system_dir_ptr(dir_ptr);
+     }
+ 
++    std::vector<std::string> listing;
++    size_t listing_pos = 0;
++    bool use_listing = false;
++
+     bool is_directory() const {
+         return file_info.file_mode & SCE_SO_IFDIR;
+     }
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index bfcaaffbf4..0e0f472458 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -23,6 +23,8 @@
+ #include <io/util.h>
+ #include <io/vfs.h>
+ 
++#include <NWPack.h>
++
+ #include <rtc/rtc.h>
+ #include <util/log.h>
+ #include <util/preprocessor.h>
+@@ -41,6 +43,7 @@
+ #include <iostream>
+ #include <iterator>
+ #include <string>
++#include <unordered_set>
+ 
+ #if defined(__aarch64__) && defined(__APPLE__)
+ #define stat64 stat
+@@ -67,7 +70,9 @@ namespace vfs {
+ 
+ bool read_file(const VitaIoDevice device, FileBuffer &buf, const fs::path &vita_fs_path, const fs::path &vfs_file_path) {
+     const auto host_file_path = device::construct_emulated_path(device, vfs_file_path, vita_fs_path);
+-    return fs_utils::read_data(host_file_path, buf);
++    if (fs_utils::read_data(host_file_path, buf))
++        return true;
++    return packed_read(vita_fs_path, host_file_path, buf);
+ }
+ 
+ bool read_app_file(FileBuffer &buf, const fs::path &vita_fs_path, const std::string &app_path, const fs::path &vfs_file_path) {
+@@ -78,9 +83,27 @@ SceSize get_directory_used_size(const VitaIoDevice device, const std::string &vf
+     const auto emuenv_path = device::construct_emulated_path(device, vfs_path, vita_fs_path);
+ 
+     SceSize total_size = 0;
+-    for (const auto &entry : fs::recursive_directory_iterator(emuenv_path)) {
+-        if (fs::is_regular_file(entry.path()))
+-            total_size += fs::file_size(entry.path());
++    std::error_code ec;
++    if (fs::is_directory(emuenv_path, ec)) {
++        for (const auto &entry : fs::recursive_directory_iterator(emuenv_path)) {
++            if (fs::is_regular_file(entry.path()))
++                total_size += fs::file_size(entry.path());
++        }
++    }
++
++    const auto packed = nwpack::resolve(vita_fs_path, emuenv_path);
++    if (packed.entry && packed.entry->is_dir()) {
++        const std::string prefix = nwpack::fold_case(packed.rel);
++        for (const auto &entry : packed.pack->entries()) {
++            if (entry.is_dir())
++                continue;
++            const std::string key = nwpack::fold_case(entry.path);
++            if (!prefix.empty() && key.compare(0, prefix.size() + 1, prefix + "/") != 0)
++                continue;
++            const auto rel = fs::path(entry.path).lexically_relative(fs::path(packed.rel));
++            if (!fs::exists(emuenv_path / rel, ec))
++                total_size += static_cast<SceSize>(entry.size);
++        }
+     }
+ 
+     return total_size;
+@@ -88,6 +111,39 @@ SceSize get_directory_used_size(const VitaIoDevice device, const std::string &vf
+ 
+ } // namespace vfs
+ 
++bool packed_exists(const fs::path &vita_fs_path, const fs::path &host_path) {
++    return nwpack::resolve(vita_fs_path, host_path).entry != nullptr;
++}
++
++bool packed_read(const fs::path &vita_fs_path, const fs::path &host_path, std::vector<uint8_t> &buf) {
++    return nwpack::read_whole(vita_fs_path, host_path, buf);
++}
++
++static void packed_stat(const nwpack::Entry &entry, SceIoStat *statp) {
++    const uint64_t ticks = RTC_OFFSET + static_cast<uint64_t>(std::max<int64_t>(entry.mtime, 0)) * VITA_CLOCKS_PER_SEC;
++    statp->st_mode = SCE_S_IRUSR | SCE_S_IRGRP | SCE_S_IROTH;
++    if (entry.is_dir()) {
++        statp->st_attr = SCE_SO_IFDIR;
++        statp->st_mode |= SCE_S_IFDIR | SCE_S_IXUSR | SCE_S_IXGRP | SCE_S_IXOTH;
++    } else {
++        statp->st_size = static_cast<SceOff>(entry.size);
++        statp->st_attr = SCE_SO_IFREG;
++        statp->st_mode |= SCE_S_IFREG;
++    }
++#pragma push_macro("st_atime")
++#pragma push_macro("st_mtime")
++#pragma push_macro("st_ctime")
++#undef st_atime
++#undef st_mtime
++#undef st_ctime
++    __RtcTicksToPspTime(&statp->st_atime, ticks);
++    __RtcTicksToPspTime(&statp->st_mtime, ticks);
++    __RtcTicksToPspTime(&statp->st_ctime, ticks);
++#pragma pop_macro("st_ctime")
++#pragma pop_macro("st_mtime")
++#pragma pop_macro("st_atime")
++}
++
+ // ****************************
+ // * End utility functions *
+ // ****************************
+@@ -135,6 +191,11 @@ bool init(IOState &io, const fs::path &cache_path, const fs::path &log_path, con
+ }
+ 
+ void io_deinit(IOState &io) {
++    if (const auto stats = nwpack::mounted_stats(); stats.reads) {
++        LOG_INFO("Title pack: {} reads, {} MiB, frames {} hit / {} decoded / {} ahead, longest read {} us, longest decode {} us",
++            stats.reads, stats.bytes_read >> 20, stats.frame_hits, stats.frame_misses, stats.prefetched, stats.max_read_us, stats.max_decode_us);
++    }
++    nwpack::reset_mounts();
+     {
+         std::lock_guard lock(io.fd_mutex);
+         io.std_files.clear();
+@@ -163,6 +224,7 @@ void io_deinit(IOState &io) {
+ }
+ 
+ void init_device_paths(IOState &io) {
++    nwpack::reset_mounts();
+     io.device_paths.savedata0 = "user/" + io.user_id + "/savedata/" + io.savedata;
+     io.device_paths.app0 = "app/" + io.app_path;
+     io.device_paths.addcont0 = "addcont/" + io.addcont;
+@@ -402,6 +464,33 @@ SceUID open_file(IOState &io, const char *path, const int flags, const fs::path
+         }
+     }
+ 
++    if (!fs::exists(system_path)) {
++        const auto packed = nwpack::resolve(vita_fs_path, system_path);
++        if (packed.entry) {
++            if (packed.entry->is_dir()) {
++                LOG_ERROR("Cannot open directory: {}", system_path);
++                return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
++            }
++            if (can_write(flags) || (flags & SCE_O_TRUNC)) {
++                LOG_ERROR("Cannot write a packed file: {} (target path: {})", system_path, path);
++                return IO_ERROR(SCE_ERROR_ERRNO_EACCES);
++            }
++            FilePtr stream(nwpack::open_stream(packed.pack, *packed.entry), std::fclose);
++            if (!stream)
++                return IO_ERROR(SCE_ERROR_ERRNO_EIO);
++            const auto normalized_path = device::construct_normalized_path(device, translated_path);
++            auto file = std::make_shared<FileStats>(path, normalized_path, system_path, flags, std::move(stream));
++            SceUID fd;
++            {
++                std::lock_guard lock(io.fd_mutex);
++                fd = io.next_fd++;
++                io.std_files.emplace(fd, std::move(file));
++            }
++            LOG_TRACE_IF(log_file_op, "{}: Opening packed file {} ({}), fd: {}", export_name, path, normalized_path, log_hex(fd));
++            return fd;
++        }
++    }
++
+     // Do not allow any new files if they do not have a write flag.
+     if (!fs::exists(system_path)) {
+         if (!(flags & SCE_O_CREAT)) {
+@@ -609,8 +698,16 @@ int stat_file(IOState &io, const char *file, SceIoStat *statp, const fs::path &v
+         file_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio);
+ 
+         if (!fs::exists(file_path)) {
++            fs::path found;
++            if (io.case_isens_find_enabled)
++                found = resolve_case_insensitive(io, vita_fs_path, file_path);
++            if (found.empty()) {
++                if (const auto packed = nwpack::resolve(vita_fs_path, file_path); packed.entry) {
++                    packed_stat(*packed.entry, statp);
++                    return 0;
++                }
++            }
+             if (io.case_isens_find_enabled) {
+-                auto found = resolve_case_insensitive(io, vita_fs_path, file_path);
+                 if (found.empty()) {
+                     LOG_ERROR("Missing file at {} (target path: {})", file_path, file);
+                     return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
+@@ -635,6 +732,12 @@ int stat_file(IOState &io, const char *file, SceIoStat *statp, const fs::path &v
+         LOG_TRACE_IF(log_file_op && log_file_stat, "{}: Statting fd: {}", export_name, log_hex(fd));
+ 
+         statp->st_attr = fd_file->get_file_mode();
++        if (!fs::exists(file_path)) {
++            if (const auto packed = nwpack::resolve(vita_fs_path, file_path); packed.entry) {
++                packed_stat(*packed.entry, statp);
++                return 0;
++            }
++        }
+     }
+ 
+     std::uint64_t last_access_time_ticks;
+@@ -801,6 +904,22 @@ SceUID open_dir(IOState &io, const char *path, const fs::path &vita_fs_path, con
+     const auto translated_path = translate_path(path, device, io.device_paths);
+ 
+     auto dir_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio) / "";
++    const auto packed = nwpack::resolve(vita_fs_path, dir_path.parent_path());
++    const bool packed_dir = packed.entry && packed.entry->is_dir();
++    if (!fs::exists(dir_path) && packed_dir) {
++        const auto normalized = device::construct_normalized_path(device, translated_path);
++        auto dir = std::make_shared<DirStats>(path, normalized, dir_path, DirPtr());
++        dir->listing = packed.pack->children(packed.rel);
++        dir->use_listing = true;
++        SceUID fd;
++        {
++            std::lock_guard lock(io.fd_mutex);
++            fd = io.next_fd++;
++            io.dir_entries.emplace(fd, std::move(dir));
++        }
++        LOG_TRACE_IF(log_file_op, "{}: Opening packed dir {} ({}), fd: {}", export_name, path, normalized, log_hex(fd));
++        return fd;
++    }
+     if (!fs::exists(dir_path)) {
+         if (io.case_isens_find_enabled) {
+             const auto found = resolve_case_insensitive(io, vita_fs_path, dir_path.parent_path());
+@@ -824,6 +943,21 @@ SceUID open_dir(IOState &io, const char *path, const fs::path &vita_fs_path, con
+ 
+     const auto normalized = device::construct_normalized_path(device, translated_path);
+     auto dir = std::make_shared<DirStats>(path, normalized, dir_path, opened);
++    if (packed_dir) {
++        std::unordered_set<std::string> seen;
++        while (const auto d = get_system_dir_ptr(opened)) {
++            const std::string name = get_file_in_dir(d);
++            if (name == "." || name == ".." || nwpack::is_pack_name(name))
++                continue;
++            if (seen.insert(nwpack::fold_case(name)).second)
++                dir->listing.push_back(name);
++        }
++        for (auto &name : packed.pack->children(packed.rel)) {
++            if (seen.insert(nwpack::fold_case(name)).second)
++                dir->listing.push_back(std::move(name));
++        }
++        dir->use_listing = true;
++    }
+     SceUID fd;
+     {
+         std::lock_guard lock(io.fd_mutex);
+@@ -855,12 +989,18 @@ SceUID read_dir(IOState &io, const SceUID fd, SceIoDirent *dent, const fs::path
+     std::string d_name_utf8;
+     {
+         std::lock_guard lock(dir->mutex);
+-        do {
+-            const auto d = dir->get_dir_ptr();
+-            if (!d)
++        if (dir->use_listing) {
++            if (dir->listing_pos >= dir->listing.size())
+                 return 0;
+-            d_name_utf8 = get_file_in_dir(d);
+-        } while (d_name_utf8 == "." || d_name_utf8 == "..");
++            d_name_utf8 = dir->listing[dir->listing_pos++];
++        } else {
++            do {
++                const auto d = dir->get_dir_ptr();
++                if (!d)
++                    return 0;
++                d_name_utf8 = get_file_in_dir(d);
++            } while (d_name_utf8 == "." || d_name_utf8 == ".." || nwpack::is_pack_name(d_name_utf8));
++        }
+     }
+     dent->d_name[d_name_utf8.copy(dent->d_name, sizeof(dent->d_name) - 1)] = '\0';
+     const auto file_path = std::string(dir->get_vita_loc()) + '/' + d_name_utf8;
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 2d0f92e44c..4cb2a7a05c 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -261,20 +261,23 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+         }
+     }
+ 
+-    if (emuenv.io.case_isens_find_enabled && !fs::exists(system_path)) {
+-        auto found = resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, system_path);
+-        if (found.empty()) {
+-            LOG_ERROR("Missing file at {} (target path: {})", system_path, module_path);
+-            return SCE_ERROR_ERRNO_ENOENT;
++    vfs::FileBuffer module_buffer;
++    const bool packed = !fs::exists(system_path) && packed_read(emuenv.vita_fs_path, system_path, module_buffer);
++    if (!packed) {
++        if (emuenv.io.case_isens_find_enabled && !fs::exists(system_path)) {
++            auto found = resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, system_path);
++            if (found.empty()) {
++                LOG_ERROR("Missing file at {} (target path: {})", system_path, module_path);
++                return SCE_ERROR_ERRNO_ENOENT;
++            }
++            LOG_TRACE("Found file on case-sensitive filesystem at {}", found);
++            system_path = std::move(found);
+         }
+-        LOG_TRACE("Found file on case-sensitive filesystem at {}", found);
+-        system_path = std::move(found);
+-    }
+ 
+-    vfs::FileBuffer module_buffer;
+-    if (!fs_utils::read_data(system_path, module_buffer)) {
+-        LOG_ERROR("Failed to read module file {}", module_path);
+-        return SCE_ERROR_ERRNO_ENOENT;
++        if (!fs_utils::read_data(system_path, module_buffer)) {
++            LOG_ERROR("Failed to read module file {}", module_path);
++            return SCE_ERROR_ERRNO_ENOENT;
++        }
+     }
+ 
+     module_buffer = plain_self_or_empty(module_buffer);

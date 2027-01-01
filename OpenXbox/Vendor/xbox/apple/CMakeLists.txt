@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.24)
+project(xboxcore LANGUAGES C CXX)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_CXX_STANDARD 20)
+add_compile_options("$<$<COMPILE_LANG_AND_ID:C,AppleClang>:SHELL:-mllvm -vectorize-scev-check-threshold=0>"
+  "$<$<COMPILE_LANG_AND_ID:CXX,AppleClang>:SHELL:-mllvm -vectorize-scev-check-threshold=0>")
+set(XBOXC_PROFILE "" CACHE FILEPATH "Compiler profile")
+if(XBOXC_PROFILE)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${XBOXC_PROFILE}")
+  file(SHA256 "${XBOXC_PROFILE}" XBOXC_PROFILE_ID)
+  add_compile_definitions(XBOXC_PROFILE_ID=${XBOXC_PROFILE_ID})
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJCXX>:SHELL:-fprofile-instr-use=${XBOXC_PROFILE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date>")
+endif()
+get_filename_component(XB "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(S "${XB}/src")
+set(D "${XB}/deps")
+set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+set(ENABLE_CTEST OFF CACHE BOOL "" FORCE)
+set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory("${D}/glslang" glslang EXCLUDE_FROM_ALL)
+
+set(X86I_DIR "${XB}/interp" CACHE PATH "Interpreter sources")
+add_library(x86i STATIC "${X86I_DIR}/x86i.cpp" "${S}/native/cpu/cpu_interp.cpp")
+target_compile_definitions(x86i PRIVATE X86I_PAGES=1)
+target_include_directories(x86i PRIVATE "${X86I_DIR}" "${S}")
+target_compile_options(x86i PRIVATE -O3 -w)
+set_source_files_properties("${S}/native/cpu/cpu_interp.cpp" PROPERTIES COMPILE_OPTIONS "-include;${S}/native/compat/apple.h")
+
+file(GLOB NATIVE "${S}/native/core/*.c" "${S}/native/dev/*.c" "${S}/native/kernel/*.c" "${S}/native/state/*.c")
+file(GLOB APU "${S}/native/dev/apu/*.c" "${S}/native/dev/apu/dsp/*.c" "${S}/native/dev/apu/vp/*.c")
+list(FILTER APU EXCLUDE REGEX "/(out|jit)\\.c$")
+file(GLOB HLE "${S}/hw/xbox/hle/*.c" "${S}/hw/xbox/hle/*/*.c")
+list(FILTER HLE EXCLUDE REGEX "/swapchain\\.c$")
+file(GLOB VSH "${D}/root/subprojects/nv2a_vsh_cpu/src/*.c")
+file(GLOB CHDR "${D}/libchdr/src/libchdr_*.c")
+file(GLOB LZMA "${D}/libchdr/deps/lzma-*/src/LzmaDec.c")
+file(GLOB ZSTD "${D}/libchdr/deps/zstd-*/zstddeclib.c")
+add_library(xboxcore STATIC ${NATIVE} ${APU} ${HLE} ${VSH} ${CHDR} ${LZMA} ${ZSTD}
+  "${S}/native/net/net_null.c" "${S}/native/hle/glue.c" "${S}/native/hle/host_native.c" "${S}/native/hle/dirty.c"
+  "${S}/native/compat/glib/glib.c" "${D}/volk/volk.c" "${D}/spirv_reflect/spirv_reflect.c")
+target_include_directories(xboxcore PUBLIC "${S}" "${S}/native/compat/glib" "${D}/volk" "${D}/Vulkan-Headers/include"
+  "${D}/spirv_reflect" "${D}/root" "${D}/vma/include" "${D}/glslang" "${D}/xxhash" "${D}/libchdr/include")
+set(DASH "${S}/native/dash")
+target_compile_definitions(xboxcore PUBLIC VK_NO_PROTOTYPES HLE_HOST_TEST CONFIG_VULKAN=1 HAKUX_HLE_GPU=1
+  HAKUX_NATIVE_CORE=1 NC_HAVE_DSP_JIT=0 NC_HAVE_CHD CHDR_SYSTEM_ZLIB
+  "NC_DASH_FONT=\"${DASH}/fonts/hakux-open.xtf.gz\""
+  "NC_DASH_FONT_LICENSE=\"${DASH}/fonts/LICENSE_roboto_mono\"")
+target_compile_options(xboxcore PRIVATE -O2 -g -w -fno-strict-aliasing "SHELL:-include ${S}/native/compat/apple.h")
+target_link_libraries(xboxcore PUBLIC x86i glslang SPIRV glslang-default-resource-limits z)
+
+enable_language(OBJCXX)
+set(XBOXC_SHARED_METAL "${XB}/../../product/NXStudio/OpenPS2/Vendor/ARMSX2/pcsx2/GS/Renderers/Metal" CACHE PATH "Shared Metal sources")
+set(FG "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${FG}")
+if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+  set(FG_SDK iphonesimulator)
+  set(FG_TARGET air64-apple-ios18.0-simulator)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(FG_SDK iphoneos)
+  set(FG_TARGET air64-apple-ios18.0)
+else()
+  set(FG_SDK macosx)
+  set(FG_TARGET air64-apple-macos14.0)
+endif()
+add_custom_command(OUTPUT "${FG}/nw_framegen.h"
+  COMMAND xcrun -sdk ${FG_SDK} metal -std=metal3.0 -target ${FG_TARGET} -c "${XBOXC_SHARED_METAL}/framegen.metal" -o "${FG}/nw_framegen.air"
+  COMMAND xcrun -sdk ${FG_SDK} metallib "${FG}/nw_framegen.air" -o "${FG}/nw_framegen_metallib"
+  COMMAND ${CMAKE_COMMAND} -E chdir "${FG}" xxd -i nw_framegen_metallib nw_framegen.h
+  DEPENDS "${XBOXC_SHARED_METAL}/framegen.metal" VERBATIM)
+set(API "${CMAKE_CURRENT_LIST_DIR}/core")
+set(NWM "${XBOXC_SHARED_METAL}/NWFrameInterpolator.mm" "${XBOXC_SHARED_METAL}/NWFrameUpscaler.mm")
+add_library(NWXboxCore SHARED "${API}/xbox_core.c" "${API}/audio.c" "${API}/present.mm" "${API}/frame_pipeline.mm" ${NWM}
+  "${FG}/nw_framegen.h" "${API}/xbox_core.h")
+target_include_directories(NWXboxCore PRIVATE "${API}" "${FG}" "${XBOXC_SHARED_METAL}")
+set_source_files_properties("${API}/present.mm" "${API}/frame_pipeline.mm" ${NWM} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties("${XBOXC_SHARED_METAL}/NWFrameInterpolator.mm" PROPERTIES COMPILE_DEFINITIONS NW_FRAMEGEN_SYSTEM)
+set_source_files_properties("${API}/xbox_core.c" "${API}/audio.c" PROPERTIES COMPILE_OPTIONS "-include;${S}/native/compat/apple.h")
+target_compile_options(NWXboxCore PRIVATE -O2 -g -w -fno-strict-aliasing)
+set_target_properties(NWXboxCore PROPERTIES OBJCXX_STANDARD 20 C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+target_link_libraries(NWXboxCore PRIVATE xboxcore "-framework Metal" "-framework QuartzCore" "-framework Foundation"
+  "-framework AudioToolbox" "-framework VideoToolbox" "-framework CoreVideo" "-framework CoreMedia" "-framework IOSurface" "-framework CoreGraphics")
+set(XBOXC_VULKAN "" CACHE FILEPATH "Static Vulkan driver")
+if(XBOXC_VULKAN)
+  target_compile_definitions(NWXboxCore PRIVATE XBOXC_STATIC_VULKAN)
+  if(FG_SDK STREQUAL "iphonesimulator")
+    set(VK_PLATFORM ios-simulator)
+  else()
+    set(VK_PLATFORM ios)
+  endif()
+  add_custom_command(OUTPUT "${FG}/vulkan.o"
+    COMMAND xcrun -sdk ${FG_SDK} ld -r -arch arm64 -platform_version ${VK_PLATFORM} 18.0 18.0 -exported_symbol _vk_icdGetInstanceProcAddr
+      -force_load "${XBOXC_VULKAN}" -o "${FG}/vulkan.o"
+    DEPENDS "${XBOXC_VULKAN}" VERBATIM)
+  set_source_files_properties("${FG}/vulkan.o" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  target_sources(NWXboxCore PRIVATE "${FG}/vulkan.o")
+  target_link_libraries(NWXboxCore PRIVATE c++)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  target_link_libraries(NWXboxCore PRIVATE "-framework UIKit")
+endif()
+target_link_options(NWXboxCore PRIVATE "-Wl,-exported_symbol,_xboxc_*" "-Wl,-dead_strip")
+if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+  target_link_options(NWXboxCore PRIVATE "-Wl,-U,_MTLIOErrorDomain" "-Wl,-U,_MTLTensorDomain")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set_target_properties(NWXboxCore PROPERTIES FRAMEWORK TRUE FRAMEWORK_VERSION A PUBLIC_HEADER "${API}/xbox_core.h"
+    MACOSX_FRAMEWORK_IDENTIFIER org.nwemuji.xboxcore MACOSX_FRAMEWORK_SHORT_VERSION_STRING 0.1.0 MACOSX_FRAMEWORK_BUNDLE_VERSION 1)
+endif()

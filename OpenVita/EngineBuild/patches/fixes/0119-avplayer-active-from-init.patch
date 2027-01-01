@@ -1,0 +1,37 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index dd31d549b1..6a792c6d41 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -97,6 +97,7 @@ struct PlayerInfoState {
+ 
+     bool paused = false;
+     uint64_t pause_started_at = 0;
++    bool awaiting_source = true;
+ 
+     uint64_t last_frame_time = 0;
+     int32_t frame_buffer_count = 0;
+@@ -391,6 +392,7 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+ #endif
+             return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+         }
++        player_info->awaiting_source = false;
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+         if (worker) {
+             auto &workers = player_info->ready_workers;
+@@ -630,7 +632,7 @@ EXPORT(bool, sceAvPlayerIsActive, SceUID player_handle) {
+     const auto player_info = state->find(player_handle);
+     auto lock = lock_player(player_info);
+ 
+-    return lock && !player_info->player.video_playing.empty();
++    return lock && (player_info->awaiting_source || !player_info->player.video_playing.empty());
+ }
+ 
+ EXPORT(int, sceAvPlayerJumpToTime) {
+@@ -712,6 +714,7 @@ EXPORT(int, sceAvPlayerStop, SceUID player_handle) {
+     auto lock = lock_player(player_info);
+     if (!lock)
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
++    player_info->awaiting_source = false;
+     player_info->player.free_video();
+     lock.unlock();
+     const auto thread = emuenv.kernel.get_thread(thread_id);

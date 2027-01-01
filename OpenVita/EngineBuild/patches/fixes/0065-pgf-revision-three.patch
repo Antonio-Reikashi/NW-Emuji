@@ -1,0 +1,205 @@
+diff --git a/vita3k/modules/ScePgf/pgf_bitmap.h b/vita3k/modules/ScePgf/pgf_bitmap.h
+index 22d0e675ca..5e2c41add1 100644
+--- a/vita3k/modules/ScePgf/pgf_bitmap.h
++++ b/vita3k/modules/ScePgf/pgf_bitmap.h
+@@ -23,6 +23,7 @@ struct Glyph {
+     int32_t dimension[2]{}, bearing_x[2]{}, bearing_y[2]{}, advance[2]{};
+     uint16_t shadow_id{}, shadow_flags{};
+     std::vector<uint8_t> coverage;
++    std::vector<Glyph> parts;
+ };
+ 
+ class Face {
+@@ -32,6 +33,10 @@ class Face {
+     std::vector<uint16_t> record_limits;
+     uint32_t map_count{}, glyph_count{};
+     unsigned map_bits{}, ptr_bits{};
++    struct CharacterRange {
++        uint32_t first, end, offset;
++    };
++    std::vector<CharacterRange> ranges, components;
+     Metrics info{};
+ 
+     static uint32_t bits(const uint8_t *p, size_t pos, unsigned count) {
+@@ -57,8 +62,11 @@ class Face {
+         if (data.size() < 392)
+             return false;
+         const auto *p = data.data();
+-        if (std::memcmp(p + 4, "PGF0", 4) || le16(p + 2) != 392 ||
+-            le(p + 8) != 2 || le(p + 12) != 6 || p[34] != 4)
++        const uint32_t revision = le(p + 8);
++        const size_t header_size = le16(p + 2);
++        if (std::memcmp(p + 4, "PGF0", 4) || le(p + 12) != 6 || p[34] != 4 ||
++            !((revision == 2 && header_size == 392) || (revision == 3 && header_size == 412)) ||
++            data.size() < header_size)
+             return false;
+         map_count = le(p + 16);
+         glyph_count = le(p + 20);
+@@ -72,12 +80,39 @@ class Face {
+         const auto packed_size = [](uint32_t count, unsigned width) -> size_t {
+             return ((size_t(count) * width + 31) / 32) * 4;
+         };
+-        size_t cursor = 392;
++        size_t cursor = header_size;
+         for (size_t i = 0; i < tables.size(); ++i) {
+             tables[i] = cursor;
+             cursor += 8u * p[258 + i];
+         }
+         map = cursor + packed_size(shadow_count, shadow_width);
++        if (revision == 3) {
++            const unsigned primary = le16(p + 396), secondary = le16(p + 404);
++            const size_t range_bytes = size_t(primary + secondary) * 4;
++            if (!primary || le(p + 392) != 16 || (secondary && le(p + 400) != 16) ||
++                map > data.size() || range_bytes > data.size() - map)
++                return false;
++            uint32_t offset = 0;
++            ranges.reserve(primary);
++            components.reserve(secondary);
++            for (unsigned i = 0; i < primary + secondary; ++i) {
++                const auto *entry = p + map + size_t(i) * 4;
++                const uint32_t first = le16(entry), length = le16(entry + 2);
++                auto &target = i < primary ? ranges : components;
++                if (!length || first + length > 65536 ||
++                    (!target.empty() && first < target.back().end))
++                    return false;
++                target.push_back({first, first + length, offset});
++                if (i < primary) {
++                    if (length > map_count - offset)
++                        return false;
++                    offset += length;
++                }
++            }
++            if (offset != map_count)
++                return false;
++            map += range_bytes;
++        }
+         pointers = map + packed_size(map_count, map_bits);
+         records = pointers + packed_size(glyph_count, ptr_bits);
+         if (records >= data.size())
+@@ -125,9 +160,29 @@ public:
+     Metrics metrics() const { return info; }
+ 
+     bool glyph(uint32_t code, Glyph &out, bool pixels) const {
+-        if (code < info.first_code || code - info.first_code >= map_count)
++        return decode(code, out, pixels, true);
++    }
++private:
++    bool decode(uint32_t code, Glyph &out, bool pixels, bool composite) const {
++        if (code < info.first_code)
+             return false;
+-        const uint32_t index = table_entry(data.data() + map, map_bits, code - info.first_code);
++        uint32_t entry = code - info.first_code;
++        if (!ranges.empty()) {
++            if (composite) {
++                const auto part = std::lower_bound(components.begin(), components.end(), code,
++                    [](const CharacterRange &range, uint32_t ch) { return range.end <= ch; });
++                if (part != components.end() && code >= part->first)
++                    return false;
++            }
++            const auto it = std::lower_bound(ranges.begin(), ranges.end(), code,
++                [](const CharacterRange &range, uint32_t ch) { return range.end < ch; });
++            if (it == ranges.end() || code < it->first)
++                return false;
++            entry = it->offset + (code - it->first);
++        }
++        if (entry >= map_count)
++            return false;
++        const uint32_t index = table_entry(data.data() + map, map_bits, entry);
+         if (index >= glyph_count)
+             return false;
+         const uint8_t *record = data.data() + records +
+@@ -169,6 +224,30 @@ public:
+         }
+         if (pixels && g.width && g.height) {
+             const unsigned order = flags & 3;
++            if (order == 3 && !ranges.empty()) {
++                if (!composite || pos + 48 > limit)
++                    return false;
++                g.coverage.resize(size_t(g.width) * g.height);
++                g.parts.reserve(3);
++                for (int k = 0; k < 3; ++k) {
++                    const unsigned part_code = get(16);
++                    if (!part_code)
++                        continue;
++                    Glyph part;
++                    if (!decode(part_code, part, true, false))
++                        return false;
++                    const int dx = part.left - g.left, dy = g.top - part.top;
++                    for (int y = std::max(0, -dy); y < std::min(part.height, g.height - dy); ++y)
++                        for (int x = std::max(0, -dx); x < std::min(part.width, g.width - dx); ++x) {
++                            auto &dst = g.coverage[(y + dy) * g.width + x + dx];
++                            const auto value = part.coverage[y * part.width + x];
++                            dst = static_cast<uint8_t>(std::min(15, int(dst) + value));
++                        }
++                    g.parts.push_back(std::move(part));
++                }
++                out = std::move(g);
++                return true;
++            }
+             if (order != 1 && order != 2)
+                 return false;
+             const int count = g.width * g.height;
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+index fa729a0668..c68a18ee58 100644
+--- a/vita3k/modules/ScePgf/pgf_service.inc
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -98,31 +98,39 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+         return int(PgfInvalidData);
+     const int x0 = dest.xPos64 >> 6, y0 = dest.yPos64 >> 6;
+     const int fraction = int(uint32_t(dest.xPos64) & 63U);
+-    const int begin_x = std::max({0, x0, clip_x}), begin_y = std::max({0, y0, clip_y});
+-    const int64_t end_x = std::min({int64_t(dest.bufWidth), int64_t(x0) + glyph.width + (fraction != 0), int64_t(clip_x) + clip_w});
+-    const int64_t end_y = std::min({int64_t(dest.bufHeight), int64_t(y0) + glyph.height, int64_t(clip_y) + clip_h});
+     auto *dst = Ptr<uint8_t>(dest.bufferPtr).get(env.mem);
+     const int scale = dest.pixelFormat < 2 ? 1 : 17;
+-    for (int y = begin_y; y < end_y; ++y) {
+-        const auto *src = glyph.coverage.data() + size_t(y - y0) * glyph.width;
+-        auto *line = dst + size_t(y) * dest.bytesPerLine;
+-        for (int x = begin_x; x < end_x; ++x) {
+-            const int col = x - x0;
+-            const int current = col < glyph.width ? src[col] * scale : 0;
+-            const int previous = col > 0 ? src[col - 1] * scale : 0;
+-            const int value = (previous * fraction) / 64 + (current * (64 - fraction) + 63) / 64;
+-            if (dest.pixelFormat < 2) {
+-                auto &byte = line[x / 2];
+-                int shift = ((x & 1) ^ int(dest.pixelFormat)) * 4;
+-                int value4 = std::min(15, int((byte >> shift) & 15) + value);
+-                byte = uint8_t((byte & ~(15 << shift)) | (value4 << shift));
+-            } else {
+-                for (int c = 0; c < bpp; ++c) {
+-                    auto &byte = line[x * bpp + c];
+-                    byte = uint8_t(std::min(255, int(byte) + value));
++    const auto draw_layer = [&](const pgf::Glyph &layer, int origin_x, int origin_y) {
++        const int begin_x = std::max({0, origin_x, clip_x}), begin_y = std::max({0, origin_y, clip_y});
++        const int64_t end_x = std::min({int64_t(dest.bufWidth), int64_t(origin_x) + layer.width + (fraction != 0), int64_t(clip_x) + clip_w});
++        const int64_t end_y = std::min({int64_t(dest.bufHeight), int64_t(origin_y) + layer.height, int64_t(clip_y) + clip_h});
++        for (int y = begin_y; y < end_y; ++y) {
++            const auto *src = layer.coverage.data() + size_t(y - origin_y) * layer.width;
++            auto *line = dst + size_t(y) * dest.bytesPerLine;
++            for (int x = begin_x; x < end_x; ++x) {
++                const int col = x - origin_x;
++                const int current = col < layer.width ? src[col] * scale : 0;
++                const int previous = col > 0 ? src[col - 1] * scale : 0;
++                const int value = (previous * fraction) / 64 + (current * (64 - fraction) + 63) / 64;
++                if (dest.pixelFormat < 2) {
++                    auto &byte = line[x / 2];
++                    int shift = ((x & 1) ^ int(dest.pixelFormat)) * 4;
++                    int value4 = std::min(15, int((byte >> shift) & 15) + value);
++                    byte = uint8_t((byte & ~(15 << shift)) | (value4 << shift));
++                } else {
++                    for (int c = 0; c < bpp; ++c) {
++                        auto &byte = line[x * bpp + c];
++                        byte = uint8_t(std::min(255, int(byte) + value));
++                    }
+                 }
+             }
+         }
++    };
++    if (glyph.parts.empty()) {
++        draw_layer(glyph, x0, y0);
++    } else {
++        for (const auto &part : glyph.parts)
++            draw_layer(part, x0 + part.left - glyph.left, y0 + glyph.top - part.top);
+     }
+     return 0;
+ }

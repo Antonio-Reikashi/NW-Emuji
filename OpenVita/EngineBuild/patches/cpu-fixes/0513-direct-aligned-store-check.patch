@@ -1,0 +1,45 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 68d2582274..979b4dd2a5 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -106,6 +106,9 @@
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG && OPENVITA_CPU_DIRECT_SELFCHECK
+ #error The direct self-check compares against the access log
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK
++#define OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK (OPENVITA_CPU_OPT_DIRECT_ARM && OPENVITA_CPU_OPT_INLINE_INVALIDATE && OPENVITA_CPU_OPT_CODE_PAGE_INDEX)
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define OPENVITA_CPU_OPT_DIRECT_LIFT OPENVITA_CPU_OPT_DIRECT_NEON25
+ #endif
+@@ -702,6 +705,15 @@ private:
+         }
+         return store_may_hit_code_full(address,length);
+     }
++#if OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK
++    [[gnu::always_inline]] bool store_may_hit_code_aligned(uint32_t address,size_t length) const noexcept {
++        if(!store_code_exact) {
++            const uint32_t a=address>>16;
++            if(!((store_code_chunks[a>>6]>>(a&63u))&1u))return false;
++        }
++        return store_may_hit_code_full(address,length);
++    }
++#endif
+     void note_code_pages(uint32_t start,uint64_t limit,bool available) noexcept {
+         if(!available){store_code_exact=true;return;}
+         for(uint64_t c=start>>16;c<=((limit-1)>>16);c++)store_code_chunks[c>>6]|=uint64_t(1)<<(c&63u);
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 0eefb0a986..b8cbbbab20 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -14,7 +14,9 @@
+ #define D_BXWRITEPC(v_) do{const uint32_t bx_=(v_);DCP=(DCP&~0x20u)|((bx_&1u)<<5);DR[15]=bx_&((bx_&1u)?~1u:~3u);}while(0)
+ #endif
+ #define D_LOG(k_,a_,n_,v_) do{LG->value=(v_);LG->address=(a_);LG->bytes=uint8_t(n_);LG->kind=(k_);++LG;}while(0)
+-#if OPENVITA_CPU_OPT_INLINE_INVALIDATE
++#if OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK
++#define D_INVALIDATE(a_,n_) if(store_may_hit_code_aligned(a_,n_))invalidate(a_,n_)
++#elif OPENVITA_CPU_OPT_INLINE_INVALIDATE
+ #define D_INVALIDATE(a_,n_) if(store_may_hit_code(a_,n_))invalidate(a_,n_)
+ #else
+ #define D_INVALIDATE(a_,n_) invalidate(a_,n_)

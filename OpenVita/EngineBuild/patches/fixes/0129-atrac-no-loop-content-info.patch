@@ -1,0 +1,34 @@
+diff --git a/vita3k/modules/SceAtrac/atrac_service.inc b/vita3k/modules/SceAtrac/atrac_service.inc
+index 1d929edd6e..6a6090f311 100644
+--- a/vita3k/modules/SceAtrac/atrac_service.inc
++++ b/vita3k/modules/SceAtrac/atrac_service.inc
+@@ -362,16 +362,16 @@ EXPORT(SceInt32, sceAtracGetContentInfo, SceInt32 handle, SceAtracContentInfo *i
+     info->channel = h.channels;
+     info->samplingRate = h.rate;
+     info->endSample = a->end;
+-    info->loopStartSample = a->loop_start;
+-    info->loopEndSample = a->loop_end;
++    info->loopStartSample = a->has_loop ? a->loop_start : -1;
++    info->loopEndSample = a->has_loop ? a->loop_end : -1;
+     info->bitRate = a->bit_rate;
+     info->fixedEncBlockSize = h.block;
+     info->fixedEncBlockSample = h.block_samples;
+     info->frameSample = a->frame_samples;
+     const uint32_t first = block_offset(*a, uint64_t(a->loop_start) + h.delay);
+     const uint32_t last = block_offset(*a, uint64_t(a->loop_end) + h.delay) + h.block;
+-    info->loopBlockOffset = h.data_offset + first;
+-    info->loopBlockSize = std::min(last, h.data_size) - first;
++    info->loopBlockOffset = a->has_loop ? h.data_offset + first : 0;
++    info->loopBlockSize = a->has_loop ? std::min(last, h.data_size) - first : 0;
+     return 0;
+ }
+ 
+@@ -590,7 +590,7 @@ EXPORT(SceInt32, sceAtracGetLoopInfo, SceInt32 handle, Ptr<SceInt32> loopNum, Pt
+     if (!a)
+         return RET_ERROR(SCE_ATRAC_ERROR_INVALID_HANDLE);
+     *loopNum.get(emuenv.mem) = a->loop_num;
+-    *loopStatus.get(emuenv.mem) = a->finished ? 0 : atrac_loop_resettable;
++    *loopStatus.get(emuenv.mem) = (a->has_loop && !a->finished) ? atrac_loop_resettable : 0;
+     return 0;
+ }
+ EXPORT(SceInt32, sceAtracGetVacantSize, SceInt32 handle, Ptr<SceUInt32> out) {

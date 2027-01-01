@@ -1,0 +1,68 @@
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+index 1ed3d6dfb2..ad2b939da1 100644
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -5754,8 +5754,12 @@ EXPORT(int, sceGxmUnmapMemory, Ptr<void> base) {
+         *addr = *addr;
+     }
+ 
+-    if (emuenv.renderer->features.enable_memory_mapping && ite->second.size > 0)
++    if (emuenv.renderer->features.enable_memory_mapping && ite->second.size > 0) {
+         renderer::send_single_command(*emuenv.renderer, nullptr, renderer::CommandOpcode::MemoryUnmap, true, aligned_base);
++    } else {
++        const ThreadState::HostWait waiting(*emuenv.kernel.get_thread(thread_id));
++        renderer::send_single_command(*emuenv.renderer, nullptr, renderer::CommandOpcode::Nop, true, 0);
++    }
+ 
+     emuenv.gxm.memory_mapped_regions.erase(ite);
+     return 0;
+diff --git a/vita3k/modules/SceSysmem/SceSysmemForDriver.cpp b/vita3k/modules/SceSysmem/SceSysmemForDriver.cpp
+index 1e427eae42..e8386f8b69 100644
+--- a/vita3k/modules/SceSysmem/SceSysmemForDriver.cpp
++++ b/vita3k/modules/SceSysmem/SceSysmemForDriver.cpp
+@@ -19,8 +19,11 @@
+ #include "SceSysmem.h"
+ #include <modules/sysmem_state.h>
+ 
++#include <gxm/state.h>
+ #include <kernel/state.h>
+ #include <mem/functions.h>
++#include <renderer/functions.h>
++#include <renderer/state.h>
+ #include <util/align.h>
+ 
+ #include <util/log.h>
+@@ -277,8 +280,33 @@ EXPORT(int, ksceKernelFreeHeapMemoryFromGlobalHeap) {
+     return UNIMPLEMENTED();
+ }
+ 
++static bool is_gpu_mapped(const EmuEnvState &emuenv, Address base, uint32_t size) {
++    const auto &regions = emuenv.gxm.memory_mapped_regions;
++    auto ite = regions.upper_bound(base + size - 1);
++    while (ite != regions.begin()) {
++        --ite;
++        if (ite->first + ite->second.size > base)
++            return true;
++        if (ite->first <= base)
++            break;
++    }
++    return false;
++}
++
+ EXPORT(int, ksceKernelFreeMemBlock, SceUID uid) {
+     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
++    bool still_mapped = false;
++    {
++        const auto guard = std::lock_guard<std::mutex>(state->mutex);
++        const auto block = state->blocks.find(uid);
++        if (block != state->blocks.end() && block->second->mappedSize > 0)
++            still_mapped = is_gpu_mapped(emuenv, block->second->mappedBase.address(), block->second->mappedSize);
++    }
++    if (still_mapped && emuenv.renderer) {
++        const ThreadState::HostWait waiting(*emuenv.kernel.get_thread(thread_id));
++        renderer::send_single_command(*emuenv.renderer, nullptr, renderer::CommandOpcode::Nop, true, 0);
++    }
++
+     const auto guard = std::lock_guard<std::mutex>(state->mutex);
+ 
+     const Blocks::const_iterator block = state->blocks.find(uid);

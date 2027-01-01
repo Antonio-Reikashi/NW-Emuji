@@ -1,0 +1,272 @@
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+index a314fc9249..fa729a0668 100644
+--- a/vita3k/modules/ScePgf/pgf_service.inc
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -8,7 +8,10 @@
+ #include <io/functions.h>
+ #include <mem/functions.h>
+ #include <algorithm>
++#include <array>
+ #include <cmath>
++#include <cstdio>
++#include <limits>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+@@ -24,7 +27,7 @@ struct PgfLibrary {
+     uint32_t max_fonts;
+     uint32_t open = 0;
+     uint32_t alternate = '_';
+-    float horizontal_dpi = 72.0f, vertical_dpi = 72.0f;
++    float horizontal_dpi = 128.0f, vertical_dpi = 128.0f;
+ };
+ struct PgfFont {
+     Address owner;
+@@ -124,7 +127,7 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+     return 0;
+ }
+ constexpr uint32_t pgf_max_bytes = 64U * 1024U * 1024U;
+-constexpr char pgf_file_call[] = "sceFontOpenUserFile";
++constexpr char pgf_file_call[] = "ScePgf";
+ 
+ Address pgf_publish(EmuEnvState &env, PgfState &state, Address lib, PgfLibrary &owner,
+     std::vector<uint8_t> bytes, ErrorOut error) {
+@@ -148,6 +151,29 @@ struct PgfFile {
+     ~PgfFile() { if (fd >= 0) close_file(io, fd, pgf_file_call); }
+ };
+ 
++Address pgf_open_path(EmuEnvState &emuenv, PgfState &state, Address lib, PgfLibrary &owner, const char *path, ErrorOut error) {
++    auto fail = [&](PgfError code) -> Address {
++        pgf_status(emuenv.mem, error, code);
++        return 0;
++    };
++    PgfFile file{emuenv.io, open_file(emuenv.io, path, SCE_O_RDONLY, emuenv.vita_fs_path, pgf_file_call)};
++    if (file.fd < 0)
++        return fail(PgfFileOpen);
++    const auto length = seek_file(file.fd, 0, SCE_SEEK_END, emuenv.io, pgf_file_call);
++    if (length <= 0 || uint64_t(length) > pgf_max_bytes ||
++        seek_file(file.fd, 0, SCE_SEEK_SET, emuenv.io, pgf_file_call) != 0)
++        return fail(PgfInvalidData);
++    std::vector<uint8_t> bytes(static_cast<size_t>(length));
++    size_t read = 0;
++    while (read < bytes.size()) {
++        const int n = read_file(bytes.data() + read, emuenv.io, file.fd, SceSize(bytes.size() - read), pgf_file_call);
++        if (n <= 0 || size_t(n) > bytes.size() - read)
++            return fail(PgfInvalidData);
++        read += n;
++    }
++    return pgf_publish(emuenv, state, lib, owner, std::move(bytes), error);
++}
++
+ }
+ 
+ LIBRARY_INIT(ScePgf) {
+@@ -303,32 +329,166 @@ EXPORT(float, sceFontPixelToPointV, Address lib, float value, ErrorOut error) {
+ EXPORT(float, sceFontPointToPixelH, Address lib, float value, ErrorOut error) { return pgf_convert(emuenv, lib, value, error, true, false); }
+ EXPORT(float, sceFontPointToPixelV, Address lib, float value, ErrorOut error) { return pgf_convert(emuenv, lib, value, error, false, false); }
+ 
+-static PgfError pgf_catalog(EmuEnvState &env, Address lib) {
+-    auto &s = *env.kernel.obj_store.get<PgfState>();
+-    const std::lock_guard lock(s.mutex);
+-    return s.libraries.contains(lib) ? PgfOK : PgfInvalidLib;
++static const std::array<SceFontStyle, 18> &pgf_catalog() {
++    static const auto catalog = [] {
++        std::array<SceFontStyle, 18> entries{};
++        constexpr unsigned styles[] = {1, 2, 5, 6};
++        for (size_t i = 0; i < entries.size(); ++i) {
++            SceFontStyle &face = entries[i];
++            face.fontH = face.fontV = i >= 9 && i <= 16 ? 7.0f : 10.125f;
++            face.fontHRes = face.fontVRes = 128.0f;
++            face.fontFamily = 1;
++            face.fontCountry = 1;
++            if (i == 0) {
++                face.fontStyle = 103;
++                face.fontLanguage = 1;
++                std::strcpy(face.fontName, "FTT-NewRodin Pro DB");
++                std::strcpy(face.fontFileName, "jpn0.pgf");
++            } else if (i == entries.size() - 1) {
++                face.fontStyle = 1;
++                face.fontLanguage = 3;
++                face.fontCountry = 3;
++                std::strcpy(face.fontName, "AsiaNHH(512Johab)");
++                std::strcpy(face.fontFileName, "kr0.pgf");
++            } else {
++                const unsigned latin = static_cast<unsigned>(i - 1);
++                face.fontFamily = 1 + latin % 2;
++                face.fontStyle = styles[(latin / 2) % 4];
++                face.fontLanguage = 2;
++                std::strcpy(face.fontName, face.fontFamily == 1 ? "FTT-NewRodin Pro Latin" : "FTT-Matisse Pro Latin");
++                std::snprintf(face.fontFileName, sizeof(face.fontFileName), "ltn%u.pgf", latin);
++            }
++        }
++        return entries;
++    }();
++    return catalog;
+ }
+-EXPORT(int, sceFontGetNumFontList, Address lib, ErrorOut err) {
+-    if (!pgf_error_ok(emuenv.mem, err)) return 0;
+-    pgf_status(emuenv.mem, err, pgf_catalog(emuenv, lib));
+-    return 0;
++
++static bool pgf_index_valid(int index) {
++    return index >= 0 && static_cast<size_t>(index) < pgf_catalog().size();
++}
++
++EXPORT(int, sceFontGetNumFontList, Address lib, ErrorOut error) {
++    if (!pgf_error_ok(emuenv.mem, error))
++        return 0;
++    auto &state = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(state.mutex);
++    const bool valid = state.libraries.contains(lib);
++    pgf_status(emuenv.mem, error, valid ? PgfOK : PgfInvalidLib);
++    return valid ? int(pgf_catalog().size()) : 0;
+ }
++
+ EXPORT(int, sceFontGetFontList, Address lib, Ptr<SceFontStyle> styles, int count) {
+-    return count < 0 ? int(PgfInvalidArg) : int(pgf_catalog(emuenv, lib));
++    auto &state = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(state.mutex);
++    if (!state.libraries.contains(lib))
++        return int(PgfInvalidLib);
++    if (!styles || styles.address() % alignof(SceFontStyle))
++        return int(PgfInvalidArg);
++    const int written = std::clamp(count, 0, int(pgf_catalog().size()));
++    if (written == 0)
++        return 0;
++    if (!is_valid_addr_len(emuenv.mem, styles.address(), written * sizeof(SceFontStyle)))
++        return int(PgfInvalidArg);
++    std::copy_n(pgf_catalog().begin(), written, styles.get(emuenv.mem));
++    return 0;
+ }
+-static int pgf_missing(EmuEnvState &env, Address lib, ErrorOut err, PgfError reason, int value) {
+-    if (!pgf_error_ok(env.mem, err)) return value;
+-    auto status = pgf_catalog(env, lib);
+-    pgf_status(env.mem, err, status == PgfOK ? reason : status);
+-    return value;
++
++EXPORT(int, sceFontGetFontInfoByIndexNumber, Address lib, Ptr<SceFontStyle> style, int index, int) {
++    auto &state = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(state.mutex);
++    if (!state.libraries.contains(lib))
++        return int(PgfInvalidLib);
++    if (!pgf_index_valid(index) || !pgf_valid(emuenv.mem, style))
++        return int(PgfInvalidArg);
++    *style.get(emuenv.mem) = pgf_catalog()[index];
++    return 0;
++}
++
++static bool pgf_matches_fields(const SceFontStyle &q, const SceFontStyle &s) {
++    return (!q.fontFamily || q.fontFamily == s.fontFamily) &&
++        (!q.fontStyle || q.fontStyle == s.fontStyle) &&
++        (!q.fontStyleSub || q.fontStyleSub == s.fontStyleSub) &&
++        (!q.fontLanguage || q.fontLanguage == s.fontLanguage) &&
++        (!q.fontCountry || q.fontCountry == s.fontCountry) &&
++        (!q.fontRegion || q.fontRegion == s.fontRegion) &&
++        (!q.fontWeight || q.fontWeight == s.fontWeight) &&
++        (!q.fontName[0] || !std::strncmp(q.fontName, s.fontName, sizeof(q.fontName))) &&
++        (!q.fontFileName[0] || !std::strncmp(q.fontFileName, s.fontFileName, sizeof(q.fontFileName)));
+ }
+-EXPORT(int, sceFontFindFont, Address lib, Ptr<const SceFontStyle> style, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, -1); }
+-EXPORT(int, sceFontFindOptimumFont, Address lib, Ptr<const SceFontStyle> style, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, -1); }
+-EXPORT(int, sceFontGetFontInfoByIndexNumber, Address lib, Ptr<SceFontStyle> style, int unknown, int index) {
+-    auto status = pgf_catalog(emuenv, lib);
+-    return int(status == PgfOK ? PgfInvalidArg : status);
++
++static int pgf_find_style(EmuEnvState &env, Address lib, Ptr<const SceFontStyle> style, ErrorOut error, bool optimum) {
++    if (!pgf_error_ok(env.mem, error))
++        return 0;
++    auto &state = *env.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(state.mutex);
++    const auto owner = state.libraries.find(lib);
++    if (owner == state.libraries.end() || !pgf_valid(env.mem, style)) {
++        pgf_status(env.mem, error, owner == state.libraries.end() ? PgfInvalidLib : PgfInvalidArg);
++        return 0;
++    }
++    const SceFontStyle q = *style.get(env.mem);
++    pgf_status(env.mem, error, PgfOK);
++    const bool sized = q.fontH > 0 || q.fontV > 0;
++    const bool filtered = q.fontFamily || q.fontStyle || q.fontStyleSub || q.fontLanguage || q.fontRegion ||
++        q.fontCountry || q.fontWeight || q.fontName[0] || q.fontFileName[0];
++    if (!sized && !filtered)
++        return 0;
++    const float hDpi = q.fontHRes > 0 ? q.fontHRes : owner->second.horizontal_dpi;
++    const float vDpi = q.fontVRes > 0 ? q.fontHRes : owner->second.vertical_dpi;
++    const auto &catalog = pgf_catalog();
++    int bestIndex = optimum ? 0 : -1;
++    float bestDistance = std::numeric_limits<float>::infinity();
++    for (size_t i = 0; i < catalog.size(); ++i) {
++        const auto &candidate = catalog[i];
++        if (!pgf_matches_fields(q, candidate))
++            continue;
++        const float h = std::abs(candidate.fontHRes * candidate.fontH - hDpi * q.fontH);
++        const float v = std::abs(candidate.fontVRes * candidate.fontV - vDpi * q.fontH);
++        if (!optimum) {
++            if ((q.fontH <= 0 || h == 0) && (q.fontV <= 0 || v == 0))
++                return int(i);
++        } else if (!sized) {
++            bestIndex = int(i);
++        } else {
++            const float distance = std::min(q.fontH > 0 ? h : std::numeric_limits<float>::infinity(),
++                q.fontV > 0 ? v : std::numeric_limits<float>::infinity());
++            if (distance < bestDistance) {
++                bestIndex = int(i);
++                bestDistance = distance;
++            }
++        }
++    }
++    return bestIndex;
++}
++
++EXPORT(int, sceFontFindFont, Address lib, Ptr<const SceFontStyle> style, ErrorOut error) {
++    return pgf_find_style(emuenv, lib, style, error, false);
++}
++EXPORT(int, sceFontFindOptimumFont, Address lib, Ptr<const SceFontStyle> style, ErrorOut error) {
++    return pgf_find_style(emuenv, lib, style, error, true);
++}
++
++EXPORT(Address, sceFontOpen, Address lib, int index, int, ErrorOut error) {
++    if (!pgf_error_ok(emuenv.mem, error))
++        return 0;
++    auto &state = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(state.mutex);
++    const auto owner = state.libraries.find(lib);
++    PgfError status = PgfOK;
++    if (owner == state.libraries.end())
++        status = PgfInvalidLib;
++    else if (!pgf_index_valid(index))
++        status = PgfInvalidArg;
++    else if (owner->second.open >= owner->second.max_fonts)
++        status = PgfTooMany;
++    if (status != PgfOK) {
++        pgf_status(emuenv.mem, error, status);
++        return 0;
++    }
++    const auto path = std::string("sa0:/data/font/pgf/") + pgf_catalog()[index].fontFileName;
++    return pgf_open_path(emuenv, state, lib, owner->second, path.c_str(), error);
+ }
+-EXPORT(Address, sceFontOpen, Address lib, int index, int mode, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, 0); }
+ EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode, ErrorOut error) {
+     if (!pgf_error_ok(emuenv.mem, error))
+         return 0;
+@@ -358,20 +518,5 @@ EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode
+     }
+     if (path.size() == 1024)
+         return fail(PgfInvalidArg);
+-    PgfFile file{emuenv.io, open_file(emuenv.io, path.c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, pgf_file_call)};
+-    if (file.fd < 0)
+-        return fail(PgfFileOpen);
+-    const auto length = seek_file(file.fd, 0, SCE_SEEK_END, emuenv.io, pgf_file_call);
+-    if (length <= 0 || uint64_t(length) > pgf_max_bytes ||
+-        seek_file(file.fd, 0, SCE_SEEK_SET, emuenv.io, pgf_file_call) != 0)
+-        return fail(PgfInvalidData);
+-    std::vector<uint8_t> bytes(static_cast<size_t>(length));
+-    size_t read = 0;
+-    while (read < bytes.size()) {
+-        const int n = read_file(bytes.data() + read, emuenv.io, file.fd, SceSize(bytes.size() - read), pgf_file_call);
+-        if (n <= 0 || size_t(n) > bytes.size() - read)
+-            return fail(PgfInvalidData);
+-        read += n;
+-    }
+-    return pgf_publish(emuenv, state, lib, owner->second, std::move(bytes), error);
++    return pgf_open_path(emuenv, state, lib, owner->second, path.c_str(), error);
+ }

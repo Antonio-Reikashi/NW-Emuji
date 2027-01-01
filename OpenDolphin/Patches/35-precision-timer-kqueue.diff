@@ -1,0 +1,91 @@
+diff --git a/Source/Core/Common/Timer.cpp b/Source/Core/Common/Timer.cpp
+index cd98bb3..24bbba4 100644
+--- a/Source/Core/Common/Timer.cpp
++++ b/Source/Core/Common/Timer.cpp
+@@ -3,10 +3,18 @@
+ 
+ #include "Common/Timer.h"
+ 
++#include <atomic>
+ #include <chrono>
++#include <cstdlib>
+ #include <thread>
+ #include "Common/CommonFuncs.h"
+ 
++#if defined(__APPLE__)
++#include <cerrno>
++#include <sys/event.h>
++#include <unistd.h>
++#endif
++
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <ctime>
+@@ -120,8 +128,18 @@ void Timer::RestoreResolution()
+ #endif
+ }
+ 
++#if defined(__APPLE__)
++std::atomic<bool> g_nw_precision_kqueue = [] {
++  const char* e = std::getenv("NW_PRECISION_KQUEUE");
++  return !(e && e[0] == '0');
++}();
++#endif
++
+ PrecisionTimer::PrecisionTimer()
+ {
++#if defined(__APPLE__)
++  m_kqueue = kqueue();
++#endif
+ #if defined(_WIN32)
+   // "TIMER_HIGH_RESOLUTION" requires Windows 10, version 1803, and later.
+   m_timer_handle =
+@@ -144,6 +162,10 @@ PrecisionTimer::~PrecisionTimer()
+ #if defined(_WIN32)
+   CloseHandle(m_timer_handle);
+ #endif
++#if defined(__APPLE__)
++  if (m_kqueue >= 0)
++    close(m_kqueue);
++#endif
+ }
+ 
+ void PrecisionTimer::SleepUntil(Clock::time_point target)
+@@ -171,6 +193,23 @@ void PrecisionTimer::SleepUntil(Clock::time_point target)
+     SetWaitableTimerEx(m_timer_handle, &due_time, 0, NULL, NULL, NULL, 0);
+     WaitForSingleObject(m_timer_handle, INFINITE);
+   }
++#elif defined(__APPLE__)
++  if (m_kqueue >= 0 && g_nw_precision_kqueue.load(std::memory_order_relaxed))
++  {
++    while (true)
++    {
++      const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(target - Clock::now());
++      if (wait.count() <= 0)
++        return;
++      struct kevent change;
++      EV_SET(&change, 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
++             wait.count(), nullptr);
++      struct kevent event;
++      if (kevent(m_kqueue, &change, 1, &event, 1, nullptr) < 0 && errno != EINTR)
++        break;
++    }
++  }
++  std::this_thread::sleep_until(target - SPIN_TIME);
+ #else
+   // Sleeping on Linux generally isn't as terrible as it is on Windows.
+   std::this_thread::sleep_until(target - SPIN_TIME);
+diff --git a/Source/Core/Common/Timer.h b/Source/Core/Common/Timer.h
+index 3f5a51a..c9c070a 100644
+--- a/Source/Core/Common/Timer.h
++++ b/Source/Core/Common/Timer.h
+@@ -48,6 +48,9 @@ private:
+   // Using void* to avoid including Windows.h in this header just for HANDLE.
+   void* m_timer_handle;
+ #endif
++#ifdef __APPLE__
++  int m_kqueue = -1;
++#endif
+ };
+ 
+ // Similar to std::chrono::steady_clock except this clock

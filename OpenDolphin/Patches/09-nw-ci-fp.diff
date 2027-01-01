@@ -1,0 +1,1274 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index f5f39b17cf..c1f27f8fc9 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -513,6 +513,8 @@ add_library(core
+   PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
++  PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
++  PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+   PowerPC/CachedInterpreter/CachedInterpreter.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.h
+   PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index a283eec7d5..b4e84cfbe2 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -64,6 +64,9 @@ private:
+   void WriteEndBlock(int num_exits = 0, u32 exit0 = 0, u32 exit1 = 0);
+   bool NWWriteSpecialized(const PPCAnalyst::CodeOp& op);
+   bool NWWriteHot(const PPCAnalyst::CodeOp& op);
++#if NW_CI_FP
++  bool NWWriteFP(const PPCAnalyst::CodeOp& op);
++#endif
+ #if NW_CI_IDLE_EXT
+   struct NWIdleExtOperands;
+   bool NWWriteIdleExt(const PPCAnalyst::CodeOp& op);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+new file mode 100644
+index 0000000000..083d8d6e58
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+@@ -0,0 +1,243 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
++
++#if NW_CI_FP
++
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <unordered_map>
++
++#include "Common/CPUDetect.h"
++#include "Common/FPURoundMode.h"
++#include "Common/FloatUtils.h"
++#include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/Interpreter/Interpreter.h"
++#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
++#include "Core/PowerPC/PowerPC.h"
++#include "Core/System.h"
++
++bool g_nw_fp_enabled = [] {
++  if (const char* e = getenv("NW_FP"))
++    return e[0] == '1';
++  return true;
++}();
++
++namespace
++{
++using PowerPC::PowerPCState;
++constexpr s32 kSlot = sizeof(void*);
++
++struct FpOp
++{
++  u8 d, a, b, c;
++  u32 pad;
++};
++
++inline void NWFPRFSingle(PowerPCState& ps, float fvalue)
++{
++  const u32 ivalue = std::bit_cast<u32>(fvalue);
++  const u32 sign = ivalue & Common::FLOAT_SIGN;
++  const u32 exp = ivalue & Common::FLOAT_EXP;
++  if (exp > Common::FLOAT_ZERO && exp < Common::FLOAT_EXP) [[likely]]
++  {
++    ps.fpscr.FPRF = sign ? Common::PPC_FPCLASS_NN : Common::PPC_FPCLASS_PN;
++    return;
++  }
++  ps.fpscr.FPRF = Common::ClassifyFloat(fvalue);
++}
++inline void NWFPRFDouble(PowerPCState& ps, double dvalue)
++{
++  const u64 ivalue = std::bit_cast<u64>(dvalue);
++  const u64 sign = ivalue & Common::DOUBLE_SIGN;
++  const u64 exp = ivalue & Common::DOUBLE_EXP;
++  if (exp > Common::DOUBLE_ZERO && exp < Common::DOUBLE_EXP) [[likely]]
++  {
++    ps.fpscr.FPRF = sign ? Common::PPC_FPCLASS_NN : Common::PPC_FPCLASS_PN;
++    return;
++  }
++  ps.fpscr.FPRF = Common::ClassifyDouble(dvalue);
++}
++
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc"
++
++}
++
++bool CachedInterpreter::NWWriteFP(const PPCAnalyst::CodeOp& op)
++{
++  if (!g_nw_fp_enabled || op.canEndBlock || op.inst.Rc)
++    return false;
++  using OpFn = void (*)(Interpreter&, UGeckoInstruction);
++  static const std::unordered_map<OpFn, AnyCallback> s_map = [] {
++    std::unordered_map<OpFn, AnyCallback> m;
++#if NW_CI_THREADED
++#define NW_FP_CB(F) std::bit_cast<AnyCallback>(&ThreadedAdapter<CallbackCast(F)>)
++#else
++#define NW_FP_CB(F) AnyCallbackCast(CallbackCast(F))
++#endif
++#define NW_FP_REG(name) m[&Interpreter::name] = NW_FP_CB(NWFp_##name);
++    NW_FP_OPS(NW_FP_REG)
++#undef NW_FP_REG
++#undef NW_FP_CB
++    return m;
++  }();
++  const auto it = s_map.find(Interpreter::GetInterpreterOp(op.inst));
++  if (it == s_map.end())
++    return false;
++  const UGeckoInstruction inst = op.inst;
++  const FpOp operands{u8(inst.FD), u8(inst.FA), u8(inst.FB), u8(inst.FC), 0};
++  WriteRawT(std::bit_cast<TCallback>(it->second), operands);
++  return true;
++}
++
++int NWFPSelfTest(u64 iterations, u64 seed)
++{
++  auto& system = Core::System::GetInstance();
++  Interpreter& interp = system.GetInterpreter();
++  PowerPCState& ps = system.GetPPCState();
++  std::mt19937_64 rng(seed);
++
++  const std::vector<u64> edges = {
++      0x0000000000000000, 0x8000000000000000, 0x0000000000000001, 0x800FFFFFFFFFFFFF,
++      0x000FFFFFFFFFFFFF, 0x3810000000000000, 0x380FFFFFFFFFFFFF, 0x36A0000000000000,
++      0xB6A0000000000000, 0x3690000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
++      0x7FF8000000000000, 0xFFF8000000000001, 0x7FF0000000000001, 0x7FF4000000000000,
++      0xFFF0000012345678, 0x7FEFFFFFFFFFFFFF, 0x47EFFFFFE0000000, 0x47EFFFFFF0000000,
++      0x47F0000000000000, 0x3FF0000000000000, 0xBFF0000000000000, 0x3FF0000010000000,
++      0x3FF0000030000000, 0x3FF000000FFFFFFF, 0x3FF0000008000000, 0x4049000000000000,
++      0xBF91199870000000, 0x3B638E5400000000, 0x3FE5555555555555, 0x400921FB54442D18,
++      0x3E70000000000000, 0xC7EFFFFFE0000000, 0x0010000000000000, 0x8010000000000000};
++  auto pick = [&]() -> u64 {
++    switch (rng() % 6)
++    {
++    case 0:
++    case 1:
++      return edges[rng() % edges.size()];
++    case 2:
++    {
++      const u32 f = u32(rng());
++      return std::bit_cast<u64>(double(std::bit_cast<float>(f)));
++    }
++    case 3:
++    {
++      const float f = std::ldexp(float(s32(rng() % 2000001) - 1000000) / 1000.0f, int(rng() % 40) - 20);
++      return std::bit_cast<u64>(double(f));
++    }
++    case 4:
++    {
++      const u32 f = u32(rng());
++      return std::bit_cast<u64>(double(std::bit_cast<float>(f))) | (rng() % 2 ? 0x10000000 : 0x8000000);
++    }
++    default:
++      return rng();
++    }
++  };
++
++  struct Snap
++  {
++    std::array<u64, 64> ps;
++    u32 fpscr, cr, exc;
++  };
++  auto snap = [&]() {
++    Snap s{};
++    for (int i = 0; i < 32; i++)
++    {
++      s.ps[2 * i] = ps.ps[i].PS0AsU64();
++      s.ps[2 * i + 1] = ps.ps[i].PS1AsU64();
++    }
++    s.fpscr = ps.fpscr.Hex;
++    s.cr = ps.cr.Get();
++    s.exc = ps.Exceptions;
++    return s;
++  };
++  auto restore = [&](const Snap& s) {
++    for (int i = 0; i < 32; i++)
++      ps.ps[i].SetBoth(s.ps[2 * i], s.ps[2 * i + 1]);
++    ps.fpscr.Hex = s.fpscr;
++    ps.cr.Set(s.cr);
++    ps.Exceptions = s.exc;
++  };
++
++  struct Entry
++  {
++    const char* name;
++    void (*ref)(Interpreter&, UGeckoInstruction);
++    s32 (*mine)(PowerPCState&, const FpOp&);
++    u64 runs = 0, mismatches = 0;
++  };
++  std::vector<Entry> ops;
++#define NW_FP_ENTRY(name) ops.push_back({#name, &Interpreter::name, &NWFp_##name});
++  NW_FP_OPS(NW_FP_ENTRY)
++#undef NW_FP_ENTRY
++
++  const u32 saved_msr = ps.msr.Hex;
++  ps.msr.FE0 = 0;
++  ps.msr.FE1 = 0;
++  u64 total_mismatch = 0;
++  const bool mutate = getenv("NW_FPTEST_MUTATE") != nullptr;
++  for (u64 it = 0; it < iterations; it++)
++  {
++    Entry& e = ops[it % ops.size()];
++    for (int i = 0; i < 32; i++)
++      ps.ps[i].SetBoth(pick(), pick());
++    ps.fpscr.Hex = u32(rng()) & ~FPSCR_ANY_X;
++    ps.fpscr.Hex |= u32(rng()) & (rng() % 4 == 0 ? FPSCR_ANY_X : 0);
++    ps.fpscr.RN = Common::FPU::RoundMode(rng() % 4);
++    ps.fpscr.NI = u32(rng() % 2);
++    ps.fpscr.VX = (ps.fpscr.Hex & FPSCR_VX_ANY) != 0;
++    ps.fpscr.FEX = ((ps.fpscr.Hex >> 22) & (ps.fpscr.Hex & FPSCR_ANY_E)) != 0;
++    ps.cr.Set(u32(rng()));
++    ps.Exceptions = 0;
++    Common::FPU::SetSIMDMode(Common::FPU::RoundMode(ps.fpscr.RN), ps.fpscr.NI);
++
++    UGeckoInstruction inst{};
++    const FpOp o{u8(rng() % 32), u8(rng() % 32), u8(rng() % 32), u8(rng() % 32), 0};
++    inst.FD = o.d;
++    inst.FA = o.a;
++    inst.FB = o.b;
++    inst.FC = o.c;
++    inst.Rc = 0;
++
++    const Snap before = snap();
++    e.ref(interp, inst);
++    const Snap ref = snap();
++    restore(before);
++    e.mine(ps, o);
++    if (mutate)
++      ps.fpscr.Hex ^= 1u << 17;
++    const Snap got = snap();
++    e.runs++;
++    if (ref.ps != got.ps || ref.fpscr != got.fpscr || ref.cr != got.cr || ref.exc != got.exc)
++    {
++      e.mismatches++;
++      if (total_mismatch++ < 20)
++      {
++        fprintf(stdout,
++                "NWFPTEST MISMATCH %s d=%u a=%u b=%u c=%u fpscr_in=%08x ref_fpscr=%08x got_fpscr=%08x "
++                "ref_d=%016llx/%016llx got_d=%016llx/%016llx\n",
++                e.name, o.d, o.a, o.b, o.c, before.fpscr, ref.fpscr, got.fpscr,
++                (unsigned long long)ref.ps[2 * o.d], (unsigned long long)ref.ps[2 * o.d + 1],
++                (unsigned long long)got.ps[2 * o.d], (unsigned long long)got.ps[2 * o.d + 1]);
++      }
++    }
++  }
++  ps.msr.Hex = saved_msr;
++  Common::FPU::SetSIMDMode(Common::FPU::ROUND_NEAR, false);
++  for (const Entry& e : ops)
++    fprintf(stdout, "NWFPTEST %-12s runs=%llu mismatches=%llu\n", e.name,
++            (unsigned long long)e.runs, (unsigned long long)e.mismatches);
++  fprintf(stdout, "NWFPTEST TOTAL ops=%zu iterations=%llu mismatches=%llu seed=%llu\n", ops.size(),
++          (unsigned long long)iterations, (unsigned long long)total_mismatch,
++          (unsigned long long)seed);
++  fflush(stdout);
++  return total_mismatch == 0 ? 0 : 1;
++}
++
++#endif
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+new file mode 100644
+index 0000000000..255c385897
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+@@ -0,0 +1,965 @@
++s32 NWFp_faddsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const FPResult sum = NI_add(ppc_state, a.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || sum.HasNoInvalidExceptions())
++  {
++    const float result = ForceSingle(ppc_state.fpscr, sum.value);
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fsubsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const FPResult difference = NI_sub(ppc_state, a.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || difference.HasNoInvalidExceptions())
++  {
++    const float result = ForceSingle(ppc_state.fpscr, difference.value);
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmulsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& c = ppc_state.ps[o.c];
++
++  const double c_value = Force25Bit(c.PS0AsDouble());
++  const FPResult product = NI_mul(ppc_state, a.PS0AsDouble(), c_value);
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const float result = ForceSingle(ppc_state.fpscr, product.value);
++
++    ppc_state.ps[o.d].Fill(result);
++    ppc_state.fpscr.FI = 0;
++    ppc_state.fpscr.FR = 0;
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmaddsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const float result = ForceSingle(ppc_state.fpscr, product.value);
++
++    ppc_state.ps[o.d].Fill(result);
++    ppc_state.fpscr.FI = product.value != result;
++    ppc_state.fpscr.FR = 0;
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmsubsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_msub<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const float result = ForceSingle(ppc_state.fpscr, product.value);
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fnmaddsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const float tmp = ForceSingle(ppc_state.fpscr, product.value);
++    const float result = std::isnan(tmp) ? tmp : -tmp;
++
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fnmsubsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_msub<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const float tmp = ForceSingle(ppc_state.fpscr, product.value);
++    const float result = std::isnan(tmp) ? tmp : -tmp;
++
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_faddx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const FPResult sum = NI_add(ppc_state, a.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || sum.HasNoInvalidExceptions())
++  {
++    const double result = ForceDouble(ppc_state.fpscr, sum.value);
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fsubx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const FPResult difference = NI_sub(ppc_state, a.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || difference.HasNoInvalidExceptions())
++  {
++    const double result = ForceDouble(ppc_state.fpscr, difference.value);
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmulx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product = NI_mul(ppc_state, a.PS0AsDouble(), c.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const double result = ForceDouble(ppc_state.fpscr, product.value);
++
++    ppc_state.ps[o.d].SetPS0(result);
++    ppc_state.fpscr.FI = 0;
++    ppc_state.fpscr.FR = 0;
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmaddx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_madd<false>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const double result = ForceDouble(ppc_state.fpscr, product.value);
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmsubx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_msub<false>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const double result = ForceDouble(ppc_state.fpscr, product.value);
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fnmaddx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_madd<false>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const double tmp = ForceDouble(ppc_state.fpscr, product.value);
++    const double result = std::isnan(tmp) ? tmp : -tmp;
++
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fnmsubx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const FPResult product =
++      NI_msub<false>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble());
++
++  if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
++  {
++    const double tmp = ForceDouble(ppc_state.fpscr, product.value);
++    const double result = std::isnan(tmp) ? tmp : -tmp;
++
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fmrx(PowerPCState& ppc_state, const FpOp& o)
++{
++  ppc_state.ps[o.d].SetPS0(ppc_state.ps[o.b].PS0AsU64());
++
++  // This is a binary instruction. Does not alter FPSCR
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fnegx(PowerPCState& ppc_state, const FpOp& o)
++{
++  ppc_state.ps[o.d].SetPS0(ppc_state.ps[o.b].PS0AsU64() ^ (UINT64_C(1) << 63));
++
++  // This is a binary instruction. Does not alter FPSCR
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fabsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  ppc_state.ps[o.d].SetPS0(fabs(ppc_state.ps[o.b].PS0AsDouble()));
++
++  // This is a binary instruction. Does not alter FPSCR
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fresx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const double b = ppc_state.ps[o.b].PS0AsDouble();
++
++  const auto compute_result = [&ppc_state, &o](double value) {
++    const double result = Common::ApproximateReciprocal(value);
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, float(result));
++  };
++
++  if (b == 0.0)
++  {
++    SetFPException(ppc_state, FPSCR_ZX);
++    ppc_state.fpscr.ClearFIFR();
++
++    if (ppc_state.fpscr.ZE == 0)
++      compute_result(b);
++  }
++  else if (Common::IsSNAN(b))
++  {
++    SetFPException(ppc_state, FPSCR_VXSNAN);
++    ppc_state.fpscr.ClearFIFR();
++
++    if (ppc_state.fpscr.VE == 0)
++      compute_result(b);
++  }
++  else
++  {
++    if (std::isnan(b) || std::isinf(b))
++      ppc_state.fpscr.ClearFIFR();
++
++    compute_result(b);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_frsqrtex(PowerPCState& ppc_state, const FpOp& o)
++{
++  const double b = ppc_state.ps[o.b].PS0AsDouble();
++
++  const auto compute_result = [&ppc_state, &o](double value) {
++    const double result = Common::ApproximateReciprocalSquareRoot(value);
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  };
++
++  if (b < 0.0)
++  {
++    SetFPException(ppc_state, FPSCR_VXSQRT);
++    ppc_state.fpscr.ClearFIFR();
++
++    if (ppc_state.fpscr.VE == 0)
++      compute_result(b);
++  }
++  else if (b == 0.0)
++  {
++    SetFPException(ppc_state, FPSCR_ZX);
++    ppc_state.fpscr.ClearFIFR();
++
++    if (ppc_state.fpscr.ZE == 0)
++      compute_result(b);
++  }
++  else if (Common::IsSNAN(b))
++  {
++    SetFPException(ppc_state, FPSCR_VXSNAN);
++    ppc_state.fpscr.ClearFIFR();
++
++    if (ppc_state.fpscr.VE == 0)
++      compute_result(b);
++  }
++  else
++  {
++    if (std::isnan(b) || std::isinf(b))
++      ppc_state.fpscr.ClearFIFR();
++
++    compute_result(b);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fdivsx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const FPResult quotient = NI_div(ppc_state, a.PS0AsDouble(), b.PS0AsDouble());
++  const bool not_divide_by_zero = ppc_state.fpscr.ZE == 0 || quotient.exception != FPSCR_ZX;
++  const bool not_invalid = ppc_state.fpscr.VE == 0 || quotient.HasNoInvalidExceptions();
++
++  if (not_divide_by_zero && not_invalid)
++  {
++    const float result = ForceSingle(ppc_state.fpscr, quotient.value);
++    ppc_state.ps[o.d].Fill(result);
++    NWFPRFSingle(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fdivx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const FPResult quotient = NI_div(ppc_state, a.PS0AsDouble(), b.PS0AsDouble());
++  const bool not_divide_by_zero = ppc_state.fpscr.ZE == 0 || quotient.exception != FPSCR_ZX;
++  const bool not_invalid = ppc_state.fpscr.VE == 0 || quotient.HasNoInvalidExceptions();
++
++  if (not_divide_by_zero && not_invalid)
++  {
++    const double result = ForceDouble(ppc_state.fpscr, quotient.value);
++    ppc_state.ps[o.d].SetPS0(result);
++    NWFPRFDouble(ppc_state, result);
++  }
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_fselx(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  ppc_state.ps[o.d].SetPS0((a.PS0AsDouble() >= -0.0) ? c.PS0AsDouble() : b.PS0AsDouble());
++
++  // This is a binary instruction. Does not alter FPSCR
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_add(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const float ps0 =
++      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 =
++      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_sub(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const float ps0 =
++      ForceSingle(ppc_state.fpscr, NI_sub(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 =
++      ForceSingle(ppc_state.fpscr, NI_sub(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_mul(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& c = ppc_state.ps[o.c];
++
++  const double c0 = Force25Bit(c.PS0AsDouble());
++  const double c1 = Force25Bit(c.PS1AsDouble());
++
++  const float ps0 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c0).value);
++  const float ps1 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c1).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_madd(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float ps0 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_msub(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float ps0 = ForceSingle(
++      ppc_state.fpscr,
++      NI_msub<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 = ForceSingle(
++      ppc_state.fpscr,
++      NI_msub<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_nmadd(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float tmp0 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float tmp1 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  const float ps0 = std::isnan(tmp0) ? tmp0 : -tmp0;
++  const float ps1 = std::isnan(tmp1) ? tmp1 : -tmp1;
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_nmsub(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float tmp0 = ForceSingle(
++      ppc_state.fpscr,
++      NI_msub<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float tmp1 = ForceSingle(
++      ppc_state.fpscr,
++      NI_msub<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  const float ps0 = std::isnan(tmp0) ? tmp0 : -tmp0;
++  const float ps1 = std::isnan(tmp1) ? tmp1 : -tmp1;
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_madds0(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float ps0 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS0AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_madds1(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float ps0 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS1AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 = ForceSingle(
++      ppc_state.fpscr,
++      NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_muls0(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& c = ppc_state.ps[o.c];
++
++  const double c0 = Force25Bit(c.PS0AsDouble());
++  const float ps0 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c0).value);
++  const float ps1 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c0).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_muls1(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& c = ppc_state.ps[o.c];
++
++  const double c1 = Force25Bit(c.PS1AsDouble());
++  const float ps0 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c1).value);
++  const float ps1 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c1).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_sum0(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float ps0 =
++      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS1AsDouble()).value);
++  const float ps1 = ForceSingle(ppc_state.fpscr, c.PS1AsDouble());
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_sum1(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  const float ps0 = ForceSingle(ppc_state.fpscr, c.PS0AsDouble());
++  const float ps1 =
++      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps1);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_mr(PowerPCState& ppc_state, const FpOp& o)
++{
++  ppc_state.ps[o.d] = ppc_state.ps[o.b];
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_neg(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(b.PS0AsU64() ^ (UINT64_C(1) << 63),
++                                b.PS1AsU64() ^ (UINT64_C(1) << 63));
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_abs(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(b.PS0AsU64() & ~(UINT64_C(1) << 63),
++                                b.PS1AsU64() & ~(UINT64_C(1) << 63));
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_nabs(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(b.PS0AsU64() | (UINT64_C(1) << 63),
++                                b.PS1AsU64() | (UINT64_C(1) << 63));
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_merge00(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(a.PS0AsDouble(), b.PS0AsDouble());
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_merge01(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(a.PS0AsDouble(), b.PS1AsDouble());
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_merge10(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(a.PS1AsDouble(), b.PS0AsDouble());
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_merge11(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  ppc_state.ps[o.d].SetBoth(a.PS1AsDouble(), b.PS1AsDouble());
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_res(PowerPCState& ppc_state, const FpOp& o)
++{
++  // this code is based on the real hardware tests
++  const double a = ppc_state.ps[o.b].PS0AsDouble();
++  const double b = ppc_state.ps[o.b].PS1AsDouble();
++
++  if (a == 0.0 || b == 0.0)
++  {
++    SetFPException(ppc_state, FPSCR_ZX);
++    ppc_state.fpscr.ClearFIFR();
++  }
++
++  if (std::isnan(a) || std::isinf(a) || std::isnan(b) || std::isinf(b))
++    ppc_state.fpscr.ClearFIFR();
++
++  if (Common::IsSNAN(a) || Common::IsSNAN(b))
++    SetFPException(ppc_state, FPSCR_VXSNAN);
++
++  const double ps0 = Common::ApproximateReciprocal(a);
++  const double ps1 = Common::ApproximateReciprocal(b);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, float(ps0));
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_rsqrte(PowerPCState& ppc_state, const FpOp& o)
++{
++  const double ps0 = ppc_state.ps[o.b].PS0AsDouble();
++  const double ps1 = ppc_state.ps[o.b].PS1AsDouble();
++
++  if (ps0 == 0.0 || ps1 == 0.0)
++  {
++    SetFPException(ppc_state, FPSCR_ZX);
++    ppc_state.fpscr.ClearFIFR();
++  }
++
++  if (ps0 < 0.0 || ps1 < 0.0)
++  {
++    SetFPException(ppc_state, FPSCR_VXSQRT);
++    ppc_state.fpscr.ClearFIFR();
++  }
++
++  if (std::isnan(ps0) || std::isinf(ps0) || std::isnan(ps1) || std::isinf(ps1))
++    ppc_state.fpscr.ClearFIFR();
++
++  if (Common::IsSNAN(ps0) || Common::IsSNAN(ps1))
++    SetFPException(ppc_state, FPSCR_VXSNAN);
++
++  const float dst_ps0 = ForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps0));
++  const float dst_ps1 = ForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps1));
++
++  ppc_state.ps[o.d].SetBoth(dst_ps0, dst_ps1);
++  NWFPRFSingle(ppc_state, dst_ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_div(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++
++  const float ps0 =
++      ForceSingle(ppc_state.fpscr, NI_div(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
++  const float ps1 =
++      ForceSingle(ppc_state.fpscr, NI_div(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
++
++  ppc_state.ps[o.d].SetBoth(ps0, ps1);
++  NWFPRFSingle(ppc_state, ps0);
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++s32 NWFp_ps_sel(PowerPCState& ppc_state, const FpOp& o)
++{
++  const auto& a = ppc_state.ps[o.a];
++  const auto& b = ppc_state.ps[o.b];
++  const auto& c = ppc_state.ps[o.c];
++
++  ppc_state.ps[o.d].SetBoth(a.PS0AsDouble() >= -0.0 ? c.PS0AsDouble() : b.PS0AsDouble(),
++                                a.PS1AsDouble() >= -0.0 ? c.PS1AsDouble() : b.PS1AsDouble());
++
++  if (false)
++    ppc_state.UpdateCR1();
++  return kSlot + sizeof(o);
++}
++
++#define NW_FP_OPS(X) \
++  X(faddsx) \
++  X(fsubsx) \
++  X(fmulsx) \
++  X(fmaddsx) \
++  X(fmsubsx) \
++  X(fnmaddsx) \
++  X(fnmsubsx) \
++  X(faddx) \
++  X(fsubx) \
++  X(fmulx) \
++  X(fmaddx) \
++  X(fmsubx) \
++  X(fnmaddx) \
++  X(fnmsubx) \
++  X(fmrx) \
++  X(fnegx) \
++  X(fabsx) \
++  X(fresx) \
++  X(frsqrtex) \
++  X(fdivsx) \
++  X(fdivx) \
++  X(fselx) \
++  X(ps_add) \
++  X(ps_sub) \
++  X(ps_mul) \
++  X(ps_madd) \
++  X(ps_msub) \
++  X(ps_nmadd) \
++  X(ps_nmsub) \
++  X(ps_madds0) \
++  X(ps_madds1) \
++  X(ps_muls0) \
++  X(ps_muls1) \
++  X(ps_sum0) \
++  X(ps_sum1) \
++  X(ps_mr) \
++  X(ps_neg) \
++  X(ps_abs) \
++  X(ps_nabs) \
++  X(ps_merge00) \
++  X(ps_merge01) \
++  X(ps_merge10) \
++  X(ps_merge11) \
++  X(ps_res) \
++  X(ps_rsqrte) \
++  X(ps_div) \
++  X(ps_sel)
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index f4450f9eb4..4531bcf300 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -405,6 +405,10 @@ s32 Direct(PowerPCState& ps, const DirectOps& o)
+ 
+ bool CachedInterpreter::NWWriteSpecialized(const PPCAnalyst::CodeOp& op)
+ {
++#if NW_CI_FP
++  if (NWWriteFP(op))
++    return true;
++#endif
+ #if NW_CI_SPECIALIZED
+   if (NWWriteHot(op))
+     return true;
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index 6dbf1f2f0a..d6517443b6 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -50,3 +50,7 @@
+ #ifndef NW_CI_IDLE_EXT_DEFAULT
+ #define NW_CI_IDLE_EXT_DEFAULT 1
+ #endif
++
++#ifndef NW_CI_FP
++#define NW_CI_FP 1
++#endif

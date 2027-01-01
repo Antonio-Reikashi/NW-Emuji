@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+option(NWVITA_OPT_BATCH_TEXTURE_DESCRIPTORS "Batch vertex/fragment texture descriptor writes into one Vulkan call" OFF)
+
+function(nwvita_configure_render_work_optimizations official_root)
+  if(NOT TARGET renderer)
+    message(FATAL_ERROR "RenderWork.cmake must be invoked after the official renderer target exists")
+  endif()
+  if(NWVITA_OPT_BATCH_TEXTURE_DESCRIPTORS)
+    file(READ "${official_root}/vita3k/renderer/src/vulkan/scene.cpp" _nwvita_scene_source)
+    string(FIND "${_nwvita_scene_source}" "#if NWVITA_OPT_BATCH_TEXTURE_DESCRIPTORS" _nwvita_batch_guard)
+    if(_nwvita_batch_guard EQUAL -1)
+      message(FATAL_ERROR "NWVITA_OPT_BATCH_TEXTURE_DESCRIPTORS requires RenderWork/Patches/Optional/0001-batch-texture-descriptor-writes.patch on the prepared source")
+    endif()
+    target_compile_definitions(renderer PRIVATE NWVITA_OPT_BATCH_TEXTURE_DESCRIPTORS=1)
+  endif()
+endfunction()

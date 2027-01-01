@@ -1,0 +1,441 @@
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -167,6 +167,9 @@
+ #ifndef OPENVITA_CPU_OPT_DIRECT_LIFT
+ #define OPENVITA_CPU_OPT_DIRECT_LIFT OPENVITA_CPU_OPT_DIRECT_NEON25
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_INT
++#define OPENVITA_CPU_OPT_DIRECT_INT OPENVITA_CPU_OPT_DIRECT_LIFT
++#endif
+ #ifndef OPENVITA_CPU_OPT_NK_FASTSIG
+ #define OPENVITA_CPU_OPT_NK_FASTSIG 0
+ #endif
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -191,6 +191,9 @@ struct DirectBuilder {
+     bool asimd(const std::string& f,const std::vector<uint32_t>& a);
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+     bool lift(const std::string& f,const std::vector<uint32_t>& a);
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_INT
++    bool integer(const std::string& f,const std::vector<uint32_t>& a);
+ #endif
+     static unsigned logical(const std::string& op) {
+         if(op=="AND")return TH_D_AND_I;if(op=="ORR")return TH_D_ORR_I;if(op=="EOR")return TH_D_EOR_I;if(op=="BIC")return TH_D_BIC_I;
+@@ -570,6 +573,137 @@ bool DirectBuilder::thumb32(const std::string& f,const std::vector<uint32_t>& a)
+     return false;
+ }
+ 
++#if OPENVITA_CPU_OPT_DIRECT_INT
++bool DirectBuilder::integer(const std::string& f,const std::vector<uint32_t>& a) {
++    const auto vreg=[](unsigned V,unsigned D)->unsigned{return 2*((D<<4)|V);};
++    const auto put=[&](unsigned op,bool U,unsigned sz,bool Q,unsigned d,unsigned n,unsigned m,unsigned x=0,unsigned extra=0) {
++        const unsigned index=op*16+(Q?8u:0u)+(U?4u:0u)+sz;
++        if(sz>3||!vi::functions[index]||(Q&&((d|n|m)&2)))return false;
++        emit(TH_D_INT_V,d,n,m,x,index|(extra<<16));ext(d,Q?4:2);return true;
++    };
++    const auto size_of=[](unsigned imm6){return unsigned(31-std::countl_zero(imm6>>3));};
++    if(f=="thumb32_SSAT"||f=="thumb32_USAT") {
++        const unsigned s=a[0],n=a[1],i=(a[2]<<2)|a[4],d=a[3],w=a[5];
++        if(n==15||d==15||(s&&!i))return false;
++        const bool u=f=="thumb32_USAT";
++        emit(u?(s?TH_D_USAT_A:TH_D_USAT_L):(s?TH_D_SSAT_A:TH_D_SSAT_L),d,n,0,w,i);return true;
++    }
++    if(f.starts_with("thumb32_")) {
++        const auto scalar=[&](unsigned op,unsigned n,unsigned d,unsigned m,unsigned x=0,unsigned extra=0) {
++            if(n==15||d==15||m==15||x==15)return false;
++            emit(TH_D_INT_S,d,n,m,x,(op<<16)|extra);return true;
++        };
++        if(f=="thumb32_SMULXY")return scalar(vi::SMULXY,a[0],a[1],a[4],0,(a[2]<<1)|a[3]);
++        if(f=="thumb32_SMLAXY")return scalar(vi::SMLAXY,a[0],a[2],a[5],a[1],(a[3]<<1)|a[4]);
++        if(f=="thumb32_SMULWY")return scalar(vi::SMULWY,a[0],a[1],a[3],0,a[2]);
++        if(f=="thumb32_SMLAWY")return scalar(vi::SMLAWY,a[0],a[2],a[4],a[1],a[3]);
++        if(f=="thumb32_SMMUL")return scalar(a[2]?vi::SMMULR:vi::SMMUL,a[0],a[1],a[3]);
++        if(f=="thumb32_QADD"||f=="thumb32_QSUB")return scalar(f=="thumb32_QADD"?vi::SQADD:vi::SQSUB,a[0],a[1],a[2]);
++        if(f=="thumb32_UQADD8"||f=="thumb32_UQSUB8")return scalar(f=="thumb32_UQADD8"?vi::UQADD8:vi::UQSUB8,a[0],a[1],a[2]);
++        if(f=="thumb32_PKH")return scalar(a[4]?vi::PKHTB:vi::PKHBT,a[0],a[2],a[5],0,(a[1]<<2)|a[3]);
++        return false;
++    }
++    if(f=="vfp_VMOV_u32_f64"||f=="vfp_VMOV_f64_u32") {
++        if(a[0]==15||a[2]==15)return false;
++        const unsigned r=vreg(a[1],a[3]);
++        if(f=="vfp_VMOV_u32_f64"){emit(TH_D_VMOV_SR,r,a[2]);ext(r,1);}else emit(TH_D_VMOV_RS,a[2],r);
++        return true;
++    }
++    if(!f.starts_with("asimd_"))return false;
++    if(f=="asimd_VCGE_reg_float") {
++        const unsigned Q=a[5];
++        if(a[1]||(Q&&((a[2]|a[3]|a[7])&1u)))return false;
++        const unsigned d=vreg(a[3],a[0]);
++        emit(TH_D_VCGEF,d,vreg(a[2],a[4]),vreg(a[7],a[6]),Q?4:2);ext(d,Q?4:2);return true;
++    }
++    static constexpr struct { const char* name; unsigned op; } same[]={{"asimd_VHADD",vi::HADD},{"asimd_VRHADD",vi::RHADD},{"asimd_VQADD",vi::QADD},{"asimd_VQSUB",vi::QSUB},
++        {"asimd_VCGT_reg",vi::CGT},{"asimd_VCGE_reg",vi::CGE},{"asimd_VABD",vi::ABD},{"asimd_VABA",vi::ABA}};
++    for(const auto& s:same)if(f==s.name)return put(s.op,a[0],a[2],a[6],vreg(a[4],a[1]),vreg(a[3],a[5]),vreg(a[8],a[7]));
++    if(f=="asimd_VMLA")return put(a[0]?vi::MLS:vi::MLA,true,a[2],a[6],vreg(a[4],a[1]),vreg(a[3],a[5]),vreg(a[8],a[7]));
++    if(f=="asimd_VMUL")return !a[0]&&put(vi::MUL,true,a[2],a[6],vreg(a[4],a[1]),vreg(a[3],a[5]),vreg(a[8],a[7]));
++    if(f=="asimd_VMAX")return put(a[8]?vi::MIN:vi::MAX,a[0],a[2],a[6],vreg(a[4],a[1]),vreg(a[3],a[5]),vreg(a[9],a[7]));
++    if(f=="asimd_VADD_int"||f=="asimd_VSUB_int"||f=="asimd_VTST"||f=="asimd_VQDMULH") {
++        const unsigned op=f=="asimd_VADD_int"?vi::ADD:f=="asimd_VSUB_int"?vi::SUB:f=="asimd_VTST"?vi::TST:vi::QDMULH;
++        return put(op,op!=vi::QDMULH,a[1],a[5],vreg(a[3],a[0]),vreg(a[2],a[4]),vreg(a[7],a[6]));
++    }
++    const auto wide=[&](unsigned op,bool U,unsigned sz,unsigned Vd,unsigned Dd,unsigned n,unsigned m,unsigned extra=0) {
++        if(sz>2||(Vd&1)||!vi::functions[op*16+8+(U?4u:0u)+sz])return false;
++        const unsigned d=vreg(Vd,Dd);emit(TH_D_INT_V,d,n,m,0,(op*16+8+(U?4u:0u)+sz)|(extra<<16));ext(d,4);return true;
++    };
++    if(f=="asimd_VMULL")return !a[5]&&wide(vi::MULL,a[0],a[2],a[4],a[1],vreg(a[3],a[6]),vreg(a[8],a[7]));
++    if(f=="asimd_VMLAL")return wide(a[5]?vi::MLSL:vi::MLAL,a[0],a[2],a[4],a[1],vreg(a[3],a[6]),vreg(a[8],a[7]));
++    if(f=="asimd_VABDL"||f=="asimd_VABAL")return wide(f=="asimd_VABDL"?vi::ABDL:vi::ABAL,a[0],a[2],a[4],a[1],vreg(a[3],a[5]),vreg(a[7],a[6]));
++    if(f=="asimd_VADDL"||f=="asimd_VSUBL") {
++        if(a[5]&&(a[3]&1))return false;
++        const bool sub=f=="asimd_VSUBL";
++        return wide(a[5]?(sub?vi::SUBW:vi::ADDW):(sub?vi::SUBL:vi::ADDL),a[0],a[2],a[4],a[1],vreg(a[3],a[6]),vreg(a[8],a[7]));
++    }
++    const auto lane=[&](unsigned sz,unsigned M,unsigned Vm,unsigned& reg,unsigned& index) {
++        if(sz==1){reg=2*(Vm&7);index=(M<<1)|(Vm>>3);}else{reg=2*Vm;index=M;}
++        return sz==1||sz==2;
++    };
++    unsigned reg=0,index=0;
++    if(f=="asimd_VMULL_scalar")return lane(a[2],a[6],a[7],reg,index)&&wide(vi::MULLS,a[0],a[2],a[4],a[1],vreg(a[3],a[5]),reg,index);
++    if(f=="asimd_VMLAL_scalar")return lane(a[2],a[7],a[8],reg,index)&&wide(a[5]?vi::MLSLS:vi::MLALS,a[0],a[2],a[4],a[1],vreg(a[3],a[6]),reg,index);
++    const auto by_lane=[&](unsigned op,bool U,unsigned Q,unsigned Dd,unsigned sz,unsigned Vn,unsigned Vd,unsigned N) {
++        if(Q&&((Vn|Vd)&1))return false;
++        const unsigned at=op*16+(Q?8u:0u)+(U?4u:0u)+sz,d=vreg(Vd,Dd);
++        if(!vi::functions[at])return false;
++        emit(TH_D_INT_V,d,vreg(Vn,N),reg,0,at|(index<<16));ext(d,Q?4:2);return true;
++    };
++    if(f=="asimd_VMUL_scalar")return !a[5]&&lane(a[2],a[7],a[8],reg,index)&&by_lane(vi::MULS,true,a[0],a[1],a[2],a[3],a[4],a[6]);
++    if(f=="asimd_VMLA_scalar")return !a[6]&&lane(a[2],a[8],a[9],reg,index)&&by_lane(a[5]?vi::MLSS:vi::MLAS,true,a[0],a[1],a[2],a[3],a[4],a[7]);
++    if(f=="asimd_VQDMULH_scalar"||f=="asimd_VQRDMULH_scalar")
++        return lane(a[2],a[6],a[7],reg,index)&&by_lane(f=="asimd_VQDMULH_scalar"?vi::QDMULHS:vi::QRDMULHS,false,a[0],a[1],a[2],a[3],a[4],a[5]);
++    static constexpr struct { const char* name; unsigned op; } right[]={{"asimd_SHR",vi::SHR},{"asimd_SRA",vi::SRA},{"asimd_VRSHR",vi::RSHR},{"asimd_VRSRA",vi::RSRA}};
++    for(const auto& s:right)if(f==s.name) {
++        if(!a[4]&&(a[2]>>3)==0)return false;
++        const unsigned sz=a[4]?3:size_of(a[2]),bits=8u<<sz,d=vreg(a[3],a[1]),m=vreg(a[7],a[6]);
++        return put(s.op,a[0],sz,a[5],d,m,m,0,a[4]?64-a[2]:2*bits-a[2]);
++    }
++    if(f=="asimd_VSHL") {
++        if(!a[3]&&(a[1]>>3)==0)return false;
++        const unsigned sz=a[3]?3:size_of(a[1]),d=vreg(a[2],a[0]),m=vreg(a[6],a[5]);
++        return put(vi::SHL,true,sz,a[4],d,m,m,0,a[3]?a[1]:a[1]-(8u<<sz));
++    }
++    static constexpr struct { const char* name; unsigned op; bool sign; } shrink[]={{"asimd_VSHRN",vi::SHRN,false},{"asimd_VRSHRN",vi::RSHRN,false},
++        {"asimd_VQSHRUN",vi::QSHRUN,false},{"asimd_VQRSHRUN",vi::QRSHRUN,false},{"asimd_VQSHRN",vi::QSHRN,true},{"asimd_VQRSHRN",vi::QRSHRN,true}};
++    for(const auto& s:shrink)if(f==s.name) {
++        const size_t o=s.sign?1:0;const unsigned imm6=a[1+o],Vm=a[4+o];
++        if((imm6>>3)==0||(Vm&1))return false;
++        const unsigned sz=size_of(imm6);if(sz>2)return false;
++        const bool U=s.sign?a[0]!=0:(s.op==vi::SHRN||s.op==vi::RSHRN);
++        return put(s.op,U,sz,false,vreg(a[2+o],a[o]),0,vreg(Vm,a[3+o]),0,(16u<<sz)-imm6);
++    }
++    if(f=="asimd_VSHLL") {
++        if((a[2]>>3)==0)return false;
++        const unsigned sz=size_of(a[2]);
++        return wide(vi::SHLL,a[0],sz,a[3],a[1],0,vreg(a[5],a[4]),a[2]-(8u<<sz));
++    }
++    if(f=="asimd_VQMOVN"||f=="asimd_VQMOVUN") {
++        const bool un=f=="asimd_VQMOVUN";const size_t o=un?0:1;
++        if(a[1]>2||(a[4+o]&1))return false;
++        return put(un?vi::QSHRUN:vi::QSHRN,!un&&a[3],a[1],false,vreg(a[2],a[0]),0,vreg(a[4+o],a[3+o]));
++    }
++    if(f=="asimd_VABS") {
++        const unsigned d=vreg(a[2],a[0]),m=vreg(a[6],a[5]);
++        if(a[3])return a[1]==2&&put(vi::ABSF,true,2,a[4],d,m,m);
++        return put(vi::ABS,false,a[1],a[4],d,m,m);
++    }
++    if(f=="asimd_VZIP"||f=="asimd_VUZP") {
++        const unsigned d=vreg(a[2],a[0]),m=vreg(a[5],a[4]);
++        if(d==m||!put(f=="asimd_VZIP"?vi::ZIP:vi::UZP,true,a[1],a[3],d,m,m))return false;
++        ext(m,a[3]?4:2);return true;
++    }
++    if(f=="asimd_VTBL"||f=="asimd_VTBX") {
++        const unsigned n=(a[4]<<4)|a[1],length=a[3]+1;
++        if(n+length>32)return false;
++        return put(f=="asimd_VTBL"?vi::TBL:vi::TBX,true,0,false,vreg(a[2],a[0]),2*n,vreg(a[6],a[5]),length);
++    }
++    return false;
++}
++#endif
++
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+ bool DirectBuilder::lift(const std::string& f,const std::vector<uint32_t>& a) {
+     const auto vreg=[](unsigned V,unsigned D)->unsigned{return 2*((D<<4)|V);};
+@@ -1089,6 +1223,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+         if(!ok){b.ops.resize(before);ok=b.lift(e->fn,args);}
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_INT
++        if(!ok){b.ops.resize(before);ok=b.integer(e->fn,args);}
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+         if(ok){if(!b.mark(index)){reject("restart-map");return;}continue;}
+ #else
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -1132,6 +1132,9 @@
+     D_FCMP25(VCEQZF,0,a_==b_,r_.nzcv==0x60000000u,vceqq_f32(a_,b_))
+     D_FCMP25(VCEQF,1,a_==b_,r_.nzcv==0x60000000u,vceqq_f32(a_,b_))
+     D_FCMP25(VCGTF,1,a_>b_,r_.nzcv==0x20000000u,vcgtq_f32(a_,b_))
++#if OPENVITA_CPU_OPT_DIRECT_INT
++    D_FCMP25(VCGEF,1,a_>=b_,(r_.nzcv==0x20000000u||r_.nzcv==0x60000000u),vcgeq_f32(a_,b_))
++#endif
+ #undef D_FCMP25
+ #undef D_FCMP25V
+ #ifdef D_F25BAD4
+@@ -1430,6 +1433,17 @@
+     }
+     L_D_MRC:DR[dop->d]=state.cp15[dop->imm];DN();
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_INT
++#define D_SAT(OP,VALUE,LOW) L_D_##OP:{const uint32_t s_=DR[dop->n];const int32_t v_=int32_t(VALUE),h_=int32_t((1u<<dop->x)-1u),l_=LOW; \
++        const int32_t r_=v_>h_?h_:v_<l_?l_:v_;DR[dop->d]=uint32_t(r_);DCP|=uint32_t(r_!=v_)<<27;DN();}
++    D_SAT(SSAT_A,int32_t(s_)>>dop->imm,~h_)
++    D_SAT(SSAT_L,s_<<dop->imm,~h_)
++    D_SAT(USAT_A,int32_t(s_)>>dop->imm,0)
++    D_SAT(USAT_L,s_<<dop->imm,0)
++#undef D_SAT
++    L_D_INT_V:vi::functions[dop->imm&0xffffu](&DE[0],*dop,state.fpscr);DN();
++    L_D_INT_S:vi::scalars[dop->imm>>16](&DR[0],*dop,DCP);DN();
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_FUSED
+ #include "direct_arm_fused_exec.inc"
+ #endif
+--- /dev/null
++++ b/src/direct_arm_int.inc
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#if OPENVITA_CPU_OPT_DIRECT_INT
++namespace {
++namespace vi {
++template<class T> struct Q_ { typedef T type __attribute__((vector_size(16))); };
++template<class T> struct D_ { typedef T type __attribute__((vector_size(8))); };
++template<class T> using Q=typename Q_<T>::type;
++template<class T> using D=typename D_<T>::type;
++template<class T> using U=std::make_unsigned_t<T>;
++template<class T> struct W_;
++template<> struct W_<int8_t>{using t=int16_t;};template<> struct W_<uint8_t>{using t=uint16_t;};
++template<> struct W_<int16_t>{using t=int32_t;};template<> struct W_<uint16_t>{using t=uint32_t;};
++template<> struct W_<int32_t>{using t=int64_t;};template<> struct W_<uint32_t>{using t=uint64_t;};
++template<class T> using W=typename W_<T>::t;
++
++enum Op : unsigned {
++    QADD,QSUB,ADD,SUB,MUL,MLA,MLS,MAX,MIN,ABD,ABA,CGT,CGE,TST,HADD,RHADD,
++    SHR,SRA,RSHR,RSRA,SHL,ABS,ABSF,ZIP,UZP,MULL,MLAL,MLSL,ADDL,SUBL,ADDW,SUBW,ABDL,ABAL,
++    MULLS,MLALS,MLSLS,SHLL,SHRN,RSHRN,QSHRN,QRSHRN,QSHRUN,QRSHRUN,QDMULH,QDMULHS,QRDMULHS,MULS,MLAS,MLSS,TBL,TBX,COUNT
++};
++using Fn=void(*)(uint32_t*,const DirectOp&,uint32_t&);
++constexpr uint32_t QC=1u<<27;
++
++template<class T> inline Q<T> rq(const uint32_t* e,unsigned i){Q<T> v;std::memcpy(&v,e+i,16);return v;}
++template<class T> inline D<T> rd(const uint32_t* e,unsigned i){D<T> v;std::memcpy(&v,e+i,8);return v;}
++template<class T,bool F> inline Q<T> rv(const uint32_t* e,unsigned i){Q<T> v{};std::memcpy(&v,e+i,F?16:8);return v;}
++template<bool F,class V> inline void wv(uint32_t* e,unsigned i,const V& v){std::memcpy(e+i,&v,F?16:8);}
++template<class V> inline bool any(const V& v){uint64_t a[2]{};std::memcpy(a,&v,sizeof v);return (a[0]|a[1])!=0;}
++template<class T> inline Q<T> sr(Q<T> v,unsigned s){constexpr unsigned b=sizeof(T)*8;
++    if constexpr(std::is_signed_v<T>)return v>>T(s<b?s:b-1);else return s<b?Q<T>(v>>T(s)):Q<T>{};}
++template<class T> inline Q<T> rsr(Q<T> v,unsigned s){return Q<T>(Q<U<T>>(sr<T>(v,s))+Q<U<T>>((v>>T(s-1))&T(1)));}
++template<class T> inline T element(const uint32_t* e,const DirectOp& o){T v;std::memcpy(&v,reinterpret_cast<const uint8_t*>(e+o.m)+(o.imm>>16)*sizeof(T),sizeof v);return v;}
++
++template<unsigned OP,class T,bool F> void three(uint32_t* e,const DirectOp& o,uint32_t& fpscr) {
++    using V=Q<T>;using X=Q<U<T>>;
++    const V a=rv<T,F>(e,o.n),b=rv<T,F>(e,o.m);V r;
++    if constexpr(OP==QADD){r=__builtin_elementwise_add_sat(a,b);if(any(X(r)^(X(a)+X(b))))fpscr|=QC;}
++    else if constexpr(OP==QSUB){r=__builtin_elementwise_sub_sat(a,b);if(any(X(r)^(X(a)-X(b))))fpscr|=QC;}
++    else if constexpr(OP==ADD)r=V(X(a)+X(b));
++    else if constexpr(OP==SUB)r=V(X(a)-X(b));
++    else if constexpr(OP==MUL)r=V(X(a)*X(b));
++    else if constexpr(OP==MLA)r=V(X(rv<T,F>(e,o.d))+X(a)*X(b));
++    else if constexpr(OP==MLS)r=V(X(rv<T,F>(e,o.d))-X(a)*X(b));
++    else if constexpr(OP==MULS)r=V(X(a)*(X{}+U<T>(element<T>(e,o))));
++    else if constexpr(OP==MLAS)r=V(X(rv<T,F>(e,o.d))+X(a)*(X{}+U<T>(element<T>(e,o))));
++    else if constexpr(OP==MLSS)r=V(X(rv<T,F>(e,o.d))-X(a)*(X{}+U<T>(element<T>(e,o))));
++    else if constexpr(OP==MAX)r=__builtin_elementwise_max(a,b);
++    else if constexpr(OP==MIN)r=__builtin_elementwise_min(a,b);
++    else if constexpr(OP==ABD)r=V(X(__builtin_elementwise_max(a,b))-X(__builtin_elementwise_min(a,b)));
++    else if constexpr(OP==ABA)r=V(X(rv<T,F>(e,o.d))+(X(__builtin_elementwise_max(a,b))-X(__builtin_elementwise_min(a,b))));
++    else if constexpr(OP==CGT)r=V(a>b);
++    else if constexpr(OP==CGE)r=V(a>=b);
++    else if constexpr(OP==TST)r=V((a&b)!=V{});
++    else if constexpr(OP==HADD)r=V(X(a&b)+X((a^b)>>T(1)));
++    else r=V(X(a|b)-X((a^b)>>T(1)));
++    wv<F>(e,o.d,r);
++}
++template<unsigned OP,class T,bool F> void shift(uint32_t* e,const DirectOp& o,uint32_t&) {
++    using X=Q<U<T>>;const unsigned s=o.imm>>16;const Q<T> b=rv<T,F>(e,o.m);Q<T> r;
++    if constexpr(OP==SHR)r=sr<T>(b,s);
++    else if constexpr(OP==SRA)r=Q<T>(X(rv<T,F>(e,o.d))+X(sr<T>(b,s)));
++    else if constexpr(OP==RSHR)r=rsr<T>(b,s);
++    else if constexpr(OP==RSRA)r=Q<T>(X(rv<T,F>(e,o.d))+X(rsr<T>(b,s)));
++    else if constexpr(OP==SHL)r=Q<T>(X(b)<<U<T>(s));
++    else if constexpr(OP==ABSF)r=Q<T>(X(b)&U<T>(0x7fffffffu));
++    else r=Q<T>(X(b^sr<T>(b,sizeof(T)*8-1))-X(sr<T>(b,sizeof(T)*8-1)));
++    wv<F>(e,o.d,r);
++}
++template<unsigned OP,class T,bool F> void permute(uint32_t* e,const DirectOp& o,uint32_t&) {
++    constexpr unsigned n=(F?16:8)/sizeof(T);T a[n],b[n],x[n],y[n];std::memcpy(a,e+o.d,sizeof a);std::memcpy(b,e+o.m,sizeof b);
++    if constexpr(OP==ZIP)for(unsigned i=0;i<n/2;i++){x[2*i]=a[i];x[2*i+1]=b[i];y[2*i]=a[n/2+i];y[2*i+1]=b[n/2+i];}
++    else for(unsigned i=0;i<n/2;i++){x[i]=a[2*i];x[n/2+i]=b[2*i];y[i]=a[2*i+1];y[n/2+i]=b[2*i+1];}
++    std::memcpy(e+o.d,x,sizeof x);std::memcpy(e+o.m,y,sizeof y);
++}
++template<unsigned OP,class T> void wide(uint32_t* e,const DirectOp& o,uint32_t&) {
++    using V=Q<W<T>>;using X=Q<U<W<T>>>;V r;
++    const auto w=[](D<T> v){return __builtin_convertvector(v,V);};
++    if constexpr(OP==SHLL)r=V(X(w(rd<T>(e,o.m)))<<U<W<T>>(o.imm>>16));
++    else if constexpr(OP==ADDW)r=V(X(rq<W<T>>(e,o.n))+X(w(rd<T>(e,o.m))));
++    else if constexpr(OP==SUBW)r=V(X(rq<W<T>>(e,o.n))-X(w(rd<T>(e,o.m))));
++    else {
++        const V a=w(rd<T>(e,o.n));V b;
++        if constexpr(OP==MULLS||OP==MLALS||OP==MLSLS)b=V{}+W<T>(element<T>(e,o));else b=w(rd<T>(e,o.m));
++        if constexpr(OP==MULL||OP==MULLS)r=a*b;
++        else if constexpr(OP==MLAL||OP==MLALS)r=V(X(rq<W<T>>(e,o.d))+X(a*b));
++        else if constexpr(OP==MLSL||OP==MLSLS)r=V(X(rq<W<T>>(e,o.d))-X(a*b));
++        else if constexpr(OP==ADDL)r=a+b;
++        else if constexpr(OP==SUBL)r=V(X(a)-X(b));
++        else {const V q=__builtin_elementwise_max(a,b)-__builtin_elementwise_min(a,b);
++            if constexpr(OP==ABDL)r=q;else r=V(X(rq<W<T>>(e,o.d))+X(q));}
++    }
++    wv<true>(e,o.d,r);
++}
++template<unsigned OP,class T> void narrow(uint32_t* e,const DirectOp& o,uint32_t& fpscr) {
++    using S=W<T>;using R=std::conditional_t<OP==QSHRUN||OP==QRSHRUN,U<T>,T>;
++    const unsigned s=o.imm>>16;Q<S> v=rq<S>(e,o.m);
++    if constexpr(OP==RSHRN||OP==QRSHRN||OP==QRSHRUN)v=rsr<S>(v,s);else if(s)v=sr<S>(v,s);
++    if constexpr(OP!=SHRN&&OP!=RSHRN){
++        const Q<S> lo=Q<S>{}+S(std::numeric_limits<R>::min()),hi=Q<S>{}+S(std::numeric_limits<R>::max());
++        const Q<S> c=__builtin_elementwise_min(__builtin_elementwise_max(v,lo),hi);
++        if(any(c^v))fpscr|=QC;
++        v=c;
++    }
++    wv<false>(e,o.d,__builtin_convertvector(v,D<R>));
++}
++template<unsigned OP,class T,bool F> void high(uint32_t* e,const DirectOp& o,uint32_t& fpscr) {
++    constexpr unsigned n=(F?16:8)/sizeof(T),bits=sizeof(T)*8;T a[n],b[n],r[n];std::memcpy(a,e+o.n,sizeof a);
++    if constexpr(OP==QDMULH)std::memcpy(b,e+o.m,sizeof b);else{const T k=element<T>(e,o);for(T& v:b)v=k;}
++    bool q=false;
++    for(unsigned i=0;i<n;i++){
++        const bool m=a[i]==std::numeric_limits<T>::min()&&b[i]==a[i];
++        const int64_t p=int64_t(a[i])*b[i];
++        const int64_t h=OP==QRDMULHS?(p+(int64_t(1)<<(bits-2)))>>(bits-1):p>>(bits-1);
++        r[i]=m?std::numeric_limits<T>::max():T(h);q|=m;
++    }
++    if(q)fpscr|=QC;
++    std::memcpy(e+o.d,r,sizeof r);
++}
++template<unsigned OP> void table(uint32_t* e,const DirectOp& o,uint32_t&) {
++    const unsigned len=8*o.x;uint8_t t[32],i[8],r[8];std::memcpy(t,e+o.n,len);std::memcpy(i,e+o.m,8);std::memcpy(r,e+o.d,8);
++    for(unsigned k=0;k<8;k++)r[k]=i[k]<len?t[i[k]]:OP==TBL?uint8_t(0):r[k];
++    std::memcpy(e+o.d,r,8);
++}
++
++template<unsigned OP,bool F,class T> constexpr Fn pick() {
++    constexpr unsigned z=sizeof(T);
++    if constexpr(OP==ADD||OP==SUB)return three<OP,T,F>;
++    else if constexpr(OP<=RHADD){if constexpr(z<8)return three<OP,T,F>;else return nullptr;}
++    else if constexpr(OP==MULS||OP==MLAS||OP==MLSS){if constexpr(z==2||z==4)return three<OP,T,F>;else return nullptr;}
++    else if constexpr(OP>=SHR&&OP<=SHL)return shift<OP,T,F>;
++    else if constexpr(OP==ABS){if constexpr(z<8&&std::is_signed_v<T>)return shift<OP,T,F>;else return nullptr;}
++    else if constexpr(OP==ABSF){if constexpr(z==4)return shift<OP,T,F>;else return nullptr;}
++    else if constexpr(OP==ZIP||OP==UZP){if constexpr(z<4||(z==4&&F))return permute<OP,T,F>;else return nullptr;}
++    else if constexpr(OP==MULLS||OP==MLALS||OP==MLSLS){if constexpr(z==2||z==4)return wide<OP,T>;else return nullptr;}
++    else if constexpr((OP>=MULL&&OP<=ABAL)||OP==SHLL){if constexpr(z<8)return wide<OP,T>;else return nullptr;}
++    else if constexpr(OP==QSHRUN||OP==QRSHRUN){if constexpr(z<8&&std::is_signed_v<T>)return narrow<OP,T>;else return nullptr;}
++    else if constexpr(OP>=SHRN&&OP<=QRSHRN){if constexpr(z<8)return narrow<OP,T>;else return nullptr;}
++    else if constexpr(OP==QDMULH||OP==QDMULHS||OP==QRDMULHS){if constexpr((z==2||z==4)&&std::is_signed_v<T>)return high<OP,T,F>;else return nullptr;}
++    else if constexpr(OP==TBL||OP==TBX)return table<OP>;
++    else return nullptr;
++}
++template<unsigned I> constexpr Fn entry() {
++    constexpr unsigned op=I>>4;constexpr bool f=(I&8)!=0;
++    if constexpr((I&7)==0)return pick<op,f,int8_t>();else if constexpr((I&7)==1)return pick<op,f,int16_t>();
++    else if constexpr((I&7)==2)return pick<op,f,int32_t>();else if constexpr((I&7)==3)return pick<op,f,int64_t>();
++    else if constexpr((I&7)==4)return pick<op,f,uint8_t>();else if constexpr((I&7)==5)return pick<op,f,uint16_t>();
++    else if constexpr((I&7)==6)return pick<op,f,uint32_t>();else return pick<op,f,uint64_t>();
++}
++template<size_t... I> constexpr auto make(std::index_sequence<I...>){return std::array<Fn,sizeof...(I)>{entry<unsigned(I)>()...};}
++constexpr auto functions=make(std::make_index_sequence<COUNT*16>{});
++
++enum Scalar : unsigned { SMULXY,SMLAXY,SMULWY,SMLAWY,SMMUL,SMMULR,SQADD,SQSUB,PKHBT,PKHTB,UQADD8,UQSUB8,SCALARS };
++using Sn=void(*)(uint32_t*,const DirectOp&,uint32_t&);
++inline int32_t half(uint32_t v,bool top){return int16_t(top?v>>16:v);}
++inline uint32_t accumulate(uint32_t p,uint32_t a,uint32_t& cpsr){int32_t r;if(__builtin_add_overflow(int32_t(p),int32_t(a),&r))cpsr|=QC;return uint32_t(r);}
++template<unsigned OP> void scalar(uint32_t* r,const DirectOp& o,uint32_t& cpsr) {
++    const uint32_t n=r[o.n],m=r[o.m];uint32_t v;
++    if constexpr(OP==SMULXY)v=uint32_t(half(n,o.imm&2)*half(m,o.imm&1));
++    else if constexpr(OP==SMLAXY)v=accumulate(uint32_t(half(n,o.imm&2)*half(m,o.imm&1)),r[o.x],cpsr);
++    else if constexpr(OP==SMULWY)v=uint32_t((int64_t(int32_t(n))*half(m,o.imm&1))>>16);
++    else if constexpr(OP==SMLAWY)v=accumulate(uint32_t((int64_t(int32_t(n))*half(m,o.imm&1))>>16),r[o.x],cpsr);
++    else if constexpr(OP==SMMUL)v=uint32_t(uint64_t(int64_t(int32_t(n))*int32_t(m))>>32);
++    else if constexpr(OP==SMMULR)v=uint32_t((uint64_t(int64_t(int32_t(n))*int32_t(m))+0x80000000ull)>>32);
++    else if constexpr(OP==SQADD||OP==SQSUB){
++        const int64_t w=OP==SQADD?int64_t(int32_t(m))+int32_t(n):int64_t(int32_t(m))-int32_t(n);
++        const int64_t c=w>INT32_MAX?INT32_MAX:w<INT32_MIN?INT32_MIN:w;if(c!=w)cpsr|=QC;v=uint32_t(c);}
++    else if constexpr(OP==PKHBT)v=(n&0xffffu)|((m<<(o.imm&31u))&0xffff0000u);
++    else if constexpr(OP==PKHTB)v=(n&0xffff0000u)|(uint32_t(int32_t(m)>>((o.imm&31u)?(o.imm&31u):31u))&0xffffu);
++    else {D<uint8_t> a{},b{};std::memcpy(&a,&n,4);std::memcpy(&b,&m,4);
++        const D<uint8_t> c=OP==UQADD8?__builtin_elementwise_add_sat(a,b):__builtin_elementwise_sub_sat(a,b);std::memcpy(&v,&c,4);}
++    r[o.d]=v;
++}
++template<size_t... I> constexpr auto scalars_of(std::index_sequence<I...>){return std::array<Sn,sizeof...(I)>{scalar<unsigned(I)>...};}
++constexpr auto scalars=scalars_of(std::make_index_sequence<SCALARS>{});
++}
++}
++#endif
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -25,6 +25,11 @@
+ #else
+ #define TH_DX_LIFT
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_INT
++#define TH_DX_INT X(D_SSAT_A) X(D_SSAT_L) X(D_USAT_A) X(D_USAT_L) X(D_INT_V) X(D_INT_S) X(D_VCGEF)
++#else
++#define TH_DX_INT
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
+ #define TH_DX_SELF X(D_END_SELF)
+ #else
+@@ -66,7 +71,7 @@
+     X(D_NFP_ADD) X(D_NFP_SUB) X(D_NFP_MUL) X(D_NFP_MLA) X(D_NFP_MLS) X(D_NFPS_MUL) X(D_NFPS_MLA) X(D_NFPS_MLS) \
+     X(D_VCONST) X(D_VDUPS) X(D_VEXT) X(D_VSRI) X(D_VSLI) X(D_VTRN) X(D_VMOV_DRR) X(D_VMOV_RRD) \
+     X(D_VAND) X(D_VORR) X(D_VEOR) X(D_VBIC) X(D_VORN) X(D_VBSL) X(D_VBIT) X(D_VBIF) \
+-    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF TH_DX_EXCL TH_FUSED_SEQUENCES
++    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF TH_DX_EXCL TH_DX_INT TH_FUSED_SEQUENCES
+ inline uint32_t d_shift(uint32_t v,unsigned type,unsigned amount,uint32_t carry_in,uint32_t& carry_out) {
+     switch(type) {
+     case 0:
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -2,6 +2,9 @@
+ #if OPENVITA_CPU_OPT_THREADED_IR
+ namespace {
+ #include "direct_arm_list.inc"
++}
++#include "direct_arm_int.inc"
++namespace {
+ #define TH_V1(N) X(N##_S) X(N##_I)
+ #define TH_V2(N) X(N##_SS) X(N##_SI) X(N##_IS) X(N##_II)
+ #define TH_V3(N) X(N##_SSS) X(N##_SSI) X(N##_SIS) X(N##_SII) X(N##_ISS) X(N##_ISI) X(N##_IIS) X(N##_III)
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -326,6 +326,7 @@ private:
+     OfficialInterpreterCPU* next_cpu = nullptr;
+     uint32_t armed_granule = 0;
+     int armed_slot=-1;
++    unsigned exclusive_retries=0;
+     void disarm_locked() {
+         if(armed_slot<0)return;
+         official_cpu::StoreMonitor::armed[unsigned(armed_slot)].fetch_sub(1,std::memory_order_seq_cst);
+@@ -468,6 +469,13 @@ private:
+         check_range(address,bytes);
+ #if OPENVITA_CPU_OPT_GLOBAL_MONITOR
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
++        if(reservation.valid&&reservation.address==address&&reservation.bytes==bytes&&armed_slot>=0) {
++            for(unsigned pause=0;pause<exclusive_retries;++pause)official_cpu::spin_pause();
++            if(exclusive_retries<32)exclusive_retries=exclusive_retries*2+1;
++            if(atomic_read(address,bytes,__ATOMIC_ACQUIRE)==reservation.expected&&
++                __atomic_load_n(&global_monitor().generation[armed_slot],__ATOMIC_ACQUIRE)==reservation.generation)return reservation.expected;
++        }
++        exclusive_retries=0;
+         official_cpu::StoreMonitor::GranuleGuard guard(address, bytes);
+ #endif
+         auto &monitor=global_monitor();

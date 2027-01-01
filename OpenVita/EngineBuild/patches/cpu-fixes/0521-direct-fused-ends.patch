@@ -1,0 +1,115 @@
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 5a7bba8125..fc9a665c56 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -227,6 +227,16 @@ struct DirectBuilder {
+     }
+ };
+ 
++#if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
++void d_fuse_end(std::vector<DirectOp>& ops,size_t end,const void* const* table) {
++    if(!end||end>=ops.size())return;
++    static constexpr unsigned pairs[][3]={
++        {TH_D_CMP_I,TH_D_END_IF,TH_D_CMP_I_IF},{TH_D_CMP_R,TH_D_END_IF,TH_D_CMP_R_IF},{TH_D_CMN_I,TH_D_END_IF,TH_D_CMN_I_IF},
++        {TH_D_TST_I,TH_D_END_IF,TH_D_TST_I_IF},{TH_D_TST_R,TH_D_END_IF,TH_D_TST_R_IF},{TH_D_CBZ,TH_D_END_BIT,TH_D_CBZ_BIT},
++        {TH_D_BL,TH_D_END_LINK,TH_D_BL_LINK},{TH_D_BX,TH_D_END_INDIRECT,TH_D_BX_INDIRECT},{TH_D_BLX,TH_D_END_INDIRECT,TH_D_BLX_INDIRECT}};
++    for(const auto& p:pairs)if(ops[end-1].h==table[p[0]]&&ops[end].h==table[p[1]]){ops[end-1].h=table[p[2]];return;}
++}
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_FLAG_LIVENESS
+ void d_drop_dead_flags(std::vector<DirectOp>& ops,const void* const* table) {
+     enum : uint8_t {N=8,Z=4,C=2,V=1,ALL=15};
+@@ -1191,7 +1201,12 @@ void Engine::build_direct(const PrivateExecutable& input) {
+             b.ops[at-1].h=table[TH_D_END_INDIRECT];
+             put_edge(at+4*groups,nullptr);
+         } else if(h.shape==2) {
+-            b.ops[at-1].h=table[TH_D_END_IF];b.ops[at-1].x=h.cond;
++            DirectOp& end=b.ops[at-1];const uint16_t row=th_condition_table[h.cond&15u];
++            end.h=table[TH_D_END_IF];end.x=h.cond;end.d=uint8_t(row);end.n=uint8_t(row>>8);
++            put_edge(at+4*groups,&tt[1]);put_edge(at+4*groups+4,&tt[2]);
++        } else if(terminal_current&&tt.size()==3&&tt[0].kind==ThreadedTerminal::CHECK_BIT&&tt[0].then_==1&&tt[0].else_==2&&
++                  tt[1].kind==ThreadedTerminal::LINK&&tt[2].kind==ThreadedTerminal::LINK) {
++            h.shape=3;b.ops[at-1].h=table[TH_D_END_BIT];
+             put_edge(at+4*groups,&tt[1]);put_edge(at+4*groups+4,&tt[2]);
+         }
+ #elif OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
+@@ -1210,6 +1225,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #else
+     b.emit(TH_D_END);
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
++    d_fuse_end(b.ops,b.inst.size(),table);
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+     input.direct_snapshot=false;
+     b.inst.resize(b.ops.size(),0xff);
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 152677ad6e..f9832632ef 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -74,9 +74,40 @@
+         if(__builtin_expect(fe_->epoch==link_epoch&&uint32_t(steps_)<d_budget&&!stop_requested.load(std::memory_order_relaxed)&&fe_->stop_key!=d_stop_key,1)) { \
+             d_steps=steps_;SETPC_;input=static_cast<const PrivateExecutable*>(fe_->next);dop=fe_->ops;goto *dop->h;}}while(0)
+ #define D_EDGES() reinterpret_cast<const DirectEdge*>(dop+1+4*size_t(dop->imm))
++#define D_IF_MASK(end_) (uint32_t((end_)->d)|(uint32_t((end_)->n)<<8))
++#define D_TAKE_SIDE(first_) do{ \
++        if(first_){asm volatile("// first edge");D_TAKE_EDGE(D_EDGES(),DR[15]=fe_->pc);} \
++        else{asm volatile("// second edge");D_TAKE_EDGE(D_EDGES()+1,DR[15]=fe_->pc);} \
++        goto L_D_END;}while(0)
++#define D_END_WITH(nzcv_) do{++dop;D_TAKE_SIDE((D_IF_MASK(dop)>>((nzcv_)>>28))&1u);}while(0)
+     L_D_END_IF:
+-        D_TAKE_EDGE(D_EDGES()+(th_condition(dop->x,DCP)?0:1),DR[15]=fe_->pc);
+-        goto L_D_END;
++        D_TAKE_SIDE((D_IF_MASK(dop)>>(DCP>>28))&1u);
++#define D_COMPARE_IF(Y_,SUBF) {uint32_t r_;const uint32_t f_=d_awc_fixed<SUBF>(DR[dop->n],Y_,r_);(void)r_;D_SETNZCV(f_);D_END_WITH(f_);}
++    L_D_CMP_I_IF:D_COMPARE_IF(dop->imm,true)
++    L_D_CMP_R_IF:D_COMPARE_IF(DR[dop->m],true)
++    L_D_CMN_I_IF:D_COMPARE_IF(dop->imm,false)
++#undef D_COMPARE_IF
++    L_D_TST_I_IF:{const uint32_t r=DR[dop->n]&dop->imm;const uint32_t c_=dop->x==2?DCIN:dop->x;D_SETNZC(r,c_);D_END_WITH(DCP);}
++    L_D_TST_R_IF:{const uint32_t r=DR[dop->n]&DR[dop->m];D_SETNZ(r);D_END_WITH(DCP);}
++#undef D_END_WITH
++#undef D_IF_MASK
++    L_D_END_BIT:
++        D_TAKE_SIDE(state.check);
++    L_D_CBZ_BIT:{
++        const bool z=DR[dop->n]==0;state.check=z;++dop;
++        D_TAKE_SIDE(z);
++    }
++#undef D_TAKE_SIDE
++    L_D_BL_LINK:
++        DR[14]=dop->imm;++dop;
++        goto L_D_END_LINK;
++    L_D_BX_INDIRECT:
++        D_BXWRITEPC(DR[dop->m]);++dop;
++        goto L_D_END_INDIRECT;
++    L_D_BLX_INDIRECT:{
++        const uint32_t t=DR[dop->m];D_BXWRITEPC(t);DR[14]=dop->imm;++dop;
++        goto L_D_END_INDIRECT;
++    }
+     L_D_END_INDIRECT:{
+         const DirectEdge* const e=D_EDGES();
+         if((uint64_t(DR[15])|(uint64_t(DCP&A32::LocationDescriptor::CPSR_MODE_MASK)<<32))==e->location)D_TAKE_EDGE(e,(void)0);
+@@ -154,6 +185,7 @@
+                 else {
+                     const size_t ni=size_t(chain->last_link-input->threaded_terminal.data());
+                     if(ni+2<dop->imm)d_sl=d_xs+1+ni;
++                    if(d_eh->shape==3)D_EDGE(d_edges+(ni-1));
+                 }
+             }
+         }
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index c24ebdff3c..f42fa1f311 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -36,7 +36,9 @@
+ #define TH_DX_EXCL
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+-#define TH_DX_EDGES X(D_END_IF) X(D_END_INDIRECT)
++#define TH_DX_EDGES X(D_END_IF) X(D_END_BIT) X(D_END_INDIRECT) \
++    X(D_CMP_I_IF) X(D_CMP_R_IF) X(D_CMN_I_IF) X(D_TST_I_IF) X(D_TST_R_IF) \
++    X(D_CBZ_BIT) X(D_BL_LINK) X(D_BX_INDIRECT) X(D_BLX_INDIRECT)
+ #else
+ #define TH_DX_EDGES
+ #endif

@@ -1,0 +1,243 @@
+diff --git a/src/core/file_sys/nw_io_stats.h b/src/core/file_sys/nw_io_stats.h
+new file mode 100644
+index 0000000000..ba9f976db8
+--- /dev/null
++++ b/src/core/file_sys/nw_io_stats.h
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <functional>
++#include <thread>
++#include "common/common_types.h"
++
++namespace FileSys::NWIO {
++struct Counters {
++    std::atomic<u64> reads{0}, bytes{0}, read_us{0}, max_us{0};
++    std::atomic<u64> emu_reads{0}, emu_read_us{0};
++    std::atomic<u64> emu_thread{0};
++};
++inline Counters counters;
++inline u64 ThreadKey() { return static_cast<u64>(std::hash<std::thread::id>{}(std::this_thread::get_id())); }
++struct ReadTimer {
++    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++    std::size_t length;
++    explicit ReadTimer(std::size_t length_) : length{length_} {}
++    ~ReadTimer() {
++        const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                            std::chrono::steady_clock::now() - start)
++                                            .count());
++        counters.reads.fetch_add(1, std::memory_order_relaxed);
++        counters.bytes.fetch_add(length, std::memory_order_relaxed);
++        counters.read_us.fetch_add(us, std::memory_order_relaxed);
++        u64 prev = counters.max_us.load(std::memory_order_relaxed);
++        while (us > prev && !counters.max_us.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {
++        }
++        if (ThreadKey() == counters.emu_thread.load(std::memory_order_relaxed)) {
++            counters.emu_reads.fetch_add(1, std::memory_order_relaxed);
++            counters.emu_read_us.fetch_add(us, std::memory_order_relaxed);
++        }
++    }
++};
++}
+diff --git a/src/core/file_sys/romfs_reader.cpp b/src/core/file_sys/romfs_reader.cpp
+index 40297f9e19..dbcbffda62 100644
+--- a/src/core/file_sys/romfs_reader.cpp
++++ b/src/core/file_sys/romfs_reader.cpp
+@@ -12,6 +12,7 @@
+ #include "core/file_sys/archive_backend.h"
+ #include "core/file_sys/romfs_reader.h"
+ #include "core/hle/service/fs/fs_user.h"
++#include "core/file_sys/nw_io_stats.h"
+ #include "core/loader/loader.h"
+ 
+ SERIALIZE_EXPORT_IMPL(FileSys::DirectRomFSReader)
+@@ -20,6 +21,7 @@ namespace FileSys {
+ 
+ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
+     length = std::min(length, GetSize() - offset);
++    const NWIO::ReadTimer nw_read_timer{length};
+     if (length == 0)
+         return 0; // Crypto++ does not like zero size buffer
+ 
+diff --git a/src/video_core/renderer_vulkan/nw_pacing_stats.h b/src/video_core/renderer_vulkan/nw_pacing_stats.h
+new file mode 100644
+index 0000000000..03f706879b
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/nw_pacing_stats.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <atomic>
++#include <chrono>
++#include "common/common_types.h"
++
++namespace Vulkan::NWPacing {
++struct Counters {
++    std::atomic<u64> pipeline_builds{0};
++    std::atomic<u64> pipeline_build_us{0};
++    std::atomic<u64> pipeline_build_max_us{0};
++    std::atomic<u64> pipeline_waits{0};
++    std::atomic<u64> pipeline_wait_us{0};
++    std::atomic<u64> pipeline_wait_max_us{0};
++    std::atomic<u64> skipped_draws{0};
++    std::atomic<bool> prepare_blocking{true};
++    std::atomic<u32> prepare_total{0};
++    std::atomic<u32> prepare_done{0};
++    std::atomic<bool> preparing{false};
++    std::atomic<u64> prepare_us{0};
++};
++inline Counters counters;
++inline u64 NowUs() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
++                                std::chrono::steady_clock::now().time_since_epoch())
++                                .count());
++}
++inline void Max(std::atomic<u64>& target, u64 value) {
++    u64 prev = target.load(std::memory_order_relaxed);
++    while (value > prev && !target.compare_exchange_weak(prev, value, std::memory_order_relaxed)) {
++    }
++}
++}
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 5cf8c83d9b..72c157787a 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -9,6 +9,7 @@
+ #include "common/microprofile.h"
+ #include "video_core/renderer_vulkan/pica_to_vk.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
++#include "video_core/renderer_vulkan/nw_pacing_stats.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_render_manager.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+@@ -108,6 +109,16 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
+ 
+ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+     MICROPROFILE_SCOPE(Vulkan_Pipeline);
++    const u64 nw_build_start = NWPacing::NowUs();
++    struct NWBuildTimer {
++        u64 start;
++        ~NWBuildTimer() {
++            const u64 us = NWPacing::NowUs() - start;
++            NWPacing::counters.pipeline_builds.fetch_add(1, std::memory_order_relaxed);
++            NWPacing::counters.pipeline_build_us.fetch_add(us, std::memory_order_relaxed);
++            NWPacing::Max(NWPacing::counters.pipeline_build_max_us, us);
++        }
++    } nw_build_timer{nw_build_start};
+ 
+     const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
+     std::array<vk::VertexInputBindingDescription, MAX_VERTEX_BINDINGS> bindings;
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 2ff4dfd062..a3af4d7bf6 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -17,6 +17,7 @@
+ #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
++#include "video_core/renderer_vulkan/nw_pacing_stats.h"
+ #include "video_core/renderer_vulkan/vk_render_manager.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+@@ -529,7 +530,12 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
+ 
+         if (pipeline_dirty) {
+             if (!pipeline->IsDone()) {
++                const u64 nw_wait_start = NWPacing::NowUs();
+                 pipeline->WaitDone();
++                const u64 us = NWPacing::NowUs() - nw_wait_start;
++                NWPacing::counters.pipeline_waits.fetch_add(1, std::memory_order_relaxed);
++                NWPacing::counters.pipeline_wait_us.fetch_add(us, std::memory_order_relaxed);
++                NWPacing::Max(NWPacing::counters.pipeline_wait_max_us, us);
+             }
+             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+         }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f71697dbb9..87ed98bc7f 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -20,6 +20,7 @@
+ #include "video_core/renderer_vulkan/renderer_vulkan.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "video_core/renderer_vulkan/nw_pacing_stats.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/texture/texture_decode.h"
+ 
+@@ -498,6 +499,7 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
+ 
+     const bool wait_built = !async_shaders || regs.pipeline.num_vertices <= 6;
+     if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
++        NWPacing::counters.skipped_draws.fetch_add(1, std::memory_order_relaxed);
+         return true;
+     }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index 9b4670ec9b..d24fbbc69f 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -11,6 +11,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
++#include "video_core/renderer_vulkan/nw_pacing_stats.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+ #include "video_core/shader/generator/glsl_shader_gen.h"
+@@ -63,6 +64,7 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
+         return;
+ 
+     auto new_callback = MakeThrottledCallback(callback);
++    const u64 nw_init_start = NWPacing::NowUs();
+ 
+     if (!stop_loading && !InitVSCache(stop_loading, new_callback)) {
+         RecreateCache(vs_cache, CacheFileType::VS_CACHE);
+@@ -76,6 +78,20 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
+     if (!stop_loading && !InitPLCache(stop_loading, new_callback)) {
+         RecreateCache(pl_cache, CacheFileType::PL_CACHE);
+     }
++
++    auto& nw = NWPacing::counters;
++    if (nw.prepare_blocking.load(std::memory_order_relaxed)) {
++        for (GraphicsPipeline* const pipeline : loaded_cached_pipelines) {
++            if (!pipeline->IsDone()) {
++                pipeline->TryBuild(true);
++                pipeline->WaitDone();
++            }
++            nw.prepare_done.fetch_add(1, std::memory_order_relaxed);
++        }
++        loaded_cached_pipelines.clear();
++    }
++    nw.prepare_us.store(NWPacing::NowUs() - nw_init_start, std::memory_order_relaxed);
++    nw.preparing.store(false, std::memory_order_release);
+ }
+ 
+ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
+@@ -1357,6 +1373,13 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+         return false;
+     }
+ 
++    if (NWPacing::counters.prepare_blocking.load(std::memory_order_relaxed)) {
++        parent.shader_workers.WaitForRequests();
++    }
++    NWPacing::counters.prepare_total.store(0, std::memory_order_relaxed);
++    NWPacing::counters.prepare_done.store(0, std::memory_order_relaxed);
++    NWPacing::counters.preparing.store(true, std::memory_order_release);
++
+     u32 tot_entries = pl_cache.GetTotalEntries();
+     auto curr = pl_cache.ReadFirst();
+     if (!curr.Valid() || curr.Type() != CacheEntryType::FILE_INFO) {
+@@ -1475,8 +1498,11 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
+                 *parent.pipeline_layout, shaders, &parent.pipeline_workers);
+ 
+             // The cached shaders are compiled above, so a pipeline that is not built yet was queued
++            NWPacing::counters.prepare_total.fetch_add(1, std::memory_order_relaxed);
+             if (!it_pl.value()->TryBuild(false)) {
+                 loaded_cached_pipelines.push_back(it_pl.value().get());
++            } else {
++                NWPacing::counters.prepare_done.fetch_add(1, std::memory_order_relaxed);
+             }
+ 
+             LOG_DEBUG(Render_Vulkan, "    built.");

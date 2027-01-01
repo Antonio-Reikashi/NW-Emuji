@@ -1,0 +1,13 @@
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index 158d8b0417..1d15cb42f6 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -39,7 +39,7 @@ int init_sas(EmuEnvState &env, Ptr<const uint8_t> options, int grain, Ptr<uint8_
+     if (!valid_grain(grain)) return sas_bad_grain;
+     auto config = sas::default_profile(env.mem, options);
+     if (config) return config;
+-    if (!workspace || size != sas::default_workspace || !is_valid_addr_len(env.mem, workspace.address(), size))
++    if (!workspace || size < sas::default_workspace || !is_valid_addr_len(env.mem, workspace.address(), size))
+         return sas::invalid_address;
+     s.mixer = {};
+     s.mixer.grain = grain;
