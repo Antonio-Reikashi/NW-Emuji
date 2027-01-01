@@ -1,0 +1,1082 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 9000f26..d1a1740 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -516,8 +516,8 @@ add_library(core
+   PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h
+   PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWIdle.cpp
+-  PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
++  PowerPC/CachedInterpreter/CachedInterpreter_NWFuse.inc
+   PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
+   PowerPC/CachedInterpreter/CachedInterpreter_NWRegSpec.inc
+   PowerPC/CachedInterpreter/CachedInterpreter.cpp
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index 41141bb..6abc01e 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -110,3 +110,13 @@
+ #ifndef NW_CI_FUSE_CMPEXIT
+ #define NW_CI_FUSE_CMPEXIT 1
+ #endif
++
++#ifndef NW_CI_FUSE
++#if NW_CI_THREADED && NW_CI_SPECIALIZED && NW_CI_DIRECT && NW_CI_FP && NW_CI_FP_CONFIG &&               \
++    NW_CI_MEM_DR && NW_CI_REG_SPEC && NW_CI_PSQ && NW_CI_MEM_FORMS && NW_CI_FAST_EXIT &&                 \
++    NW_CI_FUSE_CMPEXIT && NW_CI_BLOCKLINK && NW_CI_IDLE_EXT
++#define NW_CI_FUSE 1
++#else
++#define NW_CI_FUSE 0
++#endif
++#endif
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index 6457eee..061c4fc 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -4,11 +4,14 @@
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h"
+ 
++#include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstring>
+ 
+ #include <span>
+ #include <sstream>
++#include <unordered_map>
+ #include <utility>
+ 
+ #include <fmt/ostream.h>
+@@ -571,6 +574,8 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   m_nw_fpu_check = {};
+   m_nw_last_cmp = {};
+   m_nw_block_hle = false;
++  m_nw_records.clear();
++  SetRecordList(&m_nw_records);
+ 
+   auto& interpreter = m_system.GetInterpreter();
+   auto& power_pc = m_system.GetPowerPC();
+@@ -688,12 +693,75 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ 
+   if (HasWriteFailed())
+   {
++    SetRecordList(nullptr);
+     WARN_LOG_FMT(DYNA_REC, "JIT ran out of space in code region during code generation.");
+     return false;
+   }
++  NWFuseRecords();
+   return true;
+ }
+ 
++bool g_nw_ci_fuse = [] {
++  const char* e = getenv("NW_FUSE");
++  return !(e && e[0] == '0');
++}();
++
++void CachedInterpreter::NWFuseRecords()
++{
++  SetRecordList(nullptr);
++  static const auto s_table = [] {
++    std::unordered_multimap<const void*, NWFuseEntry> m;
++    for (const NWFuseEntry& e : NWFuseTable())
++      m.emplace(reinterpret_cast<const void*>(e.first), e);
++    return m;
++  }();
++  const std::size_t n = m_nw_records.size();
++  if (!g_nw_ci_fuse || s_table.empty() || n < 2)
++    return;
++  struct Form
++  {
++    TCallback fn;
++    u32 saved;
++  };
++  const auto by_saved = [](const Form& a, const Form& b) { return a.saved > b.saved; };
++  constexpr std::size_t kMaxForms = 4;
++  std::array<Form, kMaxForms> next_forms{};
++  std::size_t next_count = 0;
++  for (std::size_t i = n; i-- > 0;)
++  {
++    u8* const record = m_nw_records[i];
++    TCallback fn;
++    std::memcpy(&fn, record, sizeof(fn));
++    const std::size_t size =
++        (i + 1 < n ? m_nw_records[i + 1] : GetWritableCodePtr()) - record;
++    std::array<Form, kMaxForms> forms{};
++    std::size_t count = 0;
++    forms[count++] = {fn, next_count ? next_forms[0].saved : 0u};
++    const auto [lo, hi] = s_table.equal_range(reinterpret_cast<const void*>(fn));
++    for (auto it = lo; it != hi; ++it)
++    {
++      if (it->second.size != size)
++        continue;
++      for (std::size_t j = 0; j < next_count; j++)
++      {
++        if (next_forms[j].fn != it->second.second)
++          continue;
++        const Form f{it->second.fused, next_forms[j].saved + 1};
++        if (count < kMaxForms)
++          forms[count++] = f;
++        else if (f.saved > forms[kMaxForms - 1].saved)
++          forms[kMaxForms - 1] = f;
++        std::sort(forms.begin(), forms.begin() + count, by_saved);
++      }
++    }
++    std::sort(forms.begin(), forms.begin() + count, by_saved);
++    if (forms[0].fn != fn)
++      std::memcpy(record, &forms[0].fn, sizeof(TCallback));
++    next_forms = forms;
++    next_count = count;
++  }
++}
++
+ void CachedInterpreter::EraseSingleBlock(const JitBlock& block)
+ {
+   m_block_cache.EraseSingleBlock(block);
+@@ -755,6 +823,12 @@ bool CachedInterpreter::NWWriteSpecialized(const PPCAnalyst::CodeOp&)
+   return false;
+ }
+ #endif
++#if !NW_CI_FUSE
++std::span<const CachedInterpreter::NWFuseEntry> CachedInterpreter::NWFuseTable()
++{
++  return {};
++}
++#endif
+ 
+ template s32 CachedInterpreter::Interpret<false>(PowerPC::PowerPCState&, const InterpretOperands&);
+ template s32 CachedInterpreter::Interpret<true>(PowerPC::PowerPCState&, const InterpretOperands&);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index 8f3880f..374e054 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -5,6 +5,8 @@
+ 
+ #include <cstddef>
+ #include <cstring>
++#include <span>
++#include <vector>
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/RangeSizeSet.h"
+@@ -64,6 +66,9 @@ private:
+   void ExecuteOneBlock();
+ 
+   bool HandleFunctionHooking(u32 address);
++  void NWFuseRecords();
++  static std::span<const NWFuseEntry> NWFuseTable();
++  std::vector<u8*> m_nw_records;
+   void WriteEndBlock(int num_exits = 0, u32 exit0 = 0, u32 exit1 = 0);
+   bool NWWriteSpecialized(const PPCAnalyst::CodeOp& op);
+   bool NWWriteHot(const PPCAnalyst::CodeOp& op);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+index 4214816..d0e9df9 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+@@ -16,6 +16,8 @@ void CachedInterpreterEmitter::Write(AnyCallback callback, const void* operands,
+     m_write_failed = true;
+     return;
+   }
++  if (m_records)
++    m_records->push_back(m_code);
+   std::memcpy(m_code, &callback, sizeof(callback));
+   m_code += sizeof(callback);
+   if (size == 0)
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+index d1eaedf..190a2e7 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+@@ -7,6 +7,7 @@
+ #include <cstddef>
+ #include <iosfwd>
+ #include <type_traits>
++#include <vector>
+ 
+ #include "Common/CodeBlock.h"
+ #include "Common/CommonTypes.h"
+@@ -78,6 +79,56 @@ protected:
+   }
+   static void ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self);
+ 
++  template <auto F, TCallback G>
++  static void NWFused(PowerPC::PowerPCState& ppc_state, const u8* self)
++  {
++    constexpr s32 size = static_cast<s32>(sizeof(AnyCallback) + sizeof(OperandsOf<F>));
++    s32 distance;
++    [[clang::always_inline]] distance =
++        F(ppc_state, *reinterpret_cast<const OperandsOf<F>*>(self + sizeof(AnyCallback)));
++    if (distance == 0)
++      return;
++    const u8* next = self + distance;
++    if (distance == size) [[likely]]
++      [[clang::musttail]] return G(ppc_state, next);
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(next))(ppc_state, next);
++  }
++
++  template <auto F, TCallback G>
++  static void NWFusedBranch(PowerPC::PowerPCState& ppc_state, const u8* self)
++  {
++    constexpr s32 size = static_cast<s32>(sizeof(AnyCallback) + sizeof(OperandsOf<F>));
++    s32 distance;
++    [[clang::always_inline]] distance =
++        F(ppc_state, *reinterpret_cast<const OperandsOf<F>*>(self + sizeof(AnyCallback)));
++    if (distance == 0)
++      return;
++    const u8* next = self + distance;
++    if (distance == size) [[likely]]
++      [[clang::noinline]] [[clang::musttail]] return G(ppc_state, next);
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(next))(ppc_state, next);
++  }
++
++public:
++  struct NWFuseEntry
++  {
++    TCallback first;
++    TCallback second;
++    TCallback fused;
++    std::size_t size;
++  };
++  template <auto F, TCallback G>
++  static constexpr NWFuseEntry NWFuse()
++  {
++    return {&ThreadedAdapter<F>, G, &NWFused<F, G>, sizeof(AnyCallback) + sizeof(OperandsOf<F>)};
++  }
++  template <auto F, TCallback G>
++  static constexpr NWFuseEntry NWFuseBranch()
++  {
++    return {&ThreadedAdapter<F>, G, &NWFusedBranch<F, G>,
++            sizeof(AnyCallback) + sizeof(OperandsOf<F>)};
++  }
++
+ public:
+   template <auto F>
+   void WriteT(const OperandsOf<F>& operands)
+@@ -101,7 +152,16 @@ public:
+   {
+     Write(std::bit_cast<AnyCallback>(callback), operands, size);
+   }
+-  void RewindTo(u8* code) { m_code = code; }
++  void RewindTo(u8* code)
++  {
++    m_code = code;
++    if (m_records)
++    {
++      while (!m_records->empty() && m_records->back() >= code)
++        m_records->pop_back();
++    }
++  }
++  void SetRecordList(std::vector<u8*>* records) { m_records = records; }
+   void WritePoison()
+   {
+ #if NW_CI_THREADED
+@@ -155,6 +215,7 @@ private:
+   // Set to true when a write request happens that would write past m_code_end.
+   // Must be cleared with SetCodePtr() afterwards.
+   bool m_write_failed = false;
++  std::vector<u8*>* m_records = nullptr;
+ };
+ 
+ class CachedInterpreterCodeBlock : public Common::CodeBlock<CachedInterpreterEmitter, false>
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+index e4c2b34..31fe911 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+@@ -49,7 +49,9 @@ void NWSetFPConfig(bool fprf, bool exceptions, bool div_exceptions)
+ namespace
+ {
+ using PowerPC::PowerPCState;
++#if !NW_CI_SPECIALIZED && !NW_CI_DIRECT
+ constexpr s32 kSlot = sizeof(void*);
++#endif
+ 
+ struct FpOp
+ {
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index 9b6afa9..2fefeac 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -585,14 +585,17 @@ template <typename T, int R = -1>
+   return true;
+ }
+ 
+-template <typename T, bool has_a, int R = -1, int A = -1>
++template <typename T, bool has_a, int R = -1, int A = -1, TCb kNext = nullptr>
+ void LoadIntDR(PowerPCState& ps, const u8* self)
+ {
+   const MemOp& o = *reinterpret_cast<const MemOp*>(self + kSlot);
+   if (LoadIntDRFast<T, R>(ps, o, EAT<has_a, A>(ps, o))) [[likely]]
+   {
+     const u8* next = self + kSlot + sizeof(MemOp);
+-    [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++    if constexpr (kNext != nullptr)
++      [[clang::musttail]] return kNext(ps, next);
++    else
++      [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
+   }
+   [[clang::musttail]] return NWSlowTail<MemOp, &LoadIntA<T, has_a, false>>(ps, self);
+ }
+@@ -1098,7 +1101,7 @@ template <typename T>
+   return true;
+ }
+ 
+-template <bool update, int kType = -1, int kW = -1, int kRa = -1>
++template <bool update, int kType = -1, int kW = -1, int kRa = -1, TCb kNext = nullptr>
+ void PsqLoadDR(PowerPCState& ps, const u8* self)
+ {
+   const PsqOp& o = *reinterpret_cast<const PsqOp*>(self + kSlot);
+@@ -1161,7 +1164,10 @@ void PsqLoadDR(PowerPCState& ps, const u8* self)
+           ps.gpr[o.ra] = EA;
+       }
+       const u8* next = self + kSlot + sizeof(PsqOp);
+-      [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++      if constexpr (kNext != nullptr)
++        [[clang::musttail]] return kNext(ps, next);
++      else
++        [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
+     }
+   }
+   if constexpr (update)
+@@ -1218,7 +1224,7 @@ template <typename T>
+   return PsqWrite<Pair>(ps, o, addr, Pair((Pair{conv_ps0} << (8 * sizeof(U))) | Pair{conv_ps1}));
+ }
+ 
+-template <bool update>
++template <bool update, TCb kNext = nullptr>
+ void PsqStoreDR(PowerPCState& ps, const u8* self)
+ {
+   const PsqOp& o = *reinterpret_cast<const PsqOp*>(self + kSlot);
+@@ -1270,7 +1276,10 @@ void PsqStoreDR(PowerPCState& ps, const u8* self)
+           ps.gpr[o.ra] = EA;
+       }
+       const u8* next = self + kSlot + sizeof(PsqOp);
+-      [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++      if constexpr (kNext != nullptr)
++        [[clang::musttail]] return kNext(ps, next);
++      else
++        [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
+     }
+   }
+   if constexpr (update)
+@@ -2801,3 +2810,15 @@ int NWPsqSelfTest(u64 iterations, u64 seed)
+   return total_bad == 0 ? 0 : 1;
+ }
+ #endif
++
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp"
++
++#if NW_CI_FUSE
++std::span<const CachedInterpreter::NWFuseEntry> CachedInterpreter::NWFuseTable()
++{
++  static constexpr NWFuseEntry table[] = {
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFuse.inc"
++  };
++  return table;
++}
++#endif
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFuse.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFuse.inc
+new file mode 100644
+index 0000000..c033ba3
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFuse.inc
+@@ -0,0 +1,700 @@
++NWFuse<CallbackCast(AddImm<3, 3>), &FastExitLinked<6, false, true, 3u>>(),
++NWFuse<CallbackCast(AddImm<1, 1>), &FastExitBclr<true, false, 3u>>(),
++NWFuse<CallbackCast(Dcbi), &ThreadedAdapter<CallbackCast(AddImm<3, 3>)>>(),
++NWFuseBranch<CallbackCast(NWFollowLink), &ThreadedAdapter<CallbackCast(Stwu<true>)>>(),
++NWFuse<CallbackCast(Stwu<true>), &ThreadedAdapter<CallbackCast(Mfspr)>>(),
++NWFuse<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>(),
++NWFuseBranch<CallbackCast(Mfspr), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 1>)>>(),
++NWFuse<CallbackCast(RlwinmRc), &FastExitLinked<4, false, true, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 1>, &ThreadedAdapter<CallbackCast(Mtspr)>, &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::dcbf, false>), &ThreadedAdapter<CallbackCast(AddImm<3, 3>)>>(),
++NWFuseBranch<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 1>, &LoadIntDR<u32, true, 30, 1>, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 30, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(CheckFPU), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(Direct<&Interpreter::addic_rc, false>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fnmsubx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>(),
++NWFuse<CallbackCast(LoadIntN<u8, false, 1, true>), &ThreadedAdapter<CallbackCast(StoreIntN<u8, 1, true>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fnmsubx)>>(),
++NWFuse<CallbackCast(StoreIntN<u8, 1, true>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::addic_rc, false>)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 1>, &LoadIntDR<u32, true, 31, 1>, &LoadIntDR<u32, true, 0, 1, &LoadIntDR<u32, true, 31, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(CheckFPU), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseBranch<CallbackCast(Cmpi<0, 7>), &ThreadedAdapter<CallbackCast(BcCond<2>)>>(),
++NWFuse<CallbackCast(Rlwinm<5, 0>), &ThreadedAdapter<CallbackCast(Add<4, 6, 6>)>>(),
++NWFuse<CallbackCast(Add<4, 6, 6>), &ThreadedAdapter<CallbackCast(Add<6, 5, 4>)>>(),
++NWFuse<CallbackCast(Add<6, 5, 4>), &ThreadedAdapter<CallbackCast(Add<0, 0, 0>)>>(),
++NWFuse<CallbackCast(Rlwimi), &ThreadedAdapter<CallbackCast(Rlwimi)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 1>)>>(),
++NWFuse<CallbackCast(Add<0, 0, 0>), &ThreadedAdapter<CallbackCast(Rlwinm<7, 7>)>>(),
++NWFuse<CallbackCast(Rlwinm<7, 7>), &ThreadedAdapter<CallbackCast(Cmpi<0, 7>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuseBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fnmsubsx)>>(),
++NWFuse<CallbackCast(CheckFPU), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 30, 1>, &LoadIntDR<u32, true, 29, 1>, &LoadIntDR<u32, true, 30, 1, &LoadIntDR<u32, true, 29, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &PsqStoreDR<false>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqStoreDR<false>, &PsqLoadDR<false, 0, 0, 1, &PsqStoreDR<false>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &PsqStoreDR<false>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<true, 7, 0, 1>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(Fcmp<true>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::cror, false>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::cror, false>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(AddImm<11, 1>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 3, 4>, &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>, &LoadIntDR<u32, true, 3, 4, &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls1), &PsqStoreDR<true>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 4, 13>, &LoadIntDR<u32, true, 3, 4>, &LoadIntDR<u32, true, 4, 13, &LoadIntDR<u32, true, 3, 4>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<0, 3>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 4>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>(),
++NWFuse<CallbackCast(Mtspr), &FastExitBcctr<true, 3u>>(),
++NWFuse<CallbackCast(LoadIntN<u16, true, 1, true>), &CmpExit<0, 0, 0, 5, 1, false>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_sum0)>>(),
++NWFuse<CallbackCast(Cmp<0, 11, 6>), &ThreadedAdapter<CallbackCast(Or<5, 11, 11>)>>(),
++NWFuse<CallbackCast(Or<5, 11, 11>), &ThreadedAdapter<CallbackCast(Add<8, 9, 7>)>>(),
++NWFuse<CallbackCast(Add<8, 9, 7>), &FastExitLinked<2, false, true, 3u>>(),
++NWFuse<CallbackCast(RlwinmRc), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(Li<6>), &ThreadedAdapter<CallbackCast(Li<7>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_mul), &PsqStoreDR<false>>(),
++NWFuse<CallbackCast(Li<4>), &ThreadedAdapter<CallbackCast(Li<5>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 31, 1>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 1>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_mul), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 7, 4>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuseBranch<CallbackCast(StoreFloatN<false, 2, true>), &LoadIntDR<u32, true, 27, 4>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fdivsx)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madd)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madd)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuseBranch<CallbackCast(LoadIntN<u32, false, 2, true>), &ThreadedAdapter<CallbackCast(Mtspr)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_sum0)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_sum0)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_sum0), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fdivsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuseBranch<CallbackCast(Mtspr), &FastExitBclr<true, false, 3u>>(),
++NWFuse<CallbackCast(AddImm<1, 1>), &ThreadedAdapter<CallbackCast(Mtspr)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 30, 1>), &ThreadedAdapter<CallbackCast(Or<30, 3, 3>)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 1, 1>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 1, 1>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &PsqStoreDR<false>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &CmpExit<4, -1, -1, -1, 0, false>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 10, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 1, 30>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 1, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 8, 30>)>>(),
++NWFuseBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuse<CallbackCast(AddImm<31, 31>), &FastExitLinked<2, false, true, 3u>>(),
++NWFuse<CallbackCast(Mtspr), &FastExitBcctr<false, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 4>), &ThreadedAdapter<CallbackCast(StoreIntA<u8, true, true, 5, 3>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madd)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 29, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 11>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 30, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 11>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 29, 11>, &LoadIntDR<u32, true, 30, 11>, &LoadIntDR<u32, true, 29, 11, &LoadIntDR<u32, true, 30, 11>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 30, 11>, &LoadIntDR<u32, true, 31, 11>, &LoadIntDR<u32, true, 30, 11, &LoadIntDR<u32, true, 31, 11>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&PsqLoadDR<true, 7, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>, &PsqLoadDR<true, 7, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>(),
++NWFuse<CallbackCast(Li<3>), &ThreadedAdapter<CallbackCast(AddImm<3, 3>)>>(),
++NWFuse<CallbackCast(Li<3>), &ThreadedAdapter<CallbackCast(Li<4>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_mul), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 29, 1>, &LoadIntDR<u32, true, 28, 1>, &LoadIntDR<u32, true, 29, 1, &LoadIntDR<u32, true, 28, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>(),
++NWFuse<CallbackCast(Li<5>), &ThreadedAdapter<CallbackCast(Li<6>)>>(),
++NWFuse<CallbackCast(Stwu<true>), &ThreadedAdapter<CallbackCast(Li<0>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 12, 12>, &ThreadedAdapter<CallbackCast(Mtspr)>, &LoadIntDR<u32, true, 12, 12, &ThreadedAdapter<CallbackCast(Mtspr)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Add<4, 11, 7>), &CmpExit<0, 0, 4, 6, 1, true>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &ThreadedAdapter<CallbackCast(Or<29, 4, 4>)>>(),
++NWFuseBranch<CallbackCast(NWFollowLink), &ThreadedAdapter<CallbackCast(Mfspr)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 28, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 29, 11>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_sum0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_sum0)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 28, 11>, &LoadIntDR<u32, true, 29, 11>, &LoadIntDR<u32, true, 28, 11, &LoadIntDR<u32, true, 29, 11>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Rlwinm<27, 27>), &ThreadedAdapter<CallbackCast(Lfs<true, 7, 4>)>>(),
++NWFuse<CallbackCast(Rlwinm<27, 27>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuse<CallbackCast(AddImm<19, 19>), &ThreadedAdapter<CallbackCast(AddImm<18, 18>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_frspx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>(),
++NWFuseBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fnmsubsx), &ThreadedAdapter<CallbackCast(AddImm<12, 12>)>>(),
++NWFuseBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<21, 21>)>>(),
++NWFuse<CallbackCast(AddImm<21, 21>), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<20, 20>)>>(),
++NWFuse<CallbackCast(AddImm<20, 20>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuse<CallbackCast(AddImm<18, 18>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::fctiwzx, false>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 30, 1>), &PsqStoreDR<false>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 31, 1>), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::mtmsr, true>), &EndBlockDispatch>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmrx>), &FastExitLinked<4, false, true, 3u>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>), &ThreadedAdapter<CallbackCast(LoadIntN<u32, false, 1, true>)>>(),
++NWFuse<CallbackCast(LoadIntN<u32, false, 1, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuse<CallbackCast(Li<31>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&fpfast::NWFp_fsubsx>)>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fsubsx>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::stfiwx, false>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::stfiwx, false>), &FastExitLinked<6, false, true, 3u>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 10, 1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_frspx), &ThreadedAdapter<CallbackCast(Stfs<true, 4, 1>)>>(),
++NWFuse<CallbackCast(NWFollowLink), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 6, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&fpfast::NWFp_frsqrtex>), &ThreadedAdapter<CallbackCast(Lfd<true, 7, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 7, 2>), &ThreadedAdapter<CallbackCast(Lfd<true, 6, 2>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 4, 1>), &ThreadedAdapter<CallbackCast(Lfs<true, 8, 1>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&fpfast::NWFp_fsubsx>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 4, 2>), &CmpExit<4, -1, -1, -1, 1, false>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 8, 1>), &ThreadedAdapter<CallbackCast(Stfs<true, 9, 30>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 27, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 28, 11>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 27, 11>, &LoadIntDR<u32, true, 28, 11>, &LoadIntDR<u32, true, 27, 11, &LoadIntDR<u32, true, 28, 11>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 31, 11>), &FastExitBclr<true, false, 3u>>(),
++NWFuse<CallbackCast(AddImm<8, 7>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 8, 4>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 8, 4>), &LoadIntDR<u32, true, 7, 4>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 7, 4>, &CmpExit<1, 0, 8, 7, 0, true>, &LoadIntDR<u32, true, 7, 4, &CmpExit<1, 0, 8, 7, 0, true>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &PsqLoadDR<true, 7, 0, 1>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 11>, &LoadIntDR<u32, true, 0, 1>, &LoadIntDR<u32, true, 31, 11, &LoadIntDR<u32, true, 0, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Rlwinm<5, 6>), &LoadIntDR<u32, true, 4, 13>>(),
++NWFuse<CallbackCast(Li<7>), &ThreadedAdapter<CallbackCast(Li<8>)>>(),
++NWFuseEntry{&PsqLoadDR<true, 7, 0, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>, &PsqLoadDR<true, 7, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &PsqStoreDR<true>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_sum0), &PsqStoreDR<false>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 3>, &CmpExit<2, 0, 0, 0, 2, true>, &LoadIntDR<u32, true, 0, 3, &CmpExit<2, 0, 0, 0, 2, true>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 28, 1>, &ThreadedAdapter<CallbackCast(Mtspr)>, &LoadIntDR<u32, true, 28, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(Li<8>), &ThreadedAdapter<CallbackCast(Li<9>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(AddImm<11, 1>)>>(),
++NWFuse<CallbackCast(AddImm<30, 30>), &ThreadedAdapter<CallbackCast(Cmpi<0, 30>)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(Li<6>)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(Li<6>)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_ps_madds0>), &PsqStoreDR<true>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(Stwu<true>)>>(),
++NWFuse<CallbackCast(Li<6>), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 14, 1>), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseEntry{&LoadIntDR<u8, true, 0, 3>, &CmpExit<3, 0, 0, 0, 2, false>, &LoadIntDR<u8, true, 0, 3, &CmpExit<3, 0, 0, 0, 2, false>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(Lfd<true, 31, 1>), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 28, 1>), &ThreadedAdapter<CallbackCast(Or<28, 3, 3>)>>(),
++NWFuseBranch<CallbackCast(fpfast::NWFp_ps_muls0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 31, 1>), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &ThreadedAdapter<CallbackCast(Stfd<true, 14, 1>)>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(Stfd<true, 14, 1>)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseBranch<CallbackCast(Stfd<true, 15, 1>), &ThreadedAdapter<CallbackCast(AddImm<6, 6>)>>(),
++NWFuse<CallbackCast(AddImm<6, 6>), &ThreadedAdapter<CallbackCast(Stfd<true, 31, 1>)>>(),
++NWFuseBranch<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(Lfd<true, 14, 1>)>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 14, 1>), &PsqStoreDR<false>>(),
++NWFuseBranch<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(Lfd<true, 15, 1>)>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 15, 1>), &PsqStoreDR<false>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &PsqStoreDR<false>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 30, 1>, &ThreadedAdapter<CallbackCast(Mtspr)>, &LoadIntDR<u32, true, 30, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u8, true, 0, 31>, &CmpExit<3, 0, 0, 0, 2, true>, &LoadIntDR<u8, true, 0, 31, &CmpExit<3, 0, 0, 0, 2, true>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Or<-1, -1, -1>), &ThreadedAdapter<CallbackCast(Or<-1, -1, -1>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 3>, &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 5>)>, &LoadIntDR<u32, true, 0, 3, &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 5>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Cmpi<0, 30>), &ThreadedAdapter<CallbackCast(AddImm<31, 31>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>(),
++NWFuse<CallbackCast(AddImm<3, 1>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuse<CallbackCast(Stwu<true>), &ThreadedAdapter<CallbackCast(CheckFPU)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, -1, -1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Stfd<true, -1, -1>>), &PsqStoreDR<false>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 31, 1>), &ThreadedAdapter<CallbackCast(Or<31, 3, 3>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 30, 1>), &ThreadedAdapter<CallbackCast(Or<30, 5, 5>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_msub), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &ThreadedAdapter<CallbackCast(Lfs<true, -1, -1>)>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 31, 1>), &PsqStoreDR<false>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fnmsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::mulli, false>), &ThreadedAdapter<CallbackCast(Add<-1, -1, -1>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 3, 2>, &LoadIntDR<u32, true, 0, 3>, &LoadIntDR<u32, true, 3, 2, &LoadIntDR<u32, true, 0, 3>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(Li<5>), &ThreadedAdapter<CallbackCast(StoreIntA<u8, true, true, 0, 5>)>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 29, 1>), &PsqStoreDR<false>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 30, 1>), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(Stfd<true, 31, 1>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 1>, &LoadIntDR<u32, true, 0, 1>, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 0, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Direct<&Interpreter::lmw, false>), &LoadIntDR<u32, true, 0, 1>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 5>), &LoadIntDR<u32, true, 0, 3>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::subfx, false>), &FastExitLinked<2, false, false, 3u>>(),
++NWFuse<CallbackCast(Or<30, 5, 5>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 29, 1>)>>(),
++NWFuseEntry{&PsqLoadDR<false, 7, 0, 1>, &PsqLoadDR<false, 7, 1, 1>, &PsqLoadDR<false, 7, 0, 1, &PsqLoadDR<false, 7, 1, 1>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(AddImm<4, 4>), &CmpExit<3, 0, 4, 0, 2, false>>(),
++NWFuseBranch<CallbackCast(Cmpl<0, 0, 8>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::subfx, false>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &ThreadedAdapter<CallbackCast(Fcmp<true>)>>(),
++NWFuse<CallbackCast(Li<4>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuse<CallbackCast(AddImm<10, 10>), &ThreadedAdapter<CallbackCast(AddImm<11, 11>)>>(),
++NWFuseBranch<CallbackCast(CheckFPU), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::fctiwzx, false>)>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 1, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>, &PsqLoadDR<false, 0, 1, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(Or<29, 4, 4>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 28, 1>)>>(),
++NWFuse<CallbackCast(Li<5>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 26, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 27, 11>)>>(),
++NWFuse<CallbackCast(Rlwinm<4, 8>), &ThreadedAdapter<CallbackCast(Add<9, 8, 7>)>>(),
++NWFuse<CallbackCast(Add<9, 8, 7>), &ThreadedAdapter<CallbackCast(AddImm<4, 4>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::subfx, false>), &ThreadedAdapter<CallbackCast(Add<10, 10, 7>)>>(),
++NWFuseBranch<CallbackCast(Add<10, 10, 7>), &ThreadedAdapter<CallbackCast(Rlwinm<5, 0>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 26, 11>, &LoadIntDR<u32, true, 27, 11>, &LoadIntDR<u32, true, 26, 11, &LoadIntDR<u32, true, 27, 11>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 4, 1>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&Lfd<true, -1, -1>>)>>(),
++NWFuse<CallbackCast(AddImm<5, 1>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 28, 9>, &ThreadedAdapter<CallbackCast(Rlwinm<27, 27>)>, &LoadIntDR<u32, true, 28, 9, &ThreadedAdapter<CallbackCast(Rlwinm<27, 27>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 7, 4>, &ThreadedAdapter<CallbackCast(AddImm<8, 7>)>, &LoadIntDR<u32, true, 7, 4, &ThreadedAdapter<CallbackCast(AddImm<8, 7>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmaddx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(LoadIntN<u32, false, 2, true>)>>(),
++NWFuseBranch<CallbackCast(LoadIntN<u32, false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>(),
++NWFuse<CallbackCast(Rlwinm<0, 0>), &ThreadedAdapter<CallbackCast(Rlwimi)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 0, 30>), &ThreadedAdapter<CallbackCast(Lfs<true, 0, 2>)>>(),
++NWFuse<CallbackCast(AddImm<25, 25>), &ThreadedAdapter<CallbackCast(AddImm<23, 23>)>>(),
++NWFuse<CallbackCast(Li<3>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 4, 2>), &ThreadedAdapter<CallbackCast(Lfd<true, 0, 1>)>>(),
++NWFuse<CallbackCast(NWFollowLink), &ThreadedAdapter<CallbackCast(CheckFPU)>>(),
++NWFuseBranch<CallbackCast(fpfast::NWFp_fsubsx), &ThreadedAdapter<CallbackCast(Lfs<true, 5, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 0, 2>), &ThreadedAdapter<CallbackCast(Stfs<true, 0, 30>)>>(),
++NWFuse<CallbackCast(AddImm<0, 4>), &CmpExit<3, 0, 0, 0, 2, true>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_merge00), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_merge00)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(Li<0>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 6, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fsubsx)>>(),
++NWFuse<CallbackCast(AddImm<29, 29>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>)>>(),
++NWFuse<CallbackCast(Rlwimi), &ThreadedAdapter<CallbackCast(Li<0>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fdivsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmsubsx)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 5, 2>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 5, 2>), &ThreadedAdapter<CallbackCast(Lfs<true, 1, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 1, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmsubsx)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 0, 1>), &ThreadedAdapter<CallbackCast(Lfs<true, 6, 2>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 9, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 0, 30>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 0, 30>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 4, 2>), &ThreadedAdapter<CallbackCast(Stfs<true, 4, 30>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 4, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 10, 30>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 8, 30>), &ThreadedAdapter<CallbackCast(Lfs<true, 6, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 6, 2>), &ThreadedAdapter<CallbackCast(Lfs<true, 5, 2>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, 4, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmsubsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fdivsx)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 9, 30>), &ThreadedAdapter<CallbackCast(AddImm<4, 4>)>>(),
++NWFuse<CallbackCast(AddImm<4, 4>), &ThreadedAdapter<CallbackCast(Stfs<true, 0, 30>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 0, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 10, 30>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 8, 30>), &FastExitLinked<6, false, true, 3u>>(),
++NWFuse<CallbackCast(StoreIntA<u8, true, true, 5, 3>), &ThreadedAdapter<CallbackCast(Rlwinm<5, 6>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_mul), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_msub)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&Stfd<true, -1, -1>>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &ThreadedAdapter<CallbackCast(Stfs<true, 0, 1>)>>(),
++NWFuse<CallbackCast(Or<3, 31, 31>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, -1, -1>, &ThreadedAdapter<CallbackCast(Rlwimi)>, &LoadIntDR<u32, true, -1, -1, &ThreadedAdapter<CallbackCast(Rlwimi)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Or<3, 31, 31>), &LoadIntDR<u32, true, 31, 1>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::fctiwzx, false>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 31, 1>), &ThreadedAdapter<CallbackCast(Or<31, 6, 6>)>>(),
++NWFuse<CallbackCast(AddImm<8, 8>), &ThreadedAdapter<CallbackCast(AddImm<7, 7>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfd<true, -1, -1>>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 29, 1>)>>(),
++NWFuse<CallbackCast(Rlwinm<4, 3>), &ThreadedAdapter<CallbackCast(AddImm<0, 4>)>>(),
++NWFuse<CallbackCast(Or<31, 6, 6>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 1>)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(Cmp<0, 10, 14>)>>(),
++NWFuse<CallbackCast(Cmp<0, 10, 14>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(AddImm<9, 9>)>>(),
++NWFuse<CallbackCast(AddImm<9, 9>), &ThreadedAdapter<CallbackCast(Cmp<1, 9, 14>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 30, 28>, &LoadIntDR<u32, true, 29, 28>, &LoadIntDR<u32, true, 30, 28, &LoadIntDR<u32, true, 29, 28>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 29, 28>, &ThreadedAdapter<CallbackCast(Add<31, 22, 30>)>, &LoadIntDR<u32, true, 29, 28, &ThreadedAdapter<CallbackCast(Add<31, 22, 30>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Add<31, 22, 30>), &ThreadedAdapter<CallbackCast(AddImm<29, 29>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &ThreadedAdapter<CallbackCast(Cmp<0, 29, 31>)>>(),
++NWFuse<CallbackCast(Cmp<0, 29, 31>), &ThreadedAdapter<CallbackCast(Stfs<true, 12, 29>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 12, 29>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 29, 30>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(Cmp<0, 21, 25>)>>(),
++NWFuse<CallbackCast(Cmp<0, 21, 25>), &ThreadedAdapter<CallbackCast(Cmp<1, 20, 25>)>>(),
++NWFuse<CallbackCast(Cmp<1, 20, 25>), &ThreadedAdapter<CallbackCast(AddImm<19, 19>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &ThreadedAdapter<CallbackCast(Cmp<5, 19, 24>)>>(),
++NWFuse<CallbackCast(Cmp<5, 19, 24>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(Cmp<6, 18, 24>)>>(),
++NWFuse<CallbackCast(Cmp<6, 18, 24>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<17, 17>)>>(),
++NWFuse<CallbackCast(AddImm<17, 17>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<16, 16>)>>(),
++NWFuse<CallbackCast(AddImm<16, 16>), &ThreadedAdapter<CallbackCast(Cmp<0, 17, 23>)>>(),
++NWFuse<CallbackCast(Cmp<0, 17, 23>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_faddsx>), &ThreadedAdapter<CallbackCast(Cmp<1, 16, 23>)>>(),
++NWFuse<CallbackCast(Cmp<1, 16, 23>), &LoadIntDR<u32, true, 26, 27>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 26, 27>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>, &LoadIntDR<u32, true, 26, 27, &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<12, 12>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(Cmp<5, 12, 15>)>>(),
++NWFuse<CallbackCast(Cmp<5, 12, 15>), &ThreadedAdapter<CallbackCast(AddImm<11, 11>)>>(),
++NWFuse<CallbackCast(AddImm<11, 11>), &LoadIntDR<u32, true, 26, 27>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 26, 27>, &ThreadedAdapter<CallbackCast(Cmp<6, 11, 15>)>, &LoadIntDR<u32, true, 26, 27, &ThreadedAdapter<CallbackCast(Cmp<6, 11, 15>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Cmp<6, 11, 15>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<8, 8>)>>(),
++NWFuse<CallbackCast(AddImm<7, 7>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fnmsubsx), &ThreadedAdapter<CallbackCast(AddImm<10, 10>)>>(),
++NWFuse<CallbackCast(AddImm<10, 10>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &CmpExit<4, -1, -1, -1, 1, false>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::xoris, false>), &ThreadedAdapter<CallbackCast(CheckFPU)>>(),
++NWFuse<CallbackCast(Cmp<1, 9, 14>), &ThreadedAdapter<CallbackCast(Lfd<true, 10, 1>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 26, 27>, &ThreadedAdapter<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>)>, &LoadIntDR<u32, true, 26, 27, &ThreadedAdapter<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fnmsubsx), &LoadIntDR<u32, true, 31, 27>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 27>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>, &LoadIntDR<u32, true, 31, 27, &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(Cmp<5, 8, 31>)>>(),
++NWFuse<CallbackCast(Cmp<5, 8, 31>), &ThreadedAdapter<CallbackCast(Cmp<6, 7, 31>)>>(),
++NWFuseBranch<CallbackCast(Cmp<6, 7, 31>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::fctiwzx, false>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &ThreadedAdapter<CallbackCast(CheckFPU)>>(),
++NWFuse<CallbackCast(Stwu<true>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 1>)>>(),
++NWFuse<CallbackCast(Li<0>), &ThreadedAdapter<CallbackCast(Li<5>)>>(),
++NWFuse<CallbackCast(AddImm<4, 1>), &ThreadedAdapter<CallbackCast(AddImm<5, 1>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::andx, false>), &FastExitLinked<4, false, true, 3u>>(),
++NWFuse<CallbackCast(Or<4, 29, 29>), &ThreadedAdapter<CallbackCast(Or<5, 30, 30>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 1>, &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>, &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 29, 1>, &ThreadedAdapter<CallbackCast(Mtspr)>, &LoadIntDR<u32, true, 29, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(Direct<&Interpreter::dcbst, false>), &ThreadedAdapter<CallbackCast(AddImm<3, 3>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfd<true, -1, -1>>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fsubsx)>>(),
++NWFuse<CallbackCast(StoreIntA<u8, true, true, 0, 5>), &ThreadedAdapter<CallbackCast(Li<0>)>>(),
++NWFuseBranch<CallbackCast(LoadIntN<u32, false, 2, true>), &ThreadedAdapter<CallbackCast(CheckFPU)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 31, 1>), &ThreadedAdapter<CallbackCast(Li<31>)>>(),
++NWFuseEntry{&LoadIntDR<u8, true, 0, 13>, &CmpExit<3, 0, 0, 0, 2, true>, &LoadIntDR<u8, true, 0, 13, &CmpExit<3, 0, 0, 0, 2, true>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<5, 5>), &FastExitLinked<6, false, true, 3u>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::fctiwzx, false>), &ThreadedAdapter<CallbackCast(Stfd<true, 0, 1>)>>(),
++NWFuse<CallbackCast(Or<5, 30, 30>), &ThreadedAdapter<CallbackCast(Or<6, 31, 31>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::mullwx, false>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::srawix, false>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::slwx, false>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::andx, false>)>>(),
++NWFuse<CallbackCast(Mfspr), &ThreadedAdapter<CallbackCast(Li<3>)>>(),
++NWFuse<CallbackCast(AddImm<3, 25>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseBranch<CallbackCast(LoadIntN<u16, true, 0, true>), &CmpExit<0, 0, 23, 0, 0, true>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>(),
++NWFuse<CallbackCast(AddImm<23, 23>), &ThreadedAdapter<CallbackCast(LoadIntN<u16, true, 0, true>)>>(),
++NWFuse<CallbackCast(Or<6, 31, 31>), &ThreadedAdapter<CallbackCast(AddImm<3, 25>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 12, 3>, &LoadIntDR<u32, true, 12, 12>, &LoadIntDR<u32, true, 12, 3, &LoadIntDR<u32, true, 12, 12>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_merge00), &PsqStoreDR<false>>(),
++NWFuse<CallbackCast(Or<28, 3, 3>), &LoadIntDR<u8, true, 0, 3>>(),
++NWFuse<CallbackCast(StoreIntA<u8, true, true, 26, 13>), &ThreadedAdapter<CallbackCast(Or<4, 29, 29>)>>(),
++NWFuseBranch<CallbackCast(Li<3>), &FastExitBclr<true, false, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuse<CallbackCast(AddImm<7, 7>), &ThreadedAdapter<CallbackCast(AddImm<8, 8>)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &LoadIntDR<u32, true, 0, 3>>(),
++NWFuseBranch<CallbackCast(LoadIntN<u16, true, 0, true>), &ThreadedAdapter<CallbackCast(LoadIntN<u16, true, 0, true>)>>(),
++NWFuse<CallbackCast(LoadIntN<u8, false, 1, true>), &ThreadedAdapter<CallbackCast(LoadIntN<u8, false, 1, true>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::addex, false>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::addex, false>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseEntry{&LoadIntDR<u8, true, 0, 24>, &ThreadedAdapter<CallbackCast(Rlwinm<3, 3>)>, &LoadIntDR<u8, true, 0, 24, &ThreadedAdapter<CallbackCast(Rlwinm<3, 3>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 3, 1>, &ThreadedAdapter<CallbackCast(Rlwinm<3, 3>)>, &LoadIntDR<u32, true, 3, 1, &ThreadedAdapter<CallbackCast(Rlwinm<3, 3>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<0, 3>), &LoadIntDR<u32, true, 3, 1>>(),
++NWFuse<CallbackCast(Rlwinm<3, 3>), &CmpExit<0, 0, 3, 0, 1, true>>(),
++NWFuseBranch<CallbackCast(Add<11, 4, 7>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::subfx, false>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::subfx, false>), &ThreadedAdapter<CallbackCast(Add<12, 12, 7>)>>(),
++NWFuse<CallbackCast(Add<12, 12, 7>), &ThreadedAdapter<CallbackCast(Rlwinm<5, 0>)>>(),
++NWFuseBranch<CallbackCast(Rlwinm<0, 0>), &ThreadedAdapter<CallbackCast(LoadIntN<u32, false, 2, true>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 5, 13>, &LoadIntDR<u32, true, 4, 5>, &LoadIntDR<u32, true, 5, 13, &LoadIntDR<u32, true, 4, 5>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<30, 30>), &ThreadedAdapter<CallbackCast(AddImm<31, 31>)>>(),
++NWFuse<CallbackCast(AddImm<3, 3>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 1>, &ThreadedAdapter<CallbackCast(Mtspr)>, &LoadIntDR<u32, true, 31, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Direct<&Interpreter::mulli, false>), &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>>(),
++NWFuse<CallbackCast(AddImm<8, 8>), &ThreadedAdapter<CallbackCast(AddImm<9, 9>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::srawix, false>), &ThreadedAdapter<CallbackCast(Add<-1, -1, -1>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 3>, &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 1>)>, &LoadIntDR<u32, true, 0, 3, &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 1>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<4, 1>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 29, 1>, &LoadIntDR<u32, true, 0, 1>, &LoadIntDR<u32, true, 29, 1, &LoadIntDR<u32, true, 0, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Li<4>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 1>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 31>, &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mulli, false>)>, &LoadIntDR<u32, true, 0, 31, &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mulli, false>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(AddImm<0, 3>), &ThreadedAdapter<CallbackCast(StoreIntN<u16, 2, true>)>>(),
++NWFuse<CallbackCast(AddImm<3, 1>), &ThreadedAdapter<CallbackCast(AddImm<4, 1>)>>(),
++NWFuse<CallbackCast(Mfspr), &ThreadedAdapter<CallbackCast(Li<4>)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::addic_rc, false>), &ThreadedAdapter<CallbackCast(AddImm<5, 5>)>>(),
++NWFuseEntry{&LoadIntDR<u16, true, 11, 5>, &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mulli, false>)>, &LoadIntDR<u16, true, 11, 5, &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mulli, false>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 30, 1>), &ThreadedAdapter<CallbackCast(Or<30, 4, 4>)>>(),
++NWFuseBranch<CallbackCast(Li<3>), &ThreadedAdapter<CallbackCast(StoreIntA<u8, true, true, 0, 3>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, -1, -1>, &ThreadedAdapter<CallbackCast(RlwinmRc)>, &LoadIntDR<u32, true, -1, -1, &ThreadedAdapter<CallbackCast(RlwinmRc)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(CheckFPU), &PsqLoadDR<false, 7, 1, 1>>(),
++NWFuse<CallbackCast(Li<0>), &LoadIntDR<u32, true, -1, -1>>(),
++NWFuseBranch<CallbackCast(CheckIdle), &EndBlockLinked>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>(),
++NWFuseBranch<CallbackCast(Li<0>), &ThreadedAdapter<CallbackCast(Stfd<true, 1, 1>)>>(),
++NWFuseBranch<CallbackCast(CheckFPU), &PsqStoreDR<false>>(),
++NWFuse<CallbackCast(Rlwinm<3, 3>), &FastExitBclr<true, false, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_mul), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madd)>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 0, 1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fsubsx)>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 28, 1>), &PsqStoreDR<false>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 29, 1>), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 25, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 26, 11>)>>(),
++NWFuse<CallbackCast(AddImm<0, 3>), &CmpExit<3, 0, 0, 0, 2, true>>(),
++NWFuseEntry{&LoadIntDR<u16, true, 10, 5>, &LoadIntDR<u16, true, 11, 5>, &LoadIntDR<u16, true, 10, 5, &LoadIntDR<u16, true, 11, 5>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 25, 11>, &LoadIntDR<u32, true, 26, 11>, &LoadIntDR<u32, true, 25, 11, &LoadIntDR<u32, true, 26, 11>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Li<3>), &LoadIntDR<u32, true, 0, 1>>(),
++NWFuse<CallbackCast(Rlwinm<3, 4>), &FastExitBclr<true, false, 3u>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::mfmsr, false>), &ThreadedAdapter<CallbackCast(Rlwinm<4, 3>)>>(),
++NWFuseBranch<CallbackCast(Rlwinm<4, 3>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mtmsr, true>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::andx, false>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fnmsubsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>(),
++NWFuse<CallbackCast(Add<-1, -1, -1>), &ThreadedAdapter<CallbackCast(Add<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(Cmpi<0, 3>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mfmsr, false>)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::mfmsr, false>), &FastExitLinked<4, false, true, 3u>>(),
++NWFuse<CallbackCast(NWFollowLink), &LoadIntDR<u32, true, 3, 3>>(),
++NWFuseBranch<CallbackCast(Stfd<true, 1, 1>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 1>)>>(),
++NWFuseBranch<CallbackCast(Lfs<true, -1, -1>), &ThreadedAdapter<CallbackCast(Lfs<true, -1, -1>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &ThreadedAdapter<CallbackCast(AddImm<28, 28>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 30, 1>, &LoadIntDR<u32, true, 0, 1>, &LoadIntDR<u32, true, 30, 1, &LoadIntDR<u32, true, 0, 1>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseBranch<CallbackCast(Stfd<true, 0, 1>), &LoadIntDR<u32, true, 0, 1>>(),
++NWFuse<CallbackCast(AddImm<7, 7>), &FastExitLinked<6, false, true, 3u>>(),
++NWFuse<CallbackCast(Li<0>), &ThreadedAdapter<CallbackCast(Li<3>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 3>, &ThreadedAdapter<CallbackCast(RlwinmRc)>, &LoadIntDR<u32, true, 0, 3, &ThreadedAdapter<CallbackCast(RlwinmRc)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Li<0>), &LoadIntDR<u32, true, 4, 2>>(),
++NWFuse<CallbackCast(LoadIntN<u8, false, 1, true>), &CmpExit<1, 0, 3, 0, 2, true>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &ThreadedAdapter<CallbackCast(Or<29, 3, 3>)>>(),
++NWFuseBranch<CallbackCast(Li<3>), &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>>(),
++NWFuseBranch<CallbackCast(NWFpuChecked<&Fcmp<true>>), &FastExitLinked<2, false, false, 3u>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 1, 1>, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_merge10)>, &PsqLoadDR<false, 0, 1, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_merge10)>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_merge10), &PsqLoadDR<false, 0, 0, 1>>(),
++NWFuse<CallbackCast(Li<4>), &ThreadedAdapter<CallbackCast(Li<0>)>>(),
++NWFuse<CallbackCast(Li<3>), &ThreadedAdapter<CallbackCast(Li<0>)>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 1>, &CmpExit<2, 0, 0, 0, 2, false>, &LoadIntDR<u32, true, 0, 1, &CmpExit<2, 0, 0, 0, 2, false>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(NWFollowLink), &ThreadedAdapter<CallbackCast(Cmpi<0, 3>)>>(),
++NWFuse<CallbackCast(Cmpi<0, 29>), &ThreadedAdapter<CallbackCast(AddImm<30, 30>)>>(),
++NWFuseBranch<CallbackCast(Rlwinm<0, 3>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::srawix, false>)>>(),
++NWFuse<CallbackCast(NWFollowLink), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mfmsr, false>)>>(),
++NWFuse<CallbackCast(StoreIntA<u8, true, true, 0, 3>), &ThreadedAdapter<CallbackCast(StoreIntA<u8, true, true, 0, 3>)>>(),
++NWFuseBranch<CallbackCast(Add<-1, -1, -1>), &ThreadedAdapter<CallbackCast(LoadIntN<u32, false, 2, true>)>>(),
++NWFuse<CallbackCast(AddImm<29, 29>), &ThreadedAdapter<CallbackCast(AddImm<28, 28>)>>(),
++NWFuse<CallbackCast(AddImm<29, 29>), &ThreadedAdapter<CallbackCast(Cmpi<0, 29>)>>(),
++NWFuseBranch<CallbackCast(BcCond<2>), &ThreadedAdapter<CallbackCast(CheckIdle)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>(),
++NWFuse<CallbackCast(Li<0>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::mulli, false>), &LoadIntDR<u32, true, -1, -1>>(),
++NWFuseBranch<CallbackCast(StoreIntN<u16, 2, true>), &LoadIntDR<u32, true, 0, 31>>(),
++NWFuse<CallbackCast(Cmpi<0, 0>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 1>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::fctiwzx, false>), &ThreadedAdapter<CallbackCast(Stfd<true, 2, 1>)>>(),
++NWFuse<CallbackCast(Li<0>), &ThreadedAdapter<CallbackCast(Rlwimi)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 0, 4>), &ThreadedAdapter<CallbackCast(StoreIntA<u8, true, true, 6, 3>)>>(),
++NWFuse<CallbackCast(AddImm<30, 30>), &FastExitLinked<2, false, true, 3u>>(),
++NWFuseBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<10, 10>)>>(),
++NWFuse<CallbackCast(CheckFPU), &PsqLoadDR<false, 7, 0, 1>>(),
++NWFuse<CallbackCast(Or<3, 31, 31>), &ThreadedAdapter<CallbackCast(Li<4>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_add), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>(),
++NWFuseBranch<CallbackCast(LoadIntN<u32, false, 2, true>), &ThreadedAdapter<CallbackCast(RlwinmRc)>>(),
++NWFuse<CallbackCast(StoreIntA<u8, true, true, 5, 3>), &LoadIntDR<u32, true, 4, 13>>(),
++NWFuseEntry{&LoadIntDR<u16, true, 0, 16>, &ThreadedAdapter<CallbackCast(StoreIntA<u16, true, true, 0, 4>)>, &LoadIntDR<u16, true, 0, 16, &ThreadedAdapter<CallbackCast(StoreIntA<u16, true, true, 0, 4>)>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&PsqLoadDR<false, 7, 1, 1>, &PsqLoadDR<false, 7, 1, 1>, &PsqLoadDR<false, 7, 1, 1, &PsqLoadDR<false, 7, 1, 1>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(Direct<&Interpreter::xoris, false>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 1>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuseBranch<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::fctiwzx, false>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_add), &PsqStoreDR<false>>(),
++NWFuseBranch<CallbackCast(Lfs<true, -1, -1>), &FastExitLinked<4, false, true, 3u>>(),
++NWFuse<CallbackCast(Li<7>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>(),
++NWFuseBranch<CallbackCast(StoreIntA<u32, true, true, 7, 3>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 7, 3>)>>(),
++NWFuseBranch<CallbackCast(Lfd<true, 4, 1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fsubsx)>>(),
++NWFuse<CallbackCast(AddImm<28, 28>), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(Stfs<true, 12, 28>)>>(),
++NWFuseBranch<CallbackCast(Stfs<true, 12, 28>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(AddImm<19, 19>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(AddImm<12, 12>), &FastExitLinked<4, false, false, 3u>>(),
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(AddImm<11, 11>)>>(),
++NWFuse<CallbackCast(AddImm<11, 11>), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(AddImm<10, 10>), &ThreadedAdapter<CallbackCast(AddImm<9, 9>)>>(),
++NWFuse<CallbackCast(AddImm<9, 9>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>(),
++NWFuseBranch<CallbackCast(Rlwinm<10, 4>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::addcx, false>)>>(),
++NWFuseBranch<CallbackCast(Direct<&Interpreter::addcx, false>), &ThreadedAdapter<CallbackCast(Add<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(Add<-1, -1, -1>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::mcrxr, false>)>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::mcrxr, false>), &ThreadedAdapter<CallbackCast(AddImm<5, 5>)>>(),
++NWFuse<CallbackCast(AddImm<5, 5>), &ThreadedAdapter<CallbackCast(Lfs<true, -1, -1>)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(Cmp<-1, -1, -1>)>>(),
++NWFuse<CallbackCast(Cmp<-1, -1, -1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(AddImm<30, 30>)>>(),
++NWFuse<CallbackCast(AddImm<30, 30>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>), &ThreadedAdapter<CallbackCast(Rlwinm<9, 5>)>>(),
++NWFuse<CallbackCast(Dcbi), &NWFused<CallbackCast(AddImm<3, 3>), &FastExitLinked<6, false, true, 3u>>>(),
++NWFuse<CallbackCast(Mtspr), &NWFused<CallbackCast(AddImm<1, 1>), &FastExitBclr<true, false, 3u>>>(),
++NWFuse<CallbackCast(NWFollowLink), &NWFused<CallbackCast(Stwu<true>), &ThreadedAdapter<CallbackCast(Mfspr)>>>(),
++NWFuse<CallbackCast(Stwu<true>), &NWFusedBranch<CallbackCast(Mfspr), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 1>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 1>, &NWFused<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>, &LoadIntDR<u32, true, 0, 1, &NWFused<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::dcbf, false>), &NWFused<CallbackCast(AddImm<3, 3>), &FastExitLinked<6, false, true, 3u>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_muls0), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_muls0), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFusedBranch<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFusedBranch<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &NWFused<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fnmsubx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &NWFused<CallbackCast(fpfast::NWFp_fnmsubx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fnmsubx), &NWFused<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>>(),
++NWFuse<CallbackCast(StoreIntN<u8, 1, true>), &NWFused<CallbackCast(Direct<&Interpreter::addic_rc, false>), &FastExitLinked<4, false, false, 3u>>>(),
++NWFuse<CallbackCast(LoadIntN<u8, false, 1, true>), &NWFused<CallbackCast(StoreIntN<u8, 1, true>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::addic_rc, false>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>>(),
++NWFuse<CallbackCast(Rlwinm<5, 0>), &NWFused<CallbackCast(Add<4, 6, 6>), &ThreadedAdapter<CallbackCast(Add<6, 5, 4>)>>>(),
++NWFuse<CallbackCast(Add<4, 6, 6>), &NWFused<CallbackCast(Add<6, 5, 4>), &ThreadedAdapter<CallbackCast(Add<0, 0, 0>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>>(),
++NWFuse<CallbackCast(Add<6, 5, 4>), &NWFused<CallbackCast(Add<0, 0, 0>), &ThreadedAdapter<CallbackCast(Rlwinm<7, 7>)>>>(),
++NWFuse<CallbackCast(Add<0, 0, 0>), &NWFused<CallbackCast(Rlwinm<7, 7>), &ThreadedAdapter<CallbackCast(Cmpi<0, 7>)>>>(),
++NWFuse<CallbackCast(Rlwinm<7, 7>), &NWFusedBranch<CallbackCast(Cmpi<0, 7>), &ThreadedAdapter<CallbackCast(BcCond<2>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 1>, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 30, 1>>, &LoadIntDR<u32, true, 0, 1, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 30, 1>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(Mfspr), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 1>)>>>(),
++NWFuse<CallbackCast(CheckFPU), &NWFusedBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fnmsubsx)>>>(),
++NWFuse<CallbackCast(LoadFloatN<false, 2, true>), &NWFused<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 1>, &LoadIntDR<u32, true, 30, 1, &LoadIntDR<u32, true, 29, 1>>, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 30, 1, &LoadIntDR<u32, true, 29, 1>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &NWFused<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &NWFused<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<true, 7, 0, 1>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 3, 4>, &NWFused<CallbackCast(AddImm<0, 3>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 4>)>>, &LoadIntDR<u32, true, 3, 4, &NWFused<CallbackCast(AddImm<0, 3>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 4>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 4, 13>, &LoadIntDR<u32, true, 3, 4, &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>>, &LoadIntDR<u32, true, 4, 13, &LoadIntDR<u32, true, 3, 4, &ThreadedAdapter<CallbackCast(AddImm<0, 3>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Cmp<0, 11, 6>), &NWFused<CallbackCast(Or<5, 11, 11>), &ThreadedAdapter<CallbackCast(Add<8, 9, 7>)>>>(),
++NWFuse<CallbackCast(Or<5, 11, 11>), &NWFused<CallbackCast(Add<8, 9, 7>), &FastExitLinked<2, false, true, 3u>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &NWFused<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>>(),
++NWFuse<CallbackCast(Fcmp<true>), &NWFusedBranch<CallbackCast(Direct<&Interpreter::cror, false>), &FastExitLinked<4, false, false, 3u>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_sum0), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_sum0), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(AddImm<1, 1>), &NWFusedBranch<CallbackCast(Mtspr), &FastExitBclr<true, false, 3u>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_mul), &PsqStoreDR<false>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_mul), &PsqStoreDR<false>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_sum0)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_sum0), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmsubsx), &NWFused<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fdivsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fdivsx), &NWFused<CallbackCast(fpfast::NWFp_fmaddsx), &CmpExit<4, -1, -1, -1, 0, false>>>(),
++NWFuse<CallbackCast(Stfs<true, 10, 30>), &NWFusedBranch<CallbackCast(Stfs<true, 1, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 8, 30>)>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(AddImm<0, 3>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 4>), &ThreadedAdapter<CallbackCast(StoreIntA<u8, true, true, 5, 3>)>>>(),
++NWFuse<CallbackCast(CheckFPU), &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 29, 11>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 30, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 31, 11>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 29, 11>, &LoadIntDR<u32, true, 30, 11, &LoadIntDR<u32, true, 31, 11>>, &LoadIntDR<u32, true, 29, 11, &LoadIntDR<u32, true, 30, 11, &LoadIntDR<u32, true, 31, 11>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(LoadIntN<u32, false, 2, true>), &NWFused<CallbackCast(Mtspr), &FastExitBcctr<false, 3u>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &NWFused<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &NWFused<CallbackCast(fpfast::NWFp_faddsx), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &NWFused<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>(),
++NWFuseEntry{&PsqLoadDR<true, 7, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>, &PsqLoadDR<true, 7, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 30, 1>, &LoadIntDR<u32, true, 29, 1, &LoadIntDR<u32, true, 28, 1>>, &LoadIntDR<u32, true, 30, 1, &LoadIntDR<u32, true, 29, 1, &LoadIntDR<u32, true, 28, 1>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 12, 12>, &NWFused<CallbackCast(Mtspr), &FastExitBcctr<true, 3u>>, &LoadIntDR<u32, true, 12, 12, &NWFused<CallbackCast(Mtspr), &FastExitBcctr<true, 3u>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(NWFollowLink), &NWFused<CallbackCast(Stwu<true>), &ThreadedAdapter<CallbackCast(Li<0>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 28, 11>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 29, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 11>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 28, 11>, &LoadIntDR<u32, true, 29, 11, &LoadIntDR<u32, true, 30, 11>>, &LoadIntDR<u32, true, 28, 11, &LoadIntDR<u32, true, 29, 11, &LoadIntDR<u32, true, 30, 11>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Lfs<true, 7, 4>), &NWFusedBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>>(),
++NWFuse<CallbackCast(Rlwinm<27, 27>), &NWFusedBranch<CallbackCast(Lfs<true, 7, 4>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &NWFusedBranch<CallbackCast(StoreFloatN<false, 2, true>), &LoadIntDR<u32, true, 27, 4>>>(),
++NWFuse<CallbackCast(Rlwinm<27, 27>), &NWFusedBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>>(),
++NWFuse<CallbackCast(Rlwimi), &NWFused<CallbackCast(Rlwimi), &ThreadedAdapter<CallbackCast(Rlwimi)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &NWFused<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_frspx)>>>(),
++NWFuse<CallbackCast(StoreFloatN<false, 2, true>), &NWFused<CallbackCast(fpfast::NWFp_fnmsubsx), &ThreadedAdapter<CallbackCast(AddImm<12, 12>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmaddsx), &NWFusedBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<21, 21>)>>>(),
++NWFuse<CallbackCast(StoreFloatN<false, 2, true>), &NWFused<CallbackCast(AddImm<21, 21>), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(AddImm<21, 21>), &NWFusedBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(StoreFloatN<false, 2, true>), &NWFusedBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(AddImm<20, 20>)>>>(),
++NWFuse<CallbackCast(LoadFloatN<false, 2, true>), &NWFused<CallbackCast(AddImm<20, 20>), &ThreadedAdapter<CallbackCast(LoadFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(AddImm<19, 19>), &NWFused<CallbackCast(AddImm<18, 18>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmrx)>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fmaddsx>), &NWFused<CallbackCast(LoadIntN<u32, false, 1, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>>(),
++NWFuse<CallbackCast(LoadIntN<u32, false, 1, true>), &NWFused<CallbackCast(fpfast::NWFp_fmaddsx), &ThreadedAdapter<CallbackCast(StoreFloatN<false, 2, true>)>>>(),
++NWFuse<CallbackCast(Li<31>), &NWFused<CallbackCast(NWFpuChecked<&fpfast::NWFp_fsubsx>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::stfiwx, false>)>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fsubsx>), &NWFusedBranch<CallbackCast(Direct<&Interpreter::stfiwx, false>), &FastExitLinked<6, false, true, 3u>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_frsqrtex>), &NWFusedBranch<CallbackCast(Lfd<true, 7, 2>), &ThreadedAdapter<CallbackCast(Lfd<true, 6, 2>)>>>(),
++NWFuse<CallbackCast(Lfd<true, 7, 2>), &NWFusedBranch<CallbackCast(Lfd<true, 6, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>>(),
++NWFuse<CallbackCast(Lfd<true, 6, 2>), &NWFused<CallbackCast(fpfast::NWFp_fmulx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulx), &NWFused<CallbackCast(fpfast::NWFp_frspx), &ThreadedAdapter<CallbackCast(Stfs<true, 4, 1>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_frspx), &NWFusedBranch<CallbackCast(Stfs<true, 4, 1>), &ThreadedAdapter<CallbackCast(Lfs<true, 8, 1>)>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&fpfast::NWFp_fsubsx>), &NWFusedBranch<CallbackCast(Lfs<true, 4, 2>), &CmpExit<4, -1, -1, -1, 1, false>>>(),
++NWFuse<CallbackCast(Stfs<true, 4, 1>), &NWFusedBranch<CallbackCast(Lfs<true, 8, 1>), &ThreadedAdapter<CallbackCast(Stfs<true, 9, 30>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 27, 11>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 28, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 29, 11>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 27, 11>, &LoadIntDR<u32, true, 28, 11, &LoadIntDR<u32, true, 29, 11>>, &LoadIntDR<u32, true, 27, 11, &LoadIntDR<u32, true, 28, 11, &LoadIntDR<u32, true, 29, 11>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 30, 11>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 31, 11>), &FastExitBclr<true, false, 3u>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_faddsx), &NWFusedBranch<CallbackCast(StoreFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &PsqStoreDR<false>>>(),
++NWFuse<CallbackCast(AddImm<8, 7>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 8, 4>), &LoadIntDR<u32, true, 7, 4>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 8, 4>), &LoadIntDR<u32, true, 7, 4, &CmpExit<1, 0, 8, 7, 0, true>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 30, 11>, &LoadIntDR<u32, true, 31, 11, &LoadIntDR<u32, true, 0, 1>>, &LoadIntDR<u32, true, 30, 11, &LoadIntDR<u32, true, 31, 11, &LoadIntDR<u32, true, 0, 1>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 31, 11>, &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, &LoadIntDR<u32, true, 31, 11, &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Rlwinm<5, 6>), &LoadIntDR<u32, true, 4, 13, &LoadIntDR<u32, true, 3, 4>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<true, 7, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>(),
++NWFuseEntry{&PsqLoadDR<true, 7, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>, &PsqLoadDR<true, 7, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &NWFused<CallbackCast(fpfast::NWFp_ps_muls0), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>>(),
++NWFuse<CallbackCast(Li<4>), &NWFused<CallbackCast(Li<5>), &ThreadedAdapter<CallbackCast(Li<6>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 28, 1>, &NWFused<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>, &LoadIntDR<u32, true, 28, 1, &NWFused<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &PsqLoadDR<true, 7, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds1)>>>(),
++NWFuse<CallbackCast(Mfspr), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(AddImm<11, 1>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &NWFused<CallbackCast(fpfast::NWFp_ps_madds0), &PsqLoadDR<true, 7, 0, 1>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(Li<6>), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(Li<6>), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFusedBranch<CallbackCast(Stfd<true, 14, 1>), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFusedBranch<CallbackCast(Stfd<true, 14, 1>), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(Stfd<true, 14, 1>), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(Li<6>)>>>(),
++NWFuse<CallbackCast(Stfd<true, 15, 1>), &NWFused<CallbackCast(AddImm<6, 6>), &ThreadedAdapter<CallbackCast(Stfd<true, 31, 1>)>>>(),
++NWFuse<CallbackCast(AddImm<6, 6>), &NWFusedBranch<CallbackCast(Stfd<true, 31, 1>), &PsqLoadDR<false, 0, 0, 1>>>(),
++NWFuse<CallbackCast(Stfd<true, 31, 1>), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_muls0), &NWFused<CallbackCast(fpfast::NWFp_ps_madds1), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_muls0)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &NWFused<CallbackCast(fpfast::NWFp_ps_muls0), &PsqStoreDR<false>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &NWFusedBranch<CallbackCast(fpfast::NWFp_ps_madds0), &ThreadedAdapter<CallbackCast(Lfd<true, 14, 1>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &NWFusedBranch<CallbackCast(Lfd<true, 14, 1>), &PsqStoreDR<false>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds1), &NWFusedBranch<CallbackCast(Lfd<true, 15, 1>), &PsqStoreDR<false>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_madd), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_madd), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 30, 1>, &NWFused<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>, &LoadIntDR<u32, true, 30, 1, &NWFused<CallbackCast(Mtspr), &ThreadedAdapter<CallbackCast(AddImm<1, 1>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 29, 1>, &LoadIntDR<u32, true, 28, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, &LoadIntDR<u32, true, 29, 1, &LoadIntDR<u32, true, 28, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Li<6>), &NWFused<CallbackCast(Li<7>), &ThreadedAdapter<CallbackCast(Li<8>)>>>(),
++NWFuse<CallbackCast(AddImm<30, 30>), &NWFused<CallbackCast(Cmpi<0, 30>), &ThreadedAdapter<CallbackCast(AddImm<31, 31>)>>>(),
++NWFuse<CallbackCast(Cmpi<0, 30>), &NWFused<CallbackCast(AddImm<31, 31>), &FastExitLinked<2, false, true, 3u>>>(),
++NWFuse<CallbackCast(Stwu<true>), &NWFused<CallbackCast(CheckFPU), &PsqLoadDR<false, 0, 0, 1>>>(),
++NWFuse<CallbackCast(Li<5>), &NWFused<CallbackCast(Li<6>), &ThreadedAdapter<CallbackCast(Li<7>)>>>(),
++NWFuse<CallbackCast(CheckFPU), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(Stfd<true, 14, 1>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 31, 1>, &LoadIntDR<u32, true, 30, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 30, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Li<3>), &NWFused<CallbackCast(Li<4>), &ThreadedAdapter<CallbackCast(Li<5>)>>>(),
++NWFuse<CallbackCast(Mfspr), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(Stwu<true>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 31, 1>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 1>)>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_mul), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 0, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_mul), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_fmrx), &NWFusedBranch<CallbackCast(Lfs<true, -1, -1>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &NWFused<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_faddsx)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 0, 3>, &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 5>), &LoadIntDR<u32, true, 0, 3>>, &LoadIntDR<u32, true, 0, 3, &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 5>), &LoadIntDR<u32, true, 0, 3>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 0, 5>), &LoadIntDR<u32, true, 0, 3, &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 0, 5>)>>>(),
++NWFuse<CallbackCast(Mfspr), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(Stfd<true, 31, 1>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 30, 1>), &NWFused<CallbackCast(Or<30, 5, 5>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 29, 1>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &NWFusedBranch<CallbackCast(Stfd<true, 31, 1>), &PsqStoreDR<false>>>(),
++NWFuse<CallbackCast(Or<30, 5, 5>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &ThreadedAdapter<CallbackCast(Or<29, 4, 4>)>>>(),
++NWFuse<CallbackCast(Cmpl<0, 0, 8>), &NWFusedBranch<CallbackCast(Direct<&Interpreter::subfx, false>), &FastExitLinked<2, false, false, 3u>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &NWFusedBranch<CallbackCast(Fcmp<true>), &ThreadedAdapter<CallbackCast(Direct<&Interpreter::cror, false>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &NWFused<CallbackCast(Or<29, 4, 4>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 28, 1>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 26, 11>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 27, 11>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 28, 11>)>>>(),
++NWFuse<CallbackCast(Rlwinm<4, 8>), &NWFused<CallbackCast(Add<9, 8, 7>), &ThreadedAdapter<CallbackCast(AddImm<4, 4>)>>>(),
++NWFuse<CallbackCast(Add<9, 8, 7>), &NWFused<CallbackCast(AddImm<4, 4>), &CmpExit<3, 0, 4, 0, 2, false>>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::subfx, false>), &NWFusedBranch<CallbackCast(Add<10, 10, 7>), &ThreadedAdapter<CallbackCast(Rlwinm<5, 0>)>>>(),
++NWFuse<CallbackCast(Add<10, 10, 7>), &NWFused<CallbackCast(Rlwinm<5, 0>), &ThreadedAdapter<CallbackCast(Add<4, 6, 6>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 26, 11>, &LoadIntDR<u32, true, 27, 11, &LoadIntDR<u32, true, 28, 11>>, &LoadIntDR<u32, true, 26, 11, &LoadIntDR<u32, true, 27, 11, &LoadIntDR<u32, true, 28, 11>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 31, 1>, &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>, &LoadIntDR<u32, true, 31, 1, &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 1, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 1, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_mul)>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 7, 4>, &NWFused<CallbackCast(AddImm<8, 7>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 8, 4>)>>, &LoadIntDR<u32, true, 7, 4, &NWFused<CallbackCast(AddImm<8, 7>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 8, 4>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Or<29, 4, 4>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 28, 1>), &ThreadedAdapter<CallbackCast(Or<28, 3, 3>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_ps_madds0), &NWFusedBranch<CallbackCast(LoadIntN<u32, false, 2, true>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madds0)>>>(),
++NWFuse<CallbackCast(Direct<&Interpreter::lmw, false>), &LoadIntDR<u32, true, 0, 1, &ThreadedAdapter<CallbackCast(Mtspr)>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 1, 1>, &NWFused<CallbackCast(fpfast::NWFp_ps_mul), &PsqLoadDR<false, 0, 0, 1>>, &PsqLoadDR<false, 0, 1, 1, &NWFused<CallbackCast(fpfast::NWFp_ps_mul), &PsqLoadDR<false, 0, 0, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_mul), &PsqLoadDR<false, 0, 0, 1, &ThreadedAdapter<CallbackCast(fpfast::NWFp_ps_madd)>>>(),
++NWFuse<CallbackCast(Stfs<true, 0, 30>), &NWFusedBranch<CallbackCast(Lfs<true, 0, 2>), &ThreadedAdapter<CallbackCast(Stfs<true, 0, 30>)>>>(),
++NWFuseEntry{&PsqLoadDR<false, 0, 0, 1>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 1, 1>>, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 0, 1, &PsqLoadDR<false, 0, 1, 1>>>, sizeof(AnyCallback) + sizeof(PsqOp)},
++NWFuse<CallbackCast(fpfast::NWFp_ps_madd), &NWFused<CallbackCast(fpfast::NWFp_ps_sum0), &PsqStoreDR<false>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &NWFused<CallbackCast(fpfast::NWFp_fdivsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmsubsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fsubsx), &NWFusedBranch<CallbackCast(Lfs<true, 5, 2>), &ThreadedAdapter<CallbackCast(Lfs<true, 1, 2>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &NWFusedBranch<CallbackCast(Lfs<true, 4, 2>), &ThreadedAdapter<CallbackCast(Lfd<true, 0, 1>)>>>(),
++NWFuse<CallbackCast(Lfs<true, 4, 2>), &NWFusedBranch<CallbackCast(Lfd<true, 0, 1>), &ThreadedAdapter<CallbackCast(Lfs<true, 6, 2>)>>>(),
++NWFuse<CallbackCast(Lfd<true, 0, 1>), &NWFusedBranch<CallbackCast(Lfs<true, 6, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fsubsx)>>>(),
++NWFuse<CallbackCast(Lfs<true, 6, 2>), &NWFusedBranch<CallbackCast(fpfast::NWFp_fsubsx), &ThreadedAdapter<CallbackCast(Lfs<true, 5, 2>)>>>(),
++NWFuse<CallbackCast(Lfs<true, 5, 2>), &NWFusedBranch<CallbackCast(Lfs<true, 1, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmsubsx)>>>(),
++NWFuse<CallbackCast(Lfs<true, 1, 2>), &NWFused<CallbackCast(fpfast::NWFp_fmsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fdivsx), &NWFused<CallbackCast(fpfast::NWFp_fmsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &NWFused<CallbackCast(fpfast::NWFp_fdivsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>>(),
++NWFuse<CallbackCast(Stfs<true, 9, 30>), &NWFusedBranch<CallbackCast(Stfs<true, 0, 30>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>>(),
++NWFuse<CallbackCast(Stfs<true, 0, 30>), &NWFusedBranch<CallbackCast(Lfs<true, 4, 2>), &ThreadedAdapter<CallbackCast(Stfs<true, 4, 30>)>>>(),
++NWFuse<CallbackCast(Lfs<true, 4, 2>), &NWFusedBranch<CallbackCast(Stfs<true, 4, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 10, 30>)>>>(),
++NWFuse<CallbackCast(Stfs<true, 4, 30>), &NWFusedBranch<CallbackCast(Stfs<true, 10, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 1, 30>)>>>(),
++NWFuse<CallbackCast(Stfs<true, 1, 30>), &NWFusedBranch<CallbackCast(Stfs<true, 8, 30>), &ThreadedAdapter<CallbackCast(Lfs<true, 6, 2>)>>>(),
++NWFuse<CallbackCast(Stfs<true, 8, 30>), &NWFusedBranch<CallbackCast(Lfs<true, 6, 2>), &ThreadedAdapter<CallbackCast(Lfs<true, 5, 2>)>>>(),
++NWFuse<CallbackCast(Lfs<true, 6, 2>), &NWFusedBranch<CallbackCast(Lfs<true, 5, 2>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>>(),
++NWFuse<CallbackCast(Lfs<true, 5, 2>), &NWFusedBranch<CallbackCast(Lfs<true, 4, 2>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmsubsx)>>>(),
++NWFuse<CallbackCast(Lfs<true, 4, 2>), &NWFused<CallbackCast(fpfast::NWFp_fmsubsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fdivsx)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmsubsx), &NWFused<CallbackCast(fpfast::NWFp_fdivsx), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmaddsx)>>>(),
++NWFuse<CallbackCast(Stfs<true, 9, 30>), &NWFused<CallbackCast(AddImm<4, 4>), &ThreadedAdapter<CallbackCast(Stfs<true, 0, 30>)>>>(),
++NWFuse<CallbackCast(AddImm<4, 4>), &NWFusedBranch<CallbackCast(Stfs<true, 0, 30>), &ThreadedAdapter<CallbackCast(Lfs<true, 0, 2>)>>>(),
++NWFuse<CallbackCast(Lfs<true, 0, 2>), &NWFusedBranch<CallbackCast(Stfs<true, 0, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 10, 30>)>>>(),
++NWFuse<CallbackCast(Stfs<true, 0, 30>), &NWFusedBranch<CallbackCast(Stfs<true, 10, 30>), &ThreadedAdapter<CallbackCast(Stfs<true, 1, 30>)>>>(),
++NWFuse<CallbackCast(Stfs<true, 1, 30>), &NWFusedBranch<CallbackCast(Stfs<true, 8, 30>), &FastExitLinked<6, false, true, 3u>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 0, 4>), &NWFused<CallbackCast(StoreIntA<u8, true, true, 5, 3>), &ThreadedAdapter<CallbackCast(Rlwinm<5, 6>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u8, true, true, 5, 3>), &NWFused<CallbackCast(Rlwinm<5, 6>), &LoadIntDR<u32, true, 4, 13>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &NWFused<CallbackCast(AddImm<11, 1>), &ThreadedAdapter<CallbackCast(NWFollowLink)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &NWFusedBranch<CallbackCast(NWFpuChecked<&Stfd<true, -1, -1>>), &PsqStoreDR<false>>>(),
++NWFuse<CallbackCast(Mfspr), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 0, 1>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&Stfd<true, -1, -1>>)>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&Lfd<true, -1, -1>>), &NWFusedBranch<CallbackCast(StoreIntA<u32, true, true, 29, 1>), &ThreadedAdapter<CallbackCast(Lfs<true, 4, 2>)>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 4, 1>), &NWFusedBranch<CallbackCast(NWFpuChecked<&Lfd<true, -1, -1>>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 29, 1>)>>>(),
++NWFuse<CallbackCast(Rlwinm<4, 3>), &NWFused<CallbackCast(AddImm<0, 4>), &CmpExit<3, 0, 0, 0, 2, true>>>(),
++NWFuse<CallbackCast(StoreIntA<u32, true, true, 31, 1>), &NWFused<CallbackCast(Or<31, 6, 6>), &ThreadedAdapter<CallbackCast(StoreIntA<u32, true, true, 30, 1>)>>>(),
++NWFuse<CallbackCast(CheckFPU), &NWFusedBranch<CallbackCast(LoadFloatN<false, 2, true>), &ThreadedAdapter<CallbackCast(Cmp<0, 10, 14>)>>>(),
++NWFuse<CallbackCast(LoadFloatN<false, 2, true>), &NWFused<CallbackCast(Cmp<0, 10, 14>), &ThreadedAdapter<CallbackCast(fpfast::NWFp_fmulsx)>>>(),
++NWFuse<CallbackCast(Cmp<0, 10, 14>), &NWFused<CallbackCast(fpfast::NWFp_fmulsx), &ThreadedAdapter<CallbackCast(AddImm<9, 9>)>>>(),
++NWFuse<CallbackCast(fpfast::NWFp_fmulsx), &NWFused<CallbackCast(AddImm<9, 9>), &ThreadedAdapter<CallbackCast(Cmp<1, 9, 14>)>>>(),
++NWFuseEntry{&LoadIntDR<u32, true, 30, 28>, &LoadIntDR<u32, true, 29, 28, &ThreadedAdapter<CallbackCast(Add<31, 22, 30>)>>, &LoadIntDR<u32, true, 30, 28, &LoadIntDR<u32, true, 29, 28, &ThreadedAdapter<CallbackCast(Add<31, 22, 30>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuseEntry{&LoadIntDR<u32, true, 29, 28>, &NWFused<CallbackCast(Add<31, 22, 30>), &ThreadedAdapter<CallbackCast(AddImm<29, 29>)>>, &LoadIntDR<u32, true, 29, 28, &NWFused<CallbackCast(Add<31, 22, 30>), &ThreadedAdapter<CallbackCast(AddImm<29, 29>)>>>, sizeof(AnyCallback) + sizeof(MemOp)},
++NWFuse<CallbackCast(Add<31, 22, 30>), &NWFused<CallbackCast(AddImm<29, 29>), &ThreadedAdapter<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>)>>>(),
++NWFuse<CallbackCast(AddImm<29, 29>), &NWFusedBranch<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &ThreadedAdapter<CallbackCast(Cmp<0, 29, 31>)>>>(),
++NWFuse<CallbackCast(NWFpuChecked<&Lfs<true, -1, -1>>), &NWFused<CallbackCast(Cmp<0, 29, 31>), &ThreadedAdapter<CallbackCast(Stfs<true, 12, 29>)>>>(),
++NWFuse<CallbackCast(Cmp<0, 29, 31>), &NWFusedBranch<CallbackCast(Stfs<true, 12, 29>), &FastExitLinked<4, false, false, 3u>>>(),

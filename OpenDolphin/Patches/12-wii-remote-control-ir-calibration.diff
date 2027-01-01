@@ -1,0 +1,339 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index bc853c8aab..aade571192 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -314,6 +314,8 @@ add_library(core
+   HW/VideoInterface.cpp
+   HW/VideoInterface.h
+   HW/WII_IPC.cpp
++  HW/NWWiimoteControl.cpp
++  HW/NWWiimoteControl.h
+   HW/WII_IPC.h
+   HW/Wiimote.cpp
+   HW/Wiimote.h
+diff --git a/Source/Core/Core/ConfigManager.cpp b/Source/Core/Core/ConfigManager.cpp
+index 32f74a030f..468128ff1b 100644
+--- a/Source/Core/Core/ConfigManager.cpp
++++ b/Source/Core/Core/ConfigManager.cpp
+@@ -41,6 +41,7 @@
+ #include "Core/HW/GCPad.h"
+ #include "Core/HW/SI/SI.h"
+ #include "Core/HW/SI/SI_Device.h"
++#include "Core/HW/NWWiimoteControl.h"
+ #include "Core/HW/Wiimote.h"
+ #include "Core/Host.h"
+ #include "Core/IOS/ES/ES.h"
+@@ -304,6 +305,7 @@ void SConfig::OnESTitleChanged()
+   if (system.IsWii() && !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
+   {
+     Wiimote::LoadConfig();
++    NWWiimote::ReapplyAfterConfigLoad();
+   }
+ 
+   ReloadTextures(system);
+diff --git a/Source/Core/Core/HW/NWWiimoteControl.cpp b/Source/Core/Core/HW/NWWiimoteControl.cpp
+new file mode 100644
+index 0000000000..3962f3a84a
+--- /dev/null
++++ b/Source/Core/Core/HW/NWWiimoteControl.cpp
+@@ -0,0 +1,155 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/HW/NWWiimoteControl.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++
++#include "Core/Config/WiimoteSettings.h"
++#include "Core/Core.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/HW/WiimoteEmu/ExtensionPort.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "Core/IOS/USB/Bluetooth/BTEmu.h"
++#include "Core/IOS/USB/Bluetooth/WiimoteDevice.h"
++#include "Core/System.h"
++#include "Core/WiiUtils.h"
++#include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
++#include "InputCommon/ControllerEmu/ControllerEmu.h"
++#include "InputCommon/ControllerEmu/Setting/NumericSetting.h"
++
++namespace NWWiimote
++{
++namespace
++{
++std::mutex s_mutex;
++std::array<std::chrono::steady_clock::time_point, 4> s_last_wake{};
++std::atomic<int> s_wake_requests{0};
++std::array<std::atomic<int>, 4> s_extension{-1, -1, -1, -1};
++std::atomic<double> s_pitch{0.0};
++
++void SelectAttachment(int player, int extension)
++{
++  const u32 want = extension == 1 ? WiimoteEmu::ExtensionNumber::NUNCHUK :
++                   extension == 2 ? WiimoteEmu::ExtensionNumber::CLASSIC :
++                                    WiimoteEmu::ExtensionNumber::NONE;
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  auto* attachments = static_cast<ControllerEmu::Attachments*>(
++      Wiimote::GetWiimoteGroup(player, WiimoteEmu::WiimoteGroup::Attachments));
++  if (attachments->GetSelectedAttachment() != want)
++    attachments->SetSelectedAttachment(want);
++}
++
++void SetPitch(double pitch)
++{
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  for (int p = 0; p < 4; p++)
++  {
++    auto* ir = Wiimote::GetWiimoteGroup(p, WiimoteEmu::WiimoteGroup::Point);
++    for (auto& setting : ir->numeric_settings)
++    {
++      if (std::strcmp(setting->GetININame(), "Total Pitch") != 0)
++        continue;
++      if (auto* value = dynamic_cast<ControllerEmu::NumericSetting<double>*>(setting.get()))
++        value->SetValue(pitch);
++    }
++  }
++}
++}
++
++void SetConnected(int player, bool connected)
++{
++  if (player < 0 || player > 3)
++    return;
++  std::lock_guard lk(s_mutex);
++  const auto& info = Config::GetInfoForWiimoteSource(player);
++  const WiimoteSource want = connected ? WiimoteSource::Emulated : WiimoteSource::None;
++  if (Config::Get(info) != want)
++    Config::SetCurrent(info, want);
++}
++
++void ApplyExtension(int player, int extension)
++{
++  if (player < 0 || player > 3)
++    return;
++  s_extension[player] = extension;
++  SelectAttachment(player, extension);
++}
++
++void Wake(int player, bool force)
++{
++  if (player < 0 || player > 3)
++    return;
++  auto& system = Core::System::GetInstance();
++  if (!system.IsWii() || Core::GetState(system) != Core::State::Running)
++    return;
++  const auto now = std::chrono::steady_clock::now();
++  if (!force && now - s_last_wake[player] < std::chrono::milliseconds(500))
++    return;
++  if (IsLinked(player))
++    return;
++  s_last_wake[player] = now;
++  s_wake_requests.fetch_add(1, std::memory_order_relaxed);
++  Core::RunOnCPUThread(system, [player] {
++    const auto bluetooth = WiiUtils::GetBluetoothEmuDevice();
++    if (!bluetooth)
++      return;
++    auto* device = bluetooth->AccessWiimoteByIndex(player);
++    if (device && !device->IsConnected() &&
++        Config::Get(Config::GetInfoForWiimoteSource(player)) == WiimoteSource::Emulated)
++    {
++      device->Activate(true);
++    }
++  });
++}
++
++bool IsLinked(int player)
++{
++  const auto bluetooth = WiiUtils::GetBluetoothEmuDevice();
++  if (!bluetooth || player < 0 || player > 3)
++    return false;
++  auto* device = bluetooth->AccessWiimoteByIndex(player);
++  return device && device->IsConnected();
++}
++
++void ApplyPointerCalibration(bool widescreen)
++{
++  const double pitch = widescreen ? 18.8 : 23.4;
++  s_pitch = pitch;
++  SetPitch(pitch);
++}
++
++void ReapplyAfterConfigLoad()
++{
++  for (int p = 0; p < 4; p++)
++  {
++    if (s_extension[p] >= 0)
++      SelectAttachment(p, s_extension[p]);
++  }
++  if (s_pitch > 0)
++    SetPitch(s_pitch);
++}
++
++int SelectedExtension(int player)
++{
++  if (player < 0 || player > 3)
++    return -1;
++  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
++  auto* attachments = static_cast<ControllerEmu::Attachments*>(
++      Wiimote::GetWiimoteGroup(player, WiimoteEmu::WiimoteGroup::Attachments));
++  const u32 sel = attachments->GetSelectedAttachment();
++  return sel == WiimoteEmu::ExtensionNumber::NUNCHUK ? 1 :
++         sel == WiimoteEmu::ExtensionNumber::CLASSIC ? 2 :
++         sel == WiimoteEmu::ExtensionNumber::NONE    ? 0 :
++                                                       int(sel) + 10;
++}
++
++int WakeRequests()
++{
++  return s_wake_requests.load(std::memory_order_relaxed);
++}
++}
+diff --git a/Source/Core/Core/HW/NWWiimoteControl.h b/Source/Core/Core/HW/NWWiimoteControl.h
+new file mode 100644
+index 0000000000..91ed5f7521
+--- /dev/null
++++ b/Source/Core/Core/HW/NWWiimoteControl.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 NW-Emuji contributors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++namespace NWWiimote
++{
++void SetConnected(int player, bool connected);
++void ApplyExtension(int player, int extension);
++void Wake(int player, bool force = false);
++bool IsLinked(int player);
++void ApplyPointerCalibration(bool widescreen);
++void ReapplyAfterConfigLoad();
++int SelectedExtension(int player);
++int WakeRequests();
++}
+diff --git a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
+index fdaf2e4e3c..026fabb8f8 100644
+--- a/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/NW/NWInput.cpp
+@@ -299,6 +299,9 @@ IR/Down = `IR Down`
+ IR/Left = `IR Left`
+ IR/Right = `IR Right`
+ IR/Hide = `IR Hide`
++IR/Vertical Offset = 15
++IR/Total Yaw = 18.8
++IR/Total Pitch = 18.8
+ Tilt/Forward = `Tilt Forward`
+ Tilt/Backward = `Tilt Backward`
+ Tilt/Left = `Tilt Left`
+@@ -311,6 +314,7 @@ Swing/Down = `Swing Down`
+ Swing/Left = `Swing Left`
+ Swing/Right = `Swing Right`
+ Extension = None
++Extension/Attach MotionPlus = False
+ Nunchuk/Buttons/C = `C`
+ Nunchuk/Buttons/Z = `Z`
+ Nunchuk/Stick/Up = `NC Up`
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 3407eb70fa..9ef14c58c8 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -40,6 +41,7 @@
+ #include "Core/System.h"
+ #include "Core/Config/SYSCONFSettings.h"
+ #include "Core/Config/WiimoteSettings.h"
++#include "Core/HW/NWWiimoteControl.h"
+ #include "Core/HW/SI/SI_Device.h"
+ #include "Core/HW/Wiimote.h"
+ #include "Core/HW/WiimoteEmu/WiimoteEmu.h"
+@@ -152,7 +154,6 @@ bool s_wii_pal60 = true;
+ bool s_wii_screensaver = false;
+ bool s_wii_speaker = false;
+ bool s_wii_gc_pads = true;
+-std::array<int, 4> s_wiimote_extension{-1, -1, -1, -1};
+ std::array<bool, 4> s_wiimote_connected{true, false, false, false};
+ 
+ struct NWDiscFacts
+@@ -229,7 +230,8 @@ void ApplyWiiConfig(const NWDiscFacts& f)
+   {
+     Config::SetCurrent(Config::SYSCONF_LANGUAGE, u32(WiiLanguageFor(f)));
+     Config::SetCurrent(Config::SYSCONF_WIDESCREEN, s_wii_widescreen);
+-    Config::SetCurrent(Config::SYSCONF_SENSOR_BAR_POSITION, u32(s_wii_sensor_bar ? 1 : 0));
++    Config::SetCurrent(Config::SYSCONF_SENSOR_BAR_POSITION, u32(1));
++    NWWiimote::ApplyPointerCalibration(s_wii_widescreen);
+     Config::SetCurrent(Config::SYSCONF_SENSOR_BAR_SENSITIVITY,
+                        u32(std::clamp(s_wii_ir_sensitivity, 1, 5)));
+     Config::SetCurrent(Config::SYSCONF_PAL60, s_wii_pal60);
+@@ -428,35 +430,30 @@ void nwd_set_wiimote(int player, const nwd_wiimote_state* state)
+     return;
+   if (!state || state->struct_size < sizeof(nwd_wiimote_state))
+   {
+-    if (s_wiimote_connected[player])
+-    {
+-      s_wiimote_connected[player] = false;
+-      Config::SetCurrent(Config::GetInfoForWiimoteSource(player), WiimoteSource::None);
+-    }
++    s_wiimote_connected[player] = false;
++    NWWiimote::SetConnected(player, false);
+     return;
+   }
+   if (!s_wiimote_connected[player])
+   {
+     s_wiimote_connected[player] = true;
+-    Config::SetCurrent(Config::GetInfoForWiimoteSource(player), WiimoteSource::Emulated);
+-  }
+-  const int ext = std::clamp(int(state->extension), 0, 2);
+-  if (ext != s_wiimote_extension[player])
+-  {
+-    const auto lock = ControllerEmu::EmulatedController::GetStateLock();
+-    auto* attachments = static_cast<ControllerEmu::Attachments*>(
+-        Wiimote::GetWiimoteGroup(player, WiimoteEmu::WiimoteGroup::Attachments));
+-    attachments->SetSelectedAttachment(ext == 1 ? WiimoteEmu::ExtensionNumber::NUNCHUK :
+-                                       ext == 2 ? WiimoteEmu::ExtensionNumber::CLASSIC :
+-                                                  WiimoteEmu::ExtensionNumber::NONE);
+-    s_wiimote_extension[player] = ext;
++    NWWiimote::SetConnected(player, true);
++    NWWiimote::Wake(player, true);
+   }
++  NWWiimote::ApplyExtension(player, std::clamp(int(state->extension), 0, 2));
+   const float axes[ciface::NW::WM_AXIS_COUNT] = {
+       state->ir_x,  state->ir_y,  state->tilt_pitch, state->tilt_roll, state->shake,
+       state->swing_x, state->swing_y, state->nc_x, state->nc_y, state->nc_shake,
+       state->cc_lx, state->cc_ly, state->cc_rx, state->cc_ry, state->cc_l, state->cc_r};
+   ciface::NW::SetWiimoteState(player, state->buttons, state->ir_offscreen != 0, state->nc_buttons,
+                               state->cc_buttons, axes);
++  const bool input = state->buttons || state->nc_buttons || state->cc_buttons ||
++                     std::abs(state->nc_x) > 0.5f || std::abs(state->nc_y) > 0.5f ||
++                     std::abs(state->cc_lx) > 0.5f || std::abs(state->cc_ly) > 0.5f ||
++                     std::abs(state->cc_rx) > 0.5f || std::abs(state->cc_ry) > 0.5f ||
++                     state->shake > 0.5f || state->nc_shake > 0.5f;
++  if (input)
++    NWWiimote::Wake(player);
+ }
+ 
+ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+@@ -598,6 +595,14 @@ int nwd_load_state(const char* path)
+     if (Core::IsUninitialized(system))
+       return 0;
+     State::LoadAs(system, file);
++    if (system.IsWii())
++    {
++      for (int p = 0; p < 4; p++)
++      {
++        if (s_wiimote_connected[p])
++          NWWiimote::Wake(p, true);
++      }
++    }
+     return 1;
+   });
+ }

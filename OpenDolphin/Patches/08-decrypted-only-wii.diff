@@ -1,0 +1,624 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 62c171ce7d..31a49f5900 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -106,6 +106,10 @@ option(USE_UPNP "Enables UPnP port mapping support" ON)
+ option(ENABLE_NOGUI "Enable NoGUI frontend" OFF)
+ option(ENABLE_QT "Enable Qt (Default)" ON)
+ option(ENABLE_LTO "Enables Link Time Optimization" OFF)
++option(NW_DECRYPTED_ONLY "Build without console key material (decrypted games only)" OFF)
++if(NW_DECRYPTED_ONLY)
++  add_definitions(-DNW_DECRYPTED_ONLY=1)
++endif()
+ option(ENABLE_GENERIC "Enables generic build that should run on any little-endian host" OFF)
+ option(ENABLE_HEADLESS "Enables running Dolphin as a headless variant" OFF)
+ option(ENABLE_ALSA "Enables ALSA sound backend" ON)
+diff --git a/Source/Core/Core/Boot/DolReader.cpp b/Source/Core/Core/Boot/DolReader.cpp
+index a374ec02d0..99813113b9 100644
+--- a/Source/Core/Core/Boot/DolReader.cpp
++++ b/Source/Core/Core/Boot/DolReader.cpp
+@@ -209,2 +209,6 @@ bool DolReader::LoadAncastIntoMemory(Core::System& system) const
+ 
++#ifdef NW_DECRYPTED_ONLY
++  ERROR_LOG_FMT(BOOT, "Ancast: encrypted images are not supported in this build");
++  return false;
++#else
+   // Decrypt the Ancast image
+@@ -234,2 +238,3 @@ bool DolReader::LoadAncastIntoMemory(Core::System& system) const
+   return true;
++#endif
+ }
+diff --git a/Source/Core/Core/HW/WiiSave.cpp b/Source/Core/Core/HW/WiiSave.cpp
+index c90d49a5b8..6c909f1eea 100644
+--- a/Source/Core/Core/HW/WiiSave.cpp
++++ b/Source/Core/Core/HW/WiiSave.cpp
+@@ -268,6 +268,7 @@ private:
+   u32 m_files_size = 0;
+ };
+ 
++#ifndef NW_DECRYPTED_ONLY
+ class DataBinStorage final : public Storage
+ {
+ public:
+@@ -475,19 +476,24 @@ private:
+   IOS::HLE::IOSC& m_iosc;
+   File::IOFile m_file;
+ };
++#endif
+ 
+ StoragePointer MakeNandStorage(FS::FileSystem* fs, u64 tid)
+ {
+   return StoragePointer{new NandStorage{fs, tid}};
+ }
+ 
++#ifndef NW_DECRYPTED_ONLY
+ StoragePointer MakeDataBinStorage(IOS::HLE::IOSC* iosc, const std::string& path, const char* mode)
+ {
+   return StoragePointer{new DataBinStorage{iosc, path, mode}};
+ }
++#endif
+ 
+ CopyResult Copy(Storage* source, Storage* dest)
+ {
++  if (!source || !dest)
++    return CopyResult::Error;
+   // first make sure we can read all the data from the source
+   const auto header = source->ReadHeader();
+   if (!header)
+@@ -544,6 +550,9 @@ CopyResult Copy(Storage* source, Storage* dest)
+ 
+ CopyResult Import(const std::string& data_bin_path, const std::function<bool()>& can_overwrite)
+ {
++#ifdef NW_DECRYPTED_ONLY
++  return CopyResult::Error;
++#else
+   IOS::HLE::Kernel ios;
+   const auto data_bin = MakeDataBinStorage(&ios.GetIOSC(), data_bin_path, "rb");
+   const std::optional<Header> header = data_bin->ReadHeader();
+@@ -564,6 +573,7 @@ CopyResult Import(const std::string& data_bin_path, const std::function<bool()>&
+   if (nand->SaveExists() && !can_overwrite())
+     return CopyResult::Cancelled;
+   return Copy(data_bin.get(), nand.get());
++#endif
+ }
+ 
+ static CopyResult Export(u64 tid, std::string_view export_path, IOS::HLE::Kernel* ios)
+@@ -571,8 +581,12 @@ static CopyResult Export(u64 tid, std::string_view export_path, IOS::HLE::Kernel
+   const std::string path = fmt::format("{}/private/wii/title/{}{}{}{}/data.bin", export_path,
+                                        static_cast<char>(tid >> 24), static_cast<char>(tid >> 16),
+                                        static_cast<char>(tid >> 8), static_cast<char>(tid));
++#ifdef NW_DECRYPTED_ONLY
++  return CopyResult::Error;
++#else
+   return Copy(MakeNandStorage(ios->GetFS().get(), tid).get(),
+               MakeDataBinStorage(&ios->GetIOSC(), path, "w+b").get());
++#endif
+ }
+ 
+ CopyResult Export(u64 tid, std::string_view export_path)
+diff --git a/Source/Core/Core/HW/WiiSave.h b/Source/Core/Core/HW/WiiSave.h
+index 58e755fac0..a9ad6cab27 100644
+--- a/Source/Core/Core/HW/WiiSave.h
++++ b/Source/Core/Core/HW/WiiSave.h
+@@ -29,7 +29,9 @@ struct StorageDeleter
+ 
+ using StoragePointer = std::unique_ptr<Storage, StorageDeleter>;
+ StoragePointer MakeNandStorage(IOS::HLE::FS::FileSystem* fs, u64 tid);
++#ifndef NW_DECRYPTED_ONLY
+ StoragePointer MakeDataBinStorage(IOS::HLE::IOSC* iosc, const std::string& path, const char* mode);
++#endif
+ 
+ enum class CopyResult
+ {
+diff --git a/Source/Core/Core/IOS/ES/ES.cpp b/Source/Core/Core/IOS/ES/ES.cpp
+index 5366444e88..fb99349116 100644
+--- a/Source/Core/Core/IOS/ES/ES.cpp
++++ b/Source/Core/Core/IOS/ES/ES.cpp
+@@ -966,8 +966,12 @@ ReturnCode ESCore::SetUpStreamKey(const u32 uid, const u8* ticket_view, const ES
+   if (index >= IOSC::COMMON_KEY_HANDLES.size())
+     return ES_INVALID_TICKET;
+ 
++#ifdef NW_DECRYPTED_ONLY
++  return ES_INVALID_TICKET;
++#else
+   return m_ios.GetIOSC().ImportSecretKey(*handle, IOSC::COMMON_KEY_HANDLES[index], iv.data(),
+                                          &ticket_bytes[offsetof(ES::Ticket, title_key)], PID_ES);
++#endif
+ }
+ 
+ IPCReply ESDevice::SetUpStreamKey(const Context& context, const IOCtlVRequest& request)
+diff --git a/Source/Core/Core/IOS/ES/Formats.cpp b/Source/Core/Core/IOS/ES/Formats.cpp
+index d041514171..bc62b95bc4 100644
+--- a/Source/Core/Core/IOS/ES/Formats.cpp
++++ b/Source/Core/Core/IOS/ES/Formats.cpp
+@@ -450,6 +450,7 @@ u8 TicketReader::GetCommonKeyIndex() const
+   return m_bytes[offsetof(Ticket, common_key_index)];
+ }
+ 
++#ifndef NW_DECRYPTED_ONLY
+ std::array<u8, 16> TicketReader::GetTitleKey(const HLE::IOSC& iosc) const
+ {
+   u8 iv[16] = {};
+@@ -474,6 +475,7 @@ std::array<u8, 16> TicketReader::GetTitleKey() const
+ {
+   return GetTitleKey(HLE::IOSC{GetConsoleType()});
+ }
++#endif
+ 
+ HLE::IOSC::ConsoleType TicketReader::GetConsoleType() const
+ {
+diff --git a/Source/Core/Core/IOS/ES/Formats.h b/Source/Core/Core/IOS/ES/Formats.h
+index f431333481..f78a9bc80d 100644
+--- a/Source/Core/Core/IOS/ES/Formats.h
++++ b/Source/Core/Core/IOS/ES/Formats.h
+@@ -257,10 +257,12 @@ public:
+   u64 GetTitleId() const;
+   u8 GetCommonKeyIndex() const;
+   // Get the decrypted title key.
++#ifndef NW_DECRYPTED_ONLY
+   std::array<u8, 16> GetTitleKey(const HLE::IOSC& iosc) const;
+   // Same as the above version, but guesses the console type depending on the issuer
+   // and constructs a temporary IOSC instance.
+   std::array<u8, 16> GetTitleKey() const;
++#endif
+ 
+   // Infers the console type (retail or devkit) based on the certificate issuer.
+   HLE::IOSC::ConsoleType GetConsoleType() const;
+diff --git a/Source/Core/Core/IOS/ES/TitleManagement.cpp b/Source/Core/Core/IOS/ES/TitleManagement.cpp
+index 9750c5a0aa..2c6bf95033 100644
+--- a/Source/Core/Core/IOS/ES/TitleManagement.cpp
++++ b/Source/Core/Core/IOS/ES/TitleManagement.cpp
+@@ -216,8 +216,12 @@ static ReturnCode InitTitleImportKey(const std::vector<u8>& ticket_bytes, IOSC&
+   if (index >= IOSC::COMMON_KEY_HANDLES.size())
+     return ES_INVALID_TICKET;
+ 
++#ifdef NW_DECRYPTED_ONLY
++  return ES_INVALID_TICKET;
++#else
+   return iosc.ImportSecretKey(*handle, IOSC::COMMON_KEY_HANDLES[index], iv.data(),
+                               &ticket_bytes[offsetof(ES::Ticket, title_key)], PID_ES);
++#endif
+ }
+ 
+ ReturnCode ESCore::ImportTitleInit(Context& context, const std::vector<u8>& tmd_bytes,
+diff --git a/Source/Core/Core/IOS/IOSC.cpp b/Source/Core/Core/IOS/IOSC.cpp
+index 09eeeaa363..10110e837f 100644
+--- a/Source/Core/Core/IOS/IOSC.cpp
++++ b/Source/Core/Core/IOS/IOSC.cpp
+@@ -97,2 +97,3 @@ namespace IOS::HLE
+ {
++#ifndef NW_DECRYPTED_ONLY
+ constexpr std::array<u8, 512> ROOT_PUBLIC_KEY = {
+@@ -189,2 +190,10 @@ constexpr Common::ec::Signature DEFAULT_SIGNATURE = {{
+ // clang-format on
++#else
++constexpr std::array<u8, 512> ROOT_PUBLIC_KEY{};
++constexpr std::array<u8, 512> ROOT_PUBLIC_KEY_DEV{};
++constexpr u32 DEFAULT_DEVICE_ID = 0;
++constexpr u32 DEFAULT_KEY_ID = 0;
++constexpr std::array<u8, 30> DEFAULT_PRIVATE_KEY{};
++constexpr Common::ec::Signature DEFAULT_SIGNATURE{};
++#endif
+ 
+@@ -578,2 +587,3 @@ void IOSC::LoadDefaultEntries()
+   case ConsoleType::Retail:
++#ifndef NW_DECRYPTED_ONLY
+     m_key_entries[HANDLE_COMMON_KEY] = {TYPE_SECRET_KEY,
+@@ -583,2 +593,6 @@ void IOSC::LoadDefaultEntries()
+                                         3};
++#else
++    m_key_entries[HANDLE_COMMON_KEY] = {TYPE_SECRET_KEY, ObjectSubType::AES128,
++                                        std::vector<u8>(AES128_KEY_SIZE), 3};
++#endif
+     m_root_key_entry = {TYPE_PUBLIC_KEY, ObjectSubType::RSA4096,
+@@ -592,2 +606,3 @@ void IOSC::LoadDefaultEntries()
+   case ConsoleType::RVT:
++#ifndef NW_DECRYPTED_ONLY
+     m_key_entries[HANDLE_COMMON_KEY] = {TYPE_SECRET_KEY,
+@@ -597,2 +612,6 @@ void IOSC::LoadDefaultEntries()
+                                         3};
++#else
++    m_key_entries[HANDLE_COMMON_KEY] = {TYPE_SECRET_KEY, ObjectSubType::AES128,
++                                        std::vector<u8>(AES128_KEY_SIZE), 3};
++#endif
+     m_root_key_entry = {TYPE_PUBLIC_KEY, ObjectSubType::RSA4096,
+@@ -608,2 +627,3 @@ void IOSC::LoadDefaultEntries()
+ 
++#ifndef NW_DECRYPTED_ONLY
+   m_key_entries[HANDLE_SD_KEY] = {TYPE_SECRET_KEY,
+@@ -613,2 +633,6 @@ void IOSC::LoadDefaultEntries()
+                                   3};
++#else
++  m_key_entries[HANDLE_SD_KEY] = {TYPE_SECRET_KEY, ObjectSubType::AES128,
++                                  std::vector<u8>(AES128_KEY_SIZE), 3};
++#endif
+ 
+@@ -619,2 +643,3 @@ void IOSC::LoadDefaultEntries()
+ 
++#ifndef NW_DECRYPTED_ONLY
+   m_key_entries[HANDLE_NEW_COMMON_KEY] = {TYPE_SECRET_KEY,
+@@ -624,2 +649,6 @@ void IOSC::LoadDefaultEntries()
+                                           3};
++#else
++  m_key_entries[HANDLE_NEW_COMMON_KEY] = {TYPE_SECRET_KEY, ObjectSubType::AES128,
++                                          std::vector<u8>(AES128_KEY_SIZE), 3};
++#endif
+ }
+@@ -628,2 +657,5 @@ void IOSC::LoadEntries()
+ {
++#ifdef NW_DECRYPTED_ONLY
++  return;
++#else
+   File::IOFile file{File::GetUserPath(D_WIIROOT_IDX) + "keys.bin", "rb"};
+@@ -652,2 +684,3 @@ void IOSC::LoadEntries()
+   m_key_entries[HANDLE_BOOT2_VERSION].misc_data = dump.counters[0].boot2version;
++#endif
+ }
+diff --git a/Source/Core/Core/IOS/Network/KD/NetKDRequest.h b/Source/Core/Core/IOS/Network/KD/NetKDRequest.h
+index e41b554d5d..06e79f0280 100644
+--- a/Source/Core/Core/IOS/Network/KD/NetKDRequest.h
++++ b/Source/Core/Core/IOS/Network/KD/NetKDRequest.h
+@@ -100,2 +100,3 @@ private:
+   static constexpr u32 MAX_MAIL_SIZE = 208952;
++#ifndef NW_DECRYPTED_ONLY
+   static std::string GetValueFromCGIResponse(const std::string& response, const std::string& key);
+@@ -105,2 +106,7 @@ private:
+ 
++#else
++  static std::string GetValueFromCGIResponse(const std::string& response, const std::string& key);
++  static constexpr std::array<u8, 20> MAIL_CHECK_KEY{};
++
++#endif
+   static constexpr u32 DEFAULT_SCHEDULER_SPAN_MINUTES = 11;
+diff --git a/Source/Core/Core/IOS/WFS/WFSI.cpp b/Source/Core/Core/IOS/WFS/WFSI.cpp
+index 73bf030dea..98c4a2805c 100644
+--- a/Source/Core/Core/IOS/WFS/WFSI.cpp
++++ b/Source/Core/Core/IOS/WFS/WFSI.cpp
+@@ -173,7 +173,12 @@ std::optional<IPCReply> WFSIDevice::IOCtl(const IOCtlRequest& request)
+       break;
+     }
+ 
++#ifdef NW_DECRYPTED_ONLY
++    return_error_code = -11028;
++    break;
++#else
+     m_aes_ctx = Common::AES::CreateContextDecrypt(ticket.GetTitleKey(m_ios.GetIOSC()).data());
++#endif
+ 
+     SetImportTitleIdAndGroupId(m_tmd.GetTitleId(), m_tmd.GetGroupId());
+ 
+diff --git a/Source/Core/Core/WiiRoot.cpp b/Source/Core/Core/WiiRoot.cpp
+index 0f3397f536..242dfe2963 100644
+--- a/Source/Core/Core/WiiRoot.cpp
++++ b/Source/Core/Core/WiiRoot.cpp
+@@ -432,10 +432,12 @@ void CleanUpWiiFileSystemContents(const BootSessionData& boot_session_data)
+ 
+     const std::string backup_path =
+         fmt::format("{}/{:016x}.bin", File::GetUserPath(D_BACKUP_IDX), title_id);
++#ifndef NW_DECRYPTED_ONLY
+     const auto backup_save = WiiSave::MakeDataBinStorage(&ios->GetIOSC(), backup_path, "w+b");
+ 
+     // Backup the existing save just in case it's still needed.
+     WiiSave::Copy(user_save.get(), backup_save.get());
++#endif
+     WiiSave::Copy(session_save.get(), user_save.get());
+   }
+ }
+diff --git a/Source/Core/DiscIO/Blob.cpp b/Source/Core/DiscIO/Blob.cpp
+index aad8b60b5e..2afb3a25fc 100644
+--- a/Source/Core/DiscIO/Blob.cpp
++++ b/Source/Core/DiscIO/Blob.cpp
+@@ -240,7 +240,11 @@ std::unique_ptr<BlobReader> CreateBlobReader(const std::string& filename)
+   case RVZ_MAGIC:
+     return RVZFileReader::Create(std::move(file), filename);
+   case NFS_MAGIC:
++#ifdef NW_DECRYPTED_ONLY
++    return nullptr;
++#else
+     return NFSFileReader::Create(std::move(file), filename);
++#endif
+   default:
+     if (auto directory_blob = DirectoryBlobReader::Create(filename))
+       return std::move(directory_blob);
+diff --git a/Source/Core/DiscIO/DirectoryBlob.cpp b/Source/Core/DiscIO/DirectoryBlob.cpp
+index c9355db113..85161888b9 100644
+--- a/Source/Core/DiscIO/DirectoryBlob.cpp
++++ b/Source/Core/DiscIO/DirectoryBlob.cpp
+@@ -811,8 +811,10 @@ void DirectoryBlobReader::SetPartitionHeader(DirectoryBlobPartition* partition,
+   m_nonpartition_contents.Read(partition_address + WII_PARTITION_TICKET_ADDRESS, ticket_size,
+                                ticket_buffer.data(), this);
+   IOS::ES::TicketReader ticket(std::move(ticket_buffer));
++#ifndef NW_DECRYPTED_ONLY
+   if (ticket.IsValid())
+     partition->SetKey(ticket.GetTitleKey());
++#endif
+ }
+ 
+ static void GenerateBuilderNodesFromFileSystem(const VolumeDisc& volume, const Partition& partition,
+diff --git a/Source/Core/DiscIO/NANDImporter.cpp b/Source/Core/DiscIO/NANDImporter.cpp
+index 5ef1d68c4b..43bcd2d49f 100644
+--- a/Source/Core/DiscIO/NANDImporter.cpp
++++ b/Source/Core/DiscIO/NANDImporter.cpp
+@@ -16,6 +16,8 @@
+ 
+ namespace DiscIO
+ {
++#ifndef NW_DECRYPTED_ONLY
++
+ constexpr size_t NAND_SIZE = 0x20000000;
+ constexpr size_t NAND_KEYS_SIZE = 0x400;
+ 
+@@ -314,4 +316,5 @@ void NANDImporter::ExportKeys()
+   if (!file.WriteBytes(m_nand_keys.data(), NAND_KEYS_SIZE))
+     PanicAlertFmtT("Unable to write to file {0}", file_path);
+ }
++#endif
+ }  // namespace DiscIO
+diff --git a/Source/Core/DiscIO/NFSBlob.cpp b/Source/Core/DiscIO/NFSBlob.cpp
+index 6e13c70955..59057e4415 100644
+--- a/Source/Core/DiscIO/NFSBlob.cpp
++++ b/Source/Core/DiscIO/NFSBlob.cpp
+@@ -24,6 +24,8 @@
+ 
+ namespace DiscIO
+ {
++#ifndef NW_DECRYPTED_ONLY
++
+ bool NFSFileReader::ReadKey(const std::string& path, const std::string& directory, Key* key_out)
+ {
+   const std::string_view directory_without_trailing_slash =
+@@ -296,4 +298,5 @@ bool NFSFileReader::Read(u64 offset, u64 nbytes, u8* out_ptr)
+   return true;
+ }
+ 
++#endif
+ }  // namespace DiscIO
+diff --git a/Source/Core/DiscIO/VolumeWad.cpp b/Source/Core/DiscIO/VolumeWad.cpp
+index 974592fea0..576edccce5 100644
+--- a/Source/Core/DiscIO/VolumeWad.cpp
++++ b/Source/Core/DiscIO/VolumeWad.cpp
+@@ -156,6 +156,9 @@ bool VolumeWAD::CheckContentIntegrity(const IOS::ES::Content& content,
+   if (encrypted_data.size() != Common::AlignUp(content.size, 0x40))
+     return false;
+ 
++#ifdef NW_DECRYPTED_ONLY
++  return false;
++#else
+   auto context = Common::AES::CreateContextDecrypt(ticket.GetTitleKey().data());
+ 
+   std::array<u8, 16> iv{};
+@@ -166,10 +169,14 @@ bool VolumeWAD::CheckContentIntegrity(const IOS::ES::Content& content,
+   context->Crypt(iv.data(), encrypted_data.data(), decrypted_data.data(), decrypted_data.size());
+ 
+   return Common::SHA1::CalculateDigest(decrypted_data.data(), content.size) == content.sha1;
++#endif
+ }
+ 
+ IOS::ES::TicketReader VolumeWAD::GetTicketWithFixedCommonKey() const
+ {
++#ifdef NW_DECRYPTED_ONLY
++  return m_ticket;
++#else
+   if (!m_ticket.IsValid() || !m_tmd.IsValid())
+     return m_ticket;
+ 
+@@ -226,6 +233,7 @@ IOS::ES::TicketReader VolumeWAD::GetTicketWithFixedCommonKey() const
+   ERROR_LOG_FMT(DISCIO, "Couldn't find valid common key for WAD file ({} specified)",
+                 specified_index);
+   return m_ticket;
++#endif
+ }
+ 
+ std::string VolumeWAD::GetGameID(const Partition& partition) const
+diff --git a/Source/Core/DiscIO/VolumeWii.cpp b/Source/Core/DiscIO/VolumeWii.cpp
+index 40729fb8b5..f3bce0c363 100644
+--- a/Source/Core/DiscIO/VolumeWii.cpp
++++ b/Source/Core/DiscIO/VolumeWii.cpp
+@@ -135,7 +135,11 @@ VolumeWii::VolumeWii(std::unique_ptr<BlobReader> reader)
+         const IOS::ES::TicketReader& ticket = *m_partitions[partition].ticket;
+         if (!ticket.IsValid())
+           return nullptr;
++#ifdef NW_DECRYPTED_ONLY
++        return nullptr;
++#else
+         return Common::AES::CreateContextDecrypt(ticket.GetTitleKey().data());
++#endif
+       };
+ 
+       auto get_file_system = [this, partition]() -> std::unique_ptr<FileSystem> {
+@@ -209,7 +213,11 @@ bool VolumeWii::Read(u64 offset, u64 length, u8* buffer, const Partition& partit
+           return false;
+ 
+         // Decrypt the block's data
++#ifdef NW_DECRYPTED_ONLY
++        return false;
++#else
+         DecryptBlockData(read_buffer.get(), m_last_decrypted_block_data, aes_context);
++#endif
+       }
+       else
+       {
+@@ -456,9 +464,13 @@ bool VolumeWii::CheckBlockIntegrity(u64 block_index, const u8* encrypted_data,
+     if (!aes_context)
+       return false;
+ 
++#ifdef NW_DECRYPTED_ONLY
++    return false;
++#else
+     DecryptBlockHashes(encrypted_data, &hashes, aes_context);
+     DecryptBlockData(encrypted_data, cluster_data_buffer, aes_context);
+     cluster_data = cluster_data_buffer;
++#endif
+   }
+   else
+   {
+@@ -641,6 +653,19 @@ bool VolumeWii::EncryptGroup(
+   return true;
+ }
+ 
++bool VolumeWii::NWNeedsTitleKey() const
++{
++  if (!m_has_encryption)
++    return false;
++  const Partition partition = GetGamePartition();
++  const auto it = m_partitions.find(partition);
++  if (it == m_partitions.end())
++    return true;
++  const u64 data_offset = partition.offset + *it->second.data_offset;
++  return !m_reader->SupportsReadWiiDecrypted(0, BLOCK_DATA_SIZE, data_offset);
++}
++
++#ifndef NW_DECRYPTED_ONLY
+ void VolumeWii::DecryptBlockHashes(const u8* in, HashBlock* out, Common::AES::Context* aes_context)
+ {
+   aes_context->CryptIvZero(in, reinterpret_cast<u8*>(out), sizeof(HashBlock));
+@@ -651,4 +676,6 @@ void VolumeWii::DecryptBlockData(const u8* in, u8* out, Common::AES::Context* ae
+   aes_context->Crypt(&in[0x3d0], &in[sizeof(HashBlock)], out, BLOCK_DATA_SIZE);
+ }
+ 
++#endif
++
+ }  // namespace DiscIO
+diff --git a/Source/Core/DiscIO/VolumeWii.h b/Source/Core/DiscIO/VolumeWii.h
+index 2730fe0a48..bc05db0bf3 100644
+--- a/Source/Core/DiscIO/VolumeWii.h
++++ b/Source/Core/DiscIO/VolumeWii.h
+@@ -106,8 +106,11 @@ public:
+                            const std::function<void(HashBlock hash_blocks[BLOCKS_PER_GROUP])>&
+                                hash_exception_callback = {});
+ 
++  bool NWNeedsTitleKey() const;
++#ifndef NW_DECRYPTED_ONLY
+   static void DecryptBlockHashes(const u8* in, HashBlock* out, Common::AES::Context* aes_context);
+   static void DecryptBlockData(const u8* in, u8* out, Common::AES::Context* aes_context);
++#endif
+ 
+ protected:
+   u32 GetOffsetShift() const override { return 2; }
+diff --git a/Source/Core/DiscIO/WIABlob.cpp b/Source/Core/DiscIO/WIABlob.cpp
+index 6259f61c4f..5fad56dddf 100644
+--- a/Source/Core/DiscIO/WIABlob.cpp
++++ b/Source/Core/DiscIO/WIABlob.cpp
+@@ -1028,7 +1028,11 @@ ConversionResultCode WIARVZFileReader<RVZ>::SetUpDataEntriesForWriting(
+         data_end, Common::AlignUp(fst_end - data_start, VolumeWii::GROUP_TOTAL_SIZE) + data_start);
+ 
+     PartitionEntry partition_entry;
++#ifdef NW_DECRYPTED_ONLY
++    return ConversionResultCode::InternalError;
++#else
+     partition_entry.partition_key = ticket.GetTitleKey();
++#endif
+     partition_entry.data_entries[0] =
+         create_partition_data_entry(data_start, split_point - data_start, 0);
+     partition_entry.data_entries[1] =
+@@ -1330,6 +1334,9 @@ WIARVZFileReader<RVZ>::ProcessAndCompress(CompressThreadState* state, CompressPa
+   }
+   else
+   {
++#ifdef NW_DECRYPTED_ONLY
++    return std::unexpected{ConversionResultCode::InternalError};
++#else
+     const PartitionEntry& partition_entry = partition_entries[parameters.data_entry->index];
+ 
+     auto aes_context = Common::AES::CreateContextDecrypt(partition_entry.partition_key.data());
+@@ -1550,6 +1557,7 @@ WIARVZFileReader<RVZ>::ProcessAndCompress(CompressThreadState* state, CompressPa
+           entry.reuse_id.reset();
+       }
+     }
++#endif
+   }
+ 
+   for (OutputParametersEntry& entry : output_entries)
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index e842cf35e2..50e8496120 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -25,6 +25,8 @@
+ #include "Common/WindowSystemInfo.h"
+ #include "Core/Boot/Boot.h"
+ #include "Core/BootManager.h"
++#include "DiscIO/Volume.h"
++#include "DiscIO/VolumeWii.h"
+ #include "Core/PowerPC/NWSprintConfig.h"
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+@@ -173,6 +175,28 @@ bool WaitFile(const std::string& path, std::filesystem::file_time_type after, in
+ }
+ }
+ 
++#ifdef NW_DECRYPTED_ONLY
++static bool NWIsEncryptedWii(const char* path, nwd_disc_info* info)
++{
++  std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(path);
++  if (!volume)
++    return false;
++  bool encrypted = false;
++  if (volume->GetVolumeType() == DiscIO::Platform::WiiWAD)
++    encrypted = true;
++  else if (volume->GetVolumeType() == DiscIO::Platform::WiiDisc)
++    encrypted = static_cast<const DiscIO::VolumeWii*>(volume.get())->NWNeedsTitleKey();
++  if (encrypted && info)
++  {
++    const std::string id = volume->GetGameID();
++    std::memcpy(info->game_id, id.data(), std::min(sizeof(info->game_id) - 1, id.size()));
++    info->is_wii = 1;
++    info->file_size = volume->GetRawSize();
++  }
++  return encrypted;
++}
++#endif
++
+ extern "C" {
+ 
+ int nwd_init(const char* user_dir)
+@@ -202,12 +226,25 @@ const char* nwd_version(void)
+   return "Dolphin 32a2b828 + NW sprint (CachedInterpreter, no JIT)";
+ }
+ 
++int nwd_decrypted_only(void)
++{
++#ifdef NW_DECRYPTED_ONLY
++  return 1;
++#else
++  return 0;
++#endif
++}
++
+ int nwd_probe(const char* path, nwd_disc_info* info, uint32_t* banner_rgba,
+               uint32_t banner_capacity_pixels)
+ {
+   if (!path || !info)
+     return 0;
+   std::memset(info, 0, sizeof(*info));
++#ifdef NW_DECRYPTED_ONLY
++  if (NWIsEncryptedWii(path, info))
++    return NWD_ERR_ENCRYPTED_UNSUPPORTED;
++#endif
+   UICommon::GameFile game(path);
+   if (!game.IsValid())
+     return 0;
+@@ -239,6 +276,10 @@ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+ {
+   if (!s_initialized || !path || !metal_layer)
+     return 0;
++#ifdef NW_DECRYPTED_ONLY
++  if (NWIsEncryptedWii(path, nullptr))
++    return NWD_ERR_ENCRYPTED_UNSUPPORTED;
++#endif
+   const std::string disc(path);
+   std::optional<std::string> state;
+   if (savestate)
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index 38f3b88e2e..742a776a91 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -65,6 +65,9 @@ typedef struct nwd_stats
+ NWD_API int nwd_init(const char* user_dir);
+ NWD_API const char* nwd_version(void);
+ 
++#define NWD_ERR_ENCRYPTED_UNSUPPORTED (-2)
++NWD_API int nwd_decrypted_only(void);
++
+ NWD_API int nwd_probe(const char* path, nwd_disc_info* info, uint32_t* banner_rgba,
+                       uint32_t banner_capacity_pixels);
+ 

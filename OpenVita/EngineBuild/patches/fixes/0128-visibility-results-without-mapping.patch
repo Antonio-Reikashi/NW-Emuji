@@ -1,0 +1,109 @@
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+index 0f5a5ab738..116ced43d6 100644
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -3892,19 +3892,43 @@ EXPORT(void, sceGxmSetBackStencilRef, SceGxmContext *context, uint8_t sref) {
+     }
+ }
+ 
++static void report_visible(EmuEnvState &emuenv, const GxmContextState &state, bool enable, uint32_t index, bool increment) {
++    if (!enable || !state.visibility_buffer || (index + 1) * sizeof(uint32_t) > state.visibility_stride)
++        return;
++    *(state.visibility_buffer.get(emuenv.mem) + index) = increment ? 0x10000u : 1u;
++}
++
+ EXPORT(void, sceGxmSetBackVisibilityTestEnable, SceGxmContext *context, SceGxmVisibilityTestMode enable) {
+     TRACY_FUNC(sceGxmSetBackVisibilityTestEnable, context, enable);
+-    UNIMPLEMENTED();
++    if (emuenv.renderer->features.enable_memory_mapping) {
++        UNIMPLEMENTED();
++        return;
++    }
++    auto &state = context->state;
++    state.back_visibility_enable = enable != SCE_GXM_VISIBILITY_TEST_DISABLED;
++    report_visible(emuenv, state, state.back_visibility_enable, state.back_visibility_index, state.back_visibility_is_increment);
+ }
+ 
+ EXPORT(void, sceGxmSetBackVisibilityTestIndex, SceGxmContext *context, uint32_t index) {
+     TRACY_FUNC(sceGxmSetBackVisibilityTestIndex, context, index);
+-    UNIMPLEMENTED();
++    if (emuenv.renderer->features.enable_memory_mapping) {
++        UNIMPLEMENTED();
++        return;
++    }
++    auto &state = context->state;
++    state.back_visibility_index = index;
++    report_visible(emuenv, state, state.back_visibility_enable, state.back_visibility_index, state.back_visibility_is_increment);
+ }
+ 
+ EXPORT(void, sceGxmSetBackVisibilityTestOp, SceGxmContext *context, SceGxmVisibilityTestOp op) {
+     TRACY_FUNC(sceGxmSetBackVisibilityTestOp, context, op);
+-    UNIMPLEMENTED();
++    if (emuenv.renderer->features.enable_memory_mapping) {
++        UNIMPLEMENTED();
++        return;
++    }
++    auto &state = context->state;
++    state.back_visibility_is_increment = op == SCE_GXM_VISIBILITY_TEST_OP_INCREMENT;
++    report_visible(emuenv, state, state.back_visibility_enable, state.back_visibility_index, state.back_visibility_is_increment);
+ }
+ 
+ EXPORT(void, sceGxmSetCullMode, SceGxmContext *context, SceGxmCullMode mode) {
+@@ -4151,7 +4175,8 @@ EXPORT(void, sceGxmSetFrontVisibilityTestEnable, SceGxmContext *context, SceGxmV
+     TRACY_FUNC(sceGxmSetFrontVisibilityTestEnable, context, enable);
+ 
+     if (!emuenv.renderer->features.enable_memory_mapping) {
+-        UNIMPLEMENTED();
++        context->state.visibility_enable = enable != SCE_GXM_VISIBILITY_TEST_DISABLED;
++        report_visible(emuenv, context->state, context->state.visibility_enable, context->state.visibility_index, context->state.visibility_is_increment);
+         return;
+     }
+ 
+@@ -4163,7 +4188,8 @@ EXPORT(void, sceGxmSetFrontVisibilityTestIndex, SceGxmContext *context, uint32_t
+     TRACY_FUNC(sceGxmSetFrontVisibilityTestIndex, context, index);
+ 
+     if (!emuenv.renderer->features.enable_memory_mapping) {
+-        UNIMPLEMENTED();
++        context->state.visibility_index = index;
++        report_visible(emuenv, context->state, context->state.visibility_enable, context->state.visibility_index, context->state.visibility_is_increment);
+         return;
+     }
+ 
+@@ -4175,7 +4201,8 @@ EXPORT(void, sceGxmSetFrontVisibilityTestOp, SceGxmContext *context, SceGxmVisib
+     TRACY_FUNC(sceGxmSetFrontVisibilityTestOp, context, op);
+ 
+     if (!emuenv.renderer->features.enable_memory_mapping) {
+-        UNIMPLEMENTED();
++        context->state.visibility_is_increment = op == SCE_GXM_VISIBILITY_TEST_OP_INCREMENT;
++        report_visible(emuenv, context->state, context->state.visibility_enable, context->state.visibility_index, context->state.visibility_is_increment);
+         return;
+     }
+ 
+@@ -4503,8 +4530,9 @@ EXPORT(int, sceGxmSetVisibilityBuffer, SceGxmContext *immediateContext, Ptr<void
+     if (emuenv.renderer->features.enable_memory_mapping) {
+         renderer::set_visibility_buffer(*emuenv.renderer, immediateContext->renderer.get(), bufferBase.cast<uint32_t>(), stridePerCore);
+     } else {
+-        STUBBED("Set all visible");
+         memset(bufferBase.get(emuenv.mem), 0xFF, SCE_GXM_GPU_CORE_COUNT * stridePerCore);
++        immediateContext->state.visibility_buffer = bufferBase.cast<uint32_t>();
++        immediateContext->state.visibility_stride = stridePerCore;
+     }
+ 
+     return 0;
+diff --git a/vita3k/renderer/include/renderer/gxm_types.h b/vita3k/renderer/include/renderer/gxm_types.h
+index 80d1e5702f..07eccfd684 100644
+--- a/vita3k/renderer/include/renderer/gxm_types.h
++++ b/vita3k/renderer/include/renderer/gxm_types.h
+@@ -278,6 +278,12 @@ struct GxmContextState {
+     bool visibility_is_increment = false;
+ 
+     bool active = false;
++
++    bool back_visibility_enable = false;
++    uint32_t back_visibility_index = 0;
++    bool back_visibility_is_increment = false;
++    Ptr<uint32_t> visibility_buffer;
++    uint32_t visibility_stride = 0;
+ };
+ 
+ struct SceGxmFragmentProgram {

@@ -1,0 +1,56 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index f570ac0..b5cf589 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -454,6 +454,7 @@ struct Operation {
+     uint8_t immediate_mask = 0x0f;
+     bool floating_point = false;
+     bool empty_nzcv_marker = false;
++    uint8_t table_entries = 0;
+     std::array<uint64_t, 4> args{};
+     Operand arg(size_t index) const {
+         return {args[index], (immediate_mask & (1u << index)) != 0};
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index ffc44ed..ba2d4c0 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -752,7 +752,7 @@ uint64_t Program::hash_ops(const std::vector<Operation>& ops) noexcept {
+     uint64_t h=0xcbf29ce484222325ull;
+     const auto mix=[&](uint64_t v){h=(h^v)*0x100000001b3ull;};
+     mix(ops.size());
+-    for(const auto& op:ops){mix(uint64_t(op.opcode));mix(op.immediate_mask|(uint64_t(op.floating_point)<<8)|(uint64_t(op.empty_nzcv_marker)<<9));for(auto a:op.args)mix(a);}
++    for(const auto& op:ops){mix(uint64_t(op.opcode));mix(op.immediate_mask|(uint64_t(op.floating_point)<<8)|(uint64_t(op.empty_nzcv_marker)<<9)|(op.immediate_mask&((1u<<op.table_entries)-1)?uint64_t(op.table_entries)<<16:0));for(auto a:op.args)mix(a);}
+     return h;
+ }
+ #endif
+@@ -1217,8 +1217,11 @@ Program Engine::lower(const IR::Block& block,const std::unordered_map<const IR::
+         for(size_t i=0;i<inst.NumArgs();i++) {
+             const auto arg=inst.GetArg(i);
+ #if defined(OPENVITA_CPU_OPT_NEON_MINMAX) && OPENVITA_CPU_OPT_NEON_MINMAX
+-            if(inst.GetOpcode()==O::VectorTable&&arg.IsImmediate()&&arg.GetType()!=IR::Type::Void)
+-                throw Unsupported(p.start,p.ops.size(),"VectorTable with an immediate table entry");
++            if(inst.GetOpcode()==O::VectorTable&&(!arg.IsImmediate()||arg.GetType()!=IR::Type::Void)) {
++                if(op.table_entries!=i||(arg.IsImmediate()&&arg.GetType()!=IR::Type::U64))
++                    throw Unsupported(p.start,p.ops.size(),"VectorTable with an unexpected table entry");
++                op.table_entries=uint8_t(i+1);
++            }
+             if(inst.GetOpcode()==O::VectorTableLookup64&&i==1&&(arg.IsImmediate()||arg.GetInst()->GetOpcode()!=O::VectorTable))
+                 throw Unsupported(p.start,p.ops.size(),"VectorTableLookup64 without a VectorTable operand");
+ #endif
+diff --git a/src/execute_op.inc b/src/execute_op.inc
+index 97c8411..6dcccf1 100644
+--- a/src/execute_op.inc
++++ b/src/execute_op.inc
+@@ -419,10 +419,9 @@
+         case O::VectorTableLookup64:{
+             const auto& table=p.ops[op.arg(1).value];
+             uint8_t bytes[32]{};unsigned size=0;
+-            for(unsigned k=0;k<4;k++){
++            for(unsigned k=0;k<table.table_entries;k++){
+                 const auto entry=table.arg(k);
+-                if(entry.immediate)break;
+-                const uint64_t word=values[entry.value].lo;
++                const uint64_t word=entry.immediate?entry.value:values[entry.value].lo;
+                 for(unsigned j=0;j<8;j++)bytes[size++]=uint8_t(word>>(8*j));
+             }
+             uint64_t result=0;

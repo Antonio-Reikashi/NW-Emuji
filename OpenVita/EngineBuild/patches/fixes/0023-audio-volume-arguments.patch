@@ -1,0 +1,27 @@
+diff --git a/vita3k/modules/SceAudio/SceAudio.cpp b/vita3k/modules/SceAudio/SceAudio.cpp
+index 3bfd587240..953d31b979 100644
+--- a/vita3k/modules/SceAudio/SceAudio.cpp
++++ b/vita3k/modules/SceAudio/SceAudio.cpp
+@@ -316,7 +316,7 @@ EXPORT(int, sceAudioOutSetPortVolume_forUser) {
+ }
+ 
+ EXPORT(int, sceAudioOutSetVolume, int port, SceAudioOutChannelFlag ch, int *vol) {
+-    TRACY_FUNC(sceAudioOutSetVolume, port, ch, vol[0], vol[1]);
++    TRACY_FUNC(sceAudioOutSetVolume, port, ch, vol);
+     if (ch == 0) // no channel selected, no changes
+         return 0;
+ 
+@@ -325,9 +325,12 @@ EXPORT(int, sceAudioOutSetVolume, int port, SceAudioOutChannelFlag ch, int *vol)
+     if (!prt)
+         return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_PORT);
+ 
++    if (!vol)
++        return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_POINTER);
++
+     const int left = (ch & SCE_AUDIO_VOLUME_FLAG_L_CH) ? vol[0] : prt->left_channel_volume;
+     const int right = (ch & SCE_AUDIO_VOLUME_FLAG_R_CH) ? vol[1] : prt->right_channel_volume;
+-    const float volume_level = (static_cast<float>(left + right) / static_cast<float>(SCE_AUDIO_VOLUME_0DB * 2));
++    const float volume_level = (static_cast<float>(left) + static_cast<float>(right)) / static_cast<float>(SCE_AUDIO_VOLUME_0DB * 2);
+ 
+     // then update channel volumes in case there was a change
+     prt->left_channel_volume = left;

@@ -1,0 +1,154 @@
+diff --git a/vita3k/modules/SceSas/SceSas.cpp b/vita3k/modules/SceSas/SceSas.cpp
+index 0f953d0d06..c505feffc1 100644
+--- a/vita3k/modules/SceSas/SceSas.cpp
++++ b/vita3k/modules/SceSas/SceSas.cpp
+@@ -39,13 +39,11 @@ EXPORT(int, sceSasExit) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetDryPeak) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
+ #if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetEndState) {
+@@ -97,21 +95,17 @@ EXPORT(int, sceSasGetPauseState) {
+ }
+ #endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetPreMasterPeak) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
++#if !NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+ EXPORT(int, sceSasGetWetPeak) {
+-#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+-    return sas_unsupported;
+-#else
+     return UNIMPLEMENTED();
+-#endif
+ }
++#endif
+ 
+ EXPORT(int, sceSasInit) {
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index edbfa37c0c..806b67bb88 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -81,6 +82,7 @@ struct Mixer {
+     int output_mode{};
+     bool enabled{};
+     std::array<MixingVoice,32> voices{};
++    std::array<uint32_t, 4> peaks{};
+ 
+     using PcmBuffers = std::array<const uint8_t *, 32>;
+     size_t output_bytes() const {
+@@ -104,9 +106,10 @@ struct Mixer {
+                     steps[id][c] = (targets[c] - v.previous[c]) * 65536 / ramp;
+             }
+         }
+-        const int dry_stages = int(!dry_master_ready) + (Channels == 2 && !stereo_master_ready ? 2 : 0);
+-        const int send_stages = Channels == 4 && !send_master_ready ? 1 : 0;
++        const bool stereo_startup = Channels == 2 && !stereo_master_ready;
+         const int startup_step = 4096 * 65536 / ramp;
++        const int peak_start = std::max(0, grain / 256 - 1) * 256;
++        std::array<uint32_t, Channels> block_peaks{};
+         for (int i = 0; i < grain; ++i) {
+             std::array<int32_t, Channels> mixed{};
+             for (size_t id = 0; id < voices.size(); ++id) {
+@@ -127,13 +130,18 @@ struct Mixer {
+                     mixed[c] += (sample * gain) >> 12;
+                 }
+             }
+-            if ((dry_stages || send_stages) && i < ramp) {
+-                const int gain = (startup_step * i) >> 16;
+-                for (size_t c = 0; c < Channels; ++c) {
+-                    const int stages = c < 2 ? dry_stages : send_stages;
+-                    for (int stage = 0; stage < stages; ++stage)
+-                        mixed[c] = int((int64_t(mixed[c]) * gain) >> 12);
++            const bool in_startup = i < ramp;
++            const int startup_gain = in_startup ? (startup_step * i) >> 16 : 4096;
++            for (size_t c = 0; c < Channels; ++c) {
++                if (in_startup && stereo_startup) {
++                    mixed[c] = int((int64_t(mixed[c]) * startup_gain) >> 12);
++                    mixed[c] = int((int64_t(mixed[c]) * startup_gain) >> 12);
+                 }
++                if (i >= peak_start)
++                    block_peaks[c] = std::max(block_peaks[c], uint32_t(std::abs(mixed[c])));
++                const bool master_ready = c < 2 ? dry_master_ready : send_master_ready;
++                if (in_startup && !master_ready)
++                    mixed[c] = int((int64_t(mixed[c]) * startup_gain) >> 12);
+             }
+             if constexpr (Channels == 2) {
+                 if (input_gain) {
+@@ -151,6 +159,8 @@ struct Mixer {
+                 offset = size_t(i / 256) * 512 + size_t(i % 256) * 4;
+             std::memcpy(dst + offset * sizeof(int16_t), output, sizeof(output));
+         }
++        peaks = {};
++        std::copy(block_peaks.begin(), block_peaks.end(), peaks.begin());
+         dry_master_ready = true;
+         if constexpr (Channels == 2)
+             stereo_master_ready = true;
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index 83ebdcb60d..158d8b0417 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -75,6 +75,20 @@ EXPORT(int, sceSasSetOutputmode, int mode) {
+     });
+ }
+ namespace {
++int get_sas_peaks(EmuEnvState &env, Ptr<uint32_t> left, Ptr<uint32_t> right, size_t offset) {
++    return with_mixer(env, [&](sas::Mixer &m) {
++        for (auto dest : {left, right}) {
++            if (dest && !is_valid_addr_len(env.mem, dest.address(), sizeof(uint32_t)))
++                return sas::invalid_address;
++        }
++        if (left)
++            std::memcpy(left.get(env.mem), &m.peaks[offset], sizeof(uint32_t));
++        if (right)
++            std::memcpy(right.get(env.mem), &m.peaks[offset + 1], sizeof(uint32_t));
++        return 0;
++    });
++}
++
+ int render_sas(EmuEnvState &env, Ptr<uint8_t> output, const std::array<int, 2> *input_gain = nullptr) {
+     return with_mixer(env, [&](sas::Mixer &m) {
+         if (input_gain) {
+@@ -105,6 +119,15 @@ int render_sas(EmuEnvState &env, Ptr<uint8_t> output, const std::array<int, 2> *
+     });
+ }
+ }
++EXPORT(int, sceSasGetDryPeak, Ptr<uint32_t> left, Ptr<uint32_t> right) {
++    return get_sas_peaks(emuenv, left, right, 0);
++}
++EXPORT(int, sceSasGetWetPeak, Ptr<uint32_t> left, Ptr<uint32_t> right) {
++    return get_sas_peaks(emuenv, left, right, 2);
++}
++EXPORT(int, sceSasGetPreMasterPeak, Ptr<uint32_t> left, Ptr<uint32_t> right) {
++    return get_sas_peaks(emuenv, left, right, 0);
++}
+ EXPORT(int, sceSasCore, Ptr<uint8_t> output) {
+     return render_sas(emuenv, output);
+ }

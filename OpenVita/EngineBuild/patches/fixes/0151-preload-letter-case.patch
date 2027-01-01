@@ -1,0 +1,14 @@
+diff --git a/vita3k/interface.cpp b/vita3k/interface.cpp
+index f7258d3..3e54e67 100644
+--- a/vita3k/interface.cpp
++++ b/vita3k/interface.cpp
+@@ -543,7 +543,8 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
+         if ((process_preload_disabled & code) == 0) {
+             if (is_lle_module(name, emuenv)) {
+                 const auto module_name_file = fmt::format("{}.suprx", name);
+-                if (load_from_app && (fs::exists(module_app_path / module_name_file) || packed_exists(emuenv.vita_fs_path, module_app_path / module_name_file)))
++                const auto app_module = module_app_path / module_name_file;
++                if (load_from_app && (fs::exists(app_module) || packed_exists(emuenv.vita_fs_path, app_module) || (emuenv.io.case_isens_find_enabled && !resolve_case_insensitive(emuenv.io, emuenv.vita_fs_path, app_module).empty())))
+                     lib_load_list.emplace_back(fmt::format("app0:sce_module/{}", module_name_file));
+                 else if (fs::exists(emuenv.vita_fs_path / "vs0/sys/external" / module_name_file))
+                     lib_load_list.emplace_back(fmt::format("vs0:sys/external/{}", module_name_file));

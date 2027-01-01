@@ -1,0 +1,13 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 23d176a..321d245 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -707,7 +707,7 @@ EXPORT(SceUID, sceAvPlayerInit, SceAvPlayerInfo *info) {
+     SceUID player_handle = emuenv.kernel.get_next_uid();
+     PlayerPtr player = std::make_shared<PlayerInfoState>();
+ 
+-    player->player.auto_start = info->auto_start != 0;
++    player->player.auto_start = info->auto_start != 0 || !info->event_manager.event_callback;
+     player->last_frame_time = current_time();
+     player->memory_allocator = info->memory_allocator;
+     player->frame_buffer_count = info->frame_buffer_count;

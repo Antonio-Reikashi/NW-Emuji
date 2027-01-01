@@ -1,0 +1,72 @@
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+index c68a18ee58..01f92aa36a 100644
+--- a/vita3k/modules/ScePgf/pgf_service.inc
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -77,13 +77,6 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+     if (!pgf_valid(env.mem, image))
+         return int(PgfInvalidArg);
+     const auto dest = *image.get(env.mem);
+-    if (dest.pixelFormat > 4)
+-        return int(PgfInvalidArg);
+-    const int bpp = dest.pixelFormat == 2 ? 1 : dest.pixelFormat == 3 ? 3 : 4;
+-    const unsigned row = dest.pixelFormat < 2 ? (dest.bufWidth + 1U) / 2 : dest.bufWidth * bpp;
+-    const uint32_t extent = dest.bufHeight ? (uint32_t(dest.bufHeight) - 1) * dest.bytesPerLine + row : 0;
+-    if (row > dest.bytesPerLine || (extent && (!dest.bufferPtr || !is_valid_addr_len(env.mem, dest.bufferPtr, extent))))
+-        return int(PgfInvalidArg);
+     pgf::Glyph glyph{};
+     auto &state = *env.kernel.obj_store.get<PgfState>();
+     {
+@@ -92,8 +85,14 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+         if (err)
+             return int(err);
+     }
+-    if (glyph.width <= 0 || glyph.height <= 0 || !extent || clip_w <= 0 || clip_h <= 0)
++    if (!glyph.width || !glyph.height || !dest.bufWidth || !dest.bufHeight || clip_w <= 0 || clip_h <= 0)
+         return 0;
++    if (dest.pixelFormat != 0 && dest.pixelFormat != 2)
++        return int(PgfInvalidArg);
++    const unsigned row = dest.pixelFormat == 0 ? (dest.bufWidth + 1U) / 2 : dest.bufWidth;
++    const uint32_t extent = (uint32_t(dest.bufHeight) - 1) * dest.bytesPerLine + row;
++    if (row > dest.bytesPerLine || !dest.bufferPtr || !is_valid_addr_len(env.mem, dest.bufferPtr, extent))
++        return int(PgfInvalidArg);
+     if (glyph.coverage.size() != size_t(glyph.width) * glyph.height)
+         return int(PgfInvalidData);
+     const int x0 = dest.xPos64 >> 6, y0 = dest.yPos64 >> 6;
+@@ -101,27 +100,28 @@ int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyph
+     auto *dst = Ptr<uint8_t>(dest.bufferPtr).get(env.mem);
+     const int scale = dest.pixelFormat < 2 ? 1 : 17;
+     const auto draw_layer = [&](const pgf::Glyph &layer, int origin_x, int origin_y) {
+-        const int begin_x = std::max({0, origin_x, clip_x}), begin_y = std::max({0, origin_y, clip_y});
+-        const int64_t end_x = std::min({int64_t(dest.bufWidth), int64_t(origin_x) + layer.width + (fraction != 0), int64_t(clip_x) + clip_w});
++        const int begin_x = fraction ? std::max(0, origin_x) : std::max({0, origin_x, clip_x});
++        const int begin_y = std::max({0, origin_y, clip_y});
++        const int64_t clip_end = int64_t(clip_x) + clip_w;
++        const int64_t end_x = std::min({int64_t(dest.bufWidth),
++            int64_t(origin_x) + layer.width + int(fraction != 0), clip_end + int(fraction != 0)});
+         const int64_t end_y = std::min({int64_t(dest.bufHeight), int64_t(origin_y) + layer.height, int64_t(clip_y) + clip_h});
+         for (int y = begin_y; y < end_y; ++y) {
+             const auto *src = layer.coverage.data() + size_t(y - origin_y) * layer.width;
+             auto *line = dst + size_t(y) * dest.bytesPerLine;
+             for (int x = begin_x; x < end_x; ++x) {
+                 const int col = x - origin_x;
+-                const int current = col < layer.width ? src[col] * scale : 0;
+-                const int previous = col > 0 ? src[col - 1] * scale : 0;
++                const int current = col < layer.width && x >= clip_x && x < clip_end ? src[col] * scale : 0;
++                const bool keep_carry = dest.pixelFormat == 2 || !(x & 1) || x > clip_x;
++                const int previous = col > 0 && keep_carry ? src[col - 1] * scale : 0;
+                 const int value = (previous * fraction) / 64 + (current * (64 - fraction) + 63) / 64;
+                 if (dest.pixelFormat < 2) {
+                     auto &byte = line[x / 2];
+-                    int shift = ((x & 1) ^ int(dest.pixelFormat)) * 4;
++                    int shift = (x & 1) * 4;
+                     int value4 = std::min(15, int((byte >> shift) & 15) + value);
+                     byte = uint8_t((byte & ~(15 << shift)) | (value4 << shift));
+                 } else {
+-                    for (int c = 0; c < bpp; ++c) {
+-                        auto &byte = line[x * bpp + c];
+-                        byte = uint8_t(std::min(255, int(byte) + value));
+-                    }
++                    line[x] = uint8_t(std::min(255, int(line[x]) + value));
+                 }
+             }
+         }

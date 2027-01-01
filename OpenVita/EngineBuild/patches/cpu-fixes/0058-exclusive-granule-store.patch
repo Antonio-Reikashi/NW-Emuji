@@ -1,0 +1,93 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index d6ecd41aaf..0f9c6014ac 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -94,6 +94,7 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
+@@ -140,6 +141,22 @@ struct StoreMonitor {
+     static inline std::atomic<uint16_t> armed[4096]{};
+     static inline void (*on_store)(uint32_t address, unsigned bytes) = nullptr;
+     static unsigned slot(uint32_t address) noexcept {const uint32_t g=address>>5;return (g^(g>>12))&4095u;}
++    class GranuleGuard {
++        static inline std::array<std::mutex, 4096> stripes{};
++        std::unique_lock<std::mutex> first;
++        std::unique_lock<std::mutex> second;
++
++    public:
++        GranuleGuard(uint32_t address, unsigned bytes) {
++            unsigned start = slot(address);
++            unsigned end = slot(address + bytes - 1);
++            if (start > end)
++                std::swap(start, end);
++            first = std::unique_lock(stripes[start]);
++            if (start != end)
++                second = std::unique_lock(stripes[end]);
++        }
++    };
+     static void note(uint32_t address, unsigned bytes) noexcept {
+         if(__builtin_expect(active.load(std::memory_order_relaxed)==0,1))return;
+         const uint32_t last=address+bytes-1;
+@@ -382,6 +399,9 @@ public:
+         return __atomic_load_n(reinterpret_cast<const T*>(direct_ram.base+address),__ATOMIC_RELAXED);
+     }
+     template<class T> void direct_store(uint32_t address,uint64_t value) noexcept {
++#if OPENVITA_CPU_OPT_STRICT_MONITOR
++        StoreMonitor::GranuleGuard guard(address, sizeof(T));
++#endif
+         __atomic_store_n(reinterpret_cast<T*>(direct_ram.base+address),static_cast<T>(value),__ATOMIC_RELAXED);
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+         StoreMonitor::note(address,sizeof(T));
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 0ecad20e20..14c9d13efc 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1301,7 +1301,8 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+         !((__atomic_load_n(drc_words+(pa_>>17),__ATOMIC_RELAXED)>>(31u-((pa_>>12)&31u)))&1u);})
+ #define D_LD(T_,a_) uint64_t(__atomic_load_n(reinterpret_cast<const T_*>(drc_base+(a_)),__ATOMIC_RELAXED))
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+-#define D_ST(T_,a_,v_) do{const uint32_t sa_=(a_);__atomic_store_n(reinterpret_cast<T_*>(drc_base+sa_),static_cast<T_>(v_),__ATOMIC_RELAXED); \
++#define D_ST(T_,a_,v_) do{const uint32_t sa_=(a_);StoreMonitor::GranuleGuard guard(sa_,sizeof(T_)); \
++        __atomic_store_n(reinterpret_cast<T_*>(drc_base+sa_),static_cast<T_>(v_),__ATOMIC_RELAXED); \
+         StoreMonitor::note(sa_,sizeof(T_));}while(0)
+ #else
+ #define D_ST(T_,a_,v_) __atomic_store_n(reinterpret_cast<T_*>(drc_base+(a_)),static_cast<T_>(v_),__ATOMIC_RELAXED)
+diff --git a/src/vita3k_cpu.cpp b/src/vita3k_cpu.cpp
+index 52d4a794e4..2a40cf543a 100644
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -315,6 +315,9 @@ private:
+     }
+     void write_unlocked(uint32_t address,uint64_t value,unsigned bytes) {
+         check_range(address,bytes);
++#if OPENVITA_CPU_OPT_LOCKFREE_RAM && OPENVITA_CPU_OPT_GLOBAL_MONITOR && OPENVITA_CPU_OPT_STRICT_MONITOR
++        official_cpu::StoreMonitor::GranuleGuard guard(address, bytes);
++#endif
+ #if OPENVITA_CPU_OPT_LOCKFREE_RAM
+         if((bytes==1||bytes==2||bytes==4||bytes==8)&&(address&(bytes-1))==0) {
+             switch(bytes) {
+@@ -363,6 +366,9 @@ private:
+ #if OPENVITA_CPU_OPT_LOCKFREE_RAM
+         check_range(address,bytes);
+ #if OPENVITA_CPU_OPT_GLOBAL_MONITOR
++#if OPENVITA_CPU_OPT_STRICT_MONITOR
++        official_cpu::StoreMonitor::GranuleGuard guard(address, bytes);
++#endif
+         auto &monitor=global_monitor();
+         std::lock_guard monitor_lock(monitor.lock);
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+@@ -396,6 +402,9 @@ private:
+         if(!saved.valid||saved.address!=address||saved.bytes!=bytes)return false;
+         check_range(address,bytes);
+ #if OPENVITA_CPU_OPT_GLOBAL_MONITOR
++#if OPENVITA_CPU_OPT_STRICT_MONITOR
++        official_cpu::StoreMonitor::GranuleGuard guard(address, bytes);
++#endif
+         auto &monitor=global_monitor();
+         std::lock_guard monitor_lock(monitor.lock);
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR

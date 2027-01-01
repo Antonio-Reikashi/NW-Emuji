@@ -1,0 +1,33 @@
+diff --git a/src/vita3k_cpu.cpp b/src/vita3k_cpu.cpp
+index bac5c4b..620244b 100644
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -6,10 +6,12 @@
+ #endif
+ #include <cpu/disasm/functions.h>
+ #include <mem/ptr.h>
++#include <util/log.h>
+ #include "native_output.h"
+ #include <algorithm>
+ #include <bit>
+ #include <cstdio>
++#include <cstring>
+ #include <mutex>
+ #include <unordered_map>
+ #ifndef OPENVITA_CPU_OPT_QUANTUM_BUS
+@@ -226,6 +228,15 @@ public:
+             } catch(const std::exception& error) {
+                 diagnostic=error.what();
+                 std::fprintf(stderr,"OfficialCPU thread=%d: %s\n",thread_id,diagnostic.c_str());
++                std::string instruction;
++                if(const auto* refused=dynamic_cast<const official_cpu::Unsupported*>(&error)) {
++                    try {
++                        const uint32_t word=uint32_t(engine.read(refused->guest_pc&~1u,4));
++                        uint8_t bytes[4];std::memcpy(bytes,&word,4);
++                        instruction=::disassemble(disasm,bytes,4,refused->guest_pc&~1u,is_thumb_mode());
++                    } catch(const std::exception&) {}
++                }
++                LOG_ERROR("Guest code stopped on thread {}{}{}: {}",thread_id,instruction.empty()?"":", ",instruction,diagnostic);
+ #if OPENVITA_CPU_DIAGNOSTIC_MEMORY_OVERLAP
+                 memory_overlap.dump(stderr,official_cpu::memory_overlap::Reason::Fault,mem.use_page_table);
+ #endif

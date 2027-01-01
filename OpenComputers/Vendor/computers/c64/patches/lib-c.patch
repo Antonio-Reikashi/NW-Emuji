@@ -1,0 +1,14 @@
+--- a/vice/src/lib.c
++++ b/vice/src/lib.c
+@@ -1020,6 +1020,11 @@
+     return 0x1.0p-32 * rand_uint32();
+ }
+ 
++uint64_t *nw64_rand_state(void)
++{
++    return &rand_state;
++}
++
+ static uint64_t initalseed;
+ void lib_rand_printseed(log_t log)
+ {

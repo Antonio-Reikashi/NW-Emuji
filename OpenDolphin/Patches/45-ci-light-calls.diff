@@ -1,0 +1,237 @@
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -229,7 +229,7 @@
+ }
+ 
+ #if NW_CI_BLOCKLINK
+-void CachedInterpreter::EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self)
++NW_CI_CALL void CachedInterpreter::EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self)
+ {
+   const auto& operands =
+       *reinterpret_cast<const EndBlockLinkedOperands*>(self + sizeof(AnyCallback));
+@@ -237,7 +237,7 @@
+     [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
+ }
+ 
+-void CachedInterpreter::EndBlockDispatch(PowerPC::PowerPCState& ppc_state, const u8* self)
++NW_CI_CALL void CachedInterpreter::EndBlockDispatch(PowerPC::PowerPCState& ppc_state, const u8* self)
+ {
+   const auto& operands =
+       *reinterpret_cast<const EndBlockDispatchOperands*>(self + sizeof(AnyCallback));
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -98,17 +98,17 @@
+   struct EndBlockLinkedOperands;
+   struct NWCountOperands;
+   static s32 NWCount(PowerPC::PowerPCState& ppc_state, const NWCountOperands& operands);
+-  static void EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
++  static NW_CI_CALL void EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
+   struct EndBlockDispatchOperands;
+-  static void EndBlockDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
++  static NW_CI_CALL void EndBlockDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
+   static const u8* EndBlockLinkedNext(PowerPC::PowerPCState& ppc_state,
+                                       const EndBlockLinkedOperands& operands);
+   static const u8* EndBlockDispatchNext(PowerPC::PowerPCState& ppc_state,
+                                         const EndBlockDispatchOperands& operands);
+   template <auto F>
+-  static void NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
++  static NW_CI_CALL void NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
+   template <auto F>
+-  static void NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
++  static NW_CI_CALL void NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
+   struct NWFastBranch
+   {
+     u8 kind;
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+@@ -33,7 +33,7 @@
+   return 0;
+ }
+ 
+-void CachedInterpreterEmitter::ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self)
++NW_CI_CALL void CachedInterpreterEmitter::ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self)
+ {
+   PoisonCallback(ppc_state, nullptr);
+ }
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+@@ -55,7 +55,7 @@
+     return disassemble;
+   }
+ 
+-  using TCallback = void (*)(PowerPC::PowerPCState& ppc_state, const u8* self);
++  using TCallback = NW_CI_CALL void (*)(PowerPC::PowerPCState& ppc_state, const u8* self);
+   template <class T>
+   struct CallbackOperands;
+   template <class O>
+@@ -67,7 +67,7 @@
+   using OperandsOf = typename CallbackOperands<decltype(F)>::type;
+ 
+   template <auto F>
+-  static void ThreadedAdapter(PowerPC::PowerPCState& ppc_state, const u8* self)
++  static NW_CI_CALL void ThreadedAdapter(PowerPC::PowerPCState& ppc_state, const u8* self)
+   {
+     s32 distance;
+     [[clang::always_inline]] distance =
+@@ -77,10 +77,10 @@
+     const u8* next = self + distance;
+     [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(next))(ppc_state, next);
+   }
+-  static void ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self);
++  static NW_CI_CALL void ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self);
+ 
+   template <auto F, TCallback G>
+-  static void NWFused(PowerPC::PowerPCState& ppc_state, const u8* self)
++  static NW_CI_CALL void NWFused(PowerPC::PowerPCState& ppc_state, const u8* self)
+   {
+     constexpr s32 size = static_cast<s32>(sizeof(AnyCallback) + sizeof(OperandsOf<F>));
+     s32 distance;
+@@ -95,7 +95,7 @@
+   }
+ 
+   template <auto F, TCallback G>
+-  static void NWFusedBranch(PowerPC::PowerPCState& ppc_state, const u8* self)
++  static NW_CI_CALL void NWFusedBranch(PowerPC::PowerPCState& ppc_state, const u8* self)
+   {
+     constexpr s32 size = static_cast<s32>(sizeof(AnyCallback) + sizeof(OperandsOf<F>));
+     s32 distance;
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -560,10 +560,10 @@
+ #endif
+ 
+ #if NW_CI_MEM_DR
+-using TCb = void (*)(PowerPCState&, const u8*);
++using TCb = NW_CI_CALL void (*)(PowerPCState&, const u8*);
+ 
+ template <class O, s32 (*F)(PowerPCState&, const O&)>
+-[[gnu::noinline]] void NWSlowTail(PowerPCState& ps, const u8* self)
++[[gnu::noinline]] NW_CI_CALL void NWSlowTail(PowerPCState& ps, const u8* self)
+ {
+   const s32 distance = F(ps, *reinterpret_cast<const O*>(self + kSlot));
+   const u8* next = self + distance;
+@@ -586,7 +586,7 @@
+ }
+ 
+ template <typename T, bool has_a, int R = -1, int A = -1, TCb kNext = nullptr>
+-void LoadIntDR(PowerPCState& ps, const u8* self)
++NW_CI_CALL void LoadIntDR(PowerPCState& ps, const u8* self)
+ {
+   const MemOp& o = *reinterpret_cast<const MemOp*>(self + kSlot);
+   if (LoadIntDRFast<T, R>(ps, o, EAT<has_a, A>(ps, o))) [[likely]]
+@@ -606,7 +606,7 @@
+   LoadIntA<u32, true>(ps, o.y);
+   return kSlot + sizeof(o);
+ }
+-void LoadInt2DR(PowerPCState& ps, const u8* self)
++NW_CI_CALL void LoadInt2DR(PowerPCState& ps, const u8* self)
+ {
+   const MemOp2& o = *reinterpret_cast<const MemOp2*>(self + kSlot);
+   if (!LoadIntDRFast<u32>(ps, o.x, ps.gpr[o.x.a] + o.x.imm)) [[unlikely]]
+@@ -1102,7 +1102,7 @@
+ }
+ 
+ template <bool update, int kType = -1, int kW = -1, int kRa = -1, TCb kNext = nullptr>
+-void PsqLoadDR(PowerPCState& ps, const u8* self)
++NW_CI_CALL void PsqLoadDR(PowerPCState& ps, const u8* self)
+ {
+   const PsqOp& o = *reinterpret_cast<const PsqOp*>(self + kSlot);
+   const UGQR gqr(ps.spr[SPR_GQR0 + o.i]);
+@@ -1225,7 +1225,7 @@
+ }
+ 
+ template <bool update, TCb kNext = nullptr>
+-void PsqStoreDR(PowerPCState& ps, const u8* self)
++NW_CI_CALL void PsqStoreDR(PowerPCState& ps, const u8* self)
+ {
+   const PsqOp& o = *reinterpret_cast<const PsqOp*>(self + kSlot);
+   if (HID2(ps).LSQE != 0) [[likely]]
+@@ -1392,7 +1392,7 @@
+ };
+ 
+ #if NW_CI_FAST_EXIT && NW_CI_THREADED && NW_CI_BLOCKLINK
+-using TCb = void (*)(PowerPCState&, const u8*);
++using TCb = NW_CI_CALL void (*)(PowerPCState&, const u8*);
+ struct FastBr
+ {
+   u32 target;
+@@ -1421,7 +1421,7 @@
+   const JitBaseBlockCache* cache;
+ };
+ 
+-[[gnu::noinline]] void FastExitSlow(PowerPCState& ps, const u8* end_ptr)
++[[gnu::noinline]] NW_CI_CALL void FastExitSlow(PowerPCState& ps, const u8* end_ptr)
+ {
+   const FastEnd& e = *reinterpret_cast<const FastEnd*>(end_ptr);
+   if ((static_cast<u32>(ps.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
+@@ -1486,7 +1486,7 @@
+ constexpr u32 kFlagsDRIR = FEATURE_FLAG_MSR_DR | FEATURE_FLAG_MSR_IR;
+ 
+ template <int kind, bool lk, bool expected, u32 kFlags>
+-void FastExitLinked(PowerPCState& ps, const u8* self)
++NW_CI_CALL void FastExitLinked(PowerPCState& ps, const u8* self)
+ {
+   const auto& o = *reinterpret_cast<const FastLinked*>(self + kSlot);
+   const u32 flags = kFlags == kFlagsFromOperands ? o.end.flags : kFlags;
+@@ -1500,7 +1500,7 @@
+ }
+ 
+ template <bool always, bool lk, u32 kFlags>
+-void FastExitBclr(PowerPCState& ps, const u8* self)
++NW_CI_CALL void FastExitBclr(PowerPCState& ps, const u8* self)
+ {
+   const auto& o = *reinterpret_cast<const FastDispatch*>(self + kSlot);
+   const u32 flags = kFlags == kFlagsFromOperands ? o.end.flags : kFlags;
+@@ -1524,7 +1524,7 @@
+   NW_FAST_EXIT_TAIL(o.br.fallthrough, o.cache->LookupFastEntry(o.br.fallthrough, flags))
+ }
+ template <bool lk, u32 kFlags>
+-void FastExitBcctr(PowerPCState& ps, const u8* self)
++NW_CI_CALL void FastExitBcctr(PowerPCState& ps, const u8* self)
+ {
+   const auto& o = *reinterpret_cast<const FastDispatch*>(self + kSlot);
+   const u32 flags = kFlags == kFlagsFromOperands ? o.end.flags : kFlags;
+@@ -1560,7 +1560,7 @@
+   FastLinked x;
+ };
+ template <int kCmp, int C, int A, int B, int kPos, bool kExpected>
+-void CmpExit(PowerPCState& ps, const u8* self)
++NW_CI_CALL void CmpExit(PowerPCState& ps, const u8* self)
+ {
+   const auto& op = *reinterpret_cast<const CmpExitOps*>(self + kSlot);
+   const u32 crf = Reg<C>(op.crf);
+@@ -1624,7 +1624,7 @@
+ 
+ #if NW_CI_THREADED && NW_CI_BLOCKLINK
+ template <auto F>
+-void CachedInterpreter::NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self)
++NW_CI_CALL void CachedInterpreter::NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self)
+ {
+   using BranchOperands = OperandsOf<F>;
+   const u8* const ops = self + sizeof(AnyCallback);
+@@ -1635,7 +1635,7 @@
+ }
+ 
+ template <auto F>
+-void CachedInterpreter::NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self)
++NW_CI_CALL void CachedInterpreter::NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self)
+ {
+   using BranchOperands = OperandsOf<F>;
+   const u8* const ops = self + sizeof(AnyCallback);
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -120,3 +120,14 @@
+ #define NW_CI_FUSE 0
+ #endif
+ #endif
++
++#ifndef NW_CI_CALL
++#if defined(__aarch64__) && defined(__has_attribute)
++#if __has_attribute(preserve_none)
++#define NW_CI_CALL __attribute__((preserve_none))
++#endif
++#endif
++#ifndef NW_CI_CALL
++#define NW_CI_CALL
++#endif
++#endif

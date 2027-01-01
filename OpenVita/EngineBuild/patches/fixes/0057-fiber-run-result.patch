@@ -1,0 +1,79 @@
+diff --git a/vita3k/modules/SceFiber/SceFiber.cpp b/vita3k/modules/SceFiber/SceFiber.cpp
+index 28d31c640e..237d4215af 100644
+--- a/vita3k/modules/SceFiber/SceFiber.cpp
++++ b/vita3k/modules/SceFiber/SceFiber.cpp
+@@ -67,10 +67,15 @@ typedef struct SceFiber {
+ 
+ static_assert(sizeof(SceFiber) <= 128, "SceFiber struct size is more than 128");
+ 
++struct FiberThreadContext {
++    CPUContext cpu;
++    Ptr<uint32_t> result;
++};
++
+ struct FiberState {
+     std::mutex mutex;
+     std::map<SceUID, SceFiber *> thread_fibers;
+-    std::map<SceUID, CPUContext> thread_contexts;
++    std::map<SceUID, FiberThreadContext> thread_contexts;
+ };
+ 
+ LIBRARY_INIT(SceFiber) {
+@@ -91,12 +96,12 @@ static SceFiber *get_thread_fiber(FiberState &state, const SceUID &tid) {
+     return fiber->second;
+ }
+ 
+-static void set_thread_context(FiberState &state, const SceUID &tid, const CPUContext &ctx) {
+-    state.thread_contexts[tid] = ctx;
++static void set_thread_context(FiberState &state, const SceUID &tid, const CPUContext &ctx, Ptr<uint32_t> result) {
++    state.thread_contexts[tid] = {ctx, result};
+ }
+ 
+ static CPUContext get_thread_context(FiberState &state, const SceUID &tid) {
+-    return state.thread_contexts[tid];
++    return state.thread_contexts[tid].cpu;
+ }
+ 
+ static std::string describe_fiber(FiberState &state, ThreadState &thread, SceFiber *fiber) {
+@@ -178,7 +183,7 @@ EXPORT(int, _sceFiberAttachContextAndRun, SceFiber *fiber, Address addrContext,
+     }
+ 
+     setup_fiber_to_run(emuenv, fiber, thread->cpu->get_sp(), argOnRunTo);
+-    set_thread_context(*state, thread->id, thread->cpu->get_context());
++    set_thread_context(*state, thread->id, thread->cpu->get_context(), argOnRun);
+     set_thread_fiber(*state, thread->id, fiber);
+ 
+     load_fiber_context(*thread, *fiber->cpu);
+@@ -351,7 +356,7 @@ EXPORT(SceInt32, sceFiberReturnToThread, uint32_t argOnReturnTo, Ptr<uint32_t> a
+         return RET_ERROR(SCE_FIBER_ERROR_PERMISSION);
+     }
+ 
+-    CPUContext thread_context = get_thread_context(*state, thread->id);
++    const FiberThreadContext caller = state->thread_contexts.at(thread->id);
+     assert(fiber->status == FiberStatus::RUN);
+     if (LOG_FIBER) {
+         log_fiber(*state, *thread, fiber, "Return to thread");
+@@ -363,10 +368,10 @@ EXPORT(SceInt32, sceFiberReturnToThread, uint32_t argOnReturnTo, Ptr<uint32_t> a
+     fiber->argOnRun = argOnRun;
+     set_thread_fiber(*state, thread->id, nullptr);
+ 
+-    load_fiber_context(*thread, thread_context);
+-    Address argOnReturn = thread_context.cpu_registers[2];
+-    if (argOnReturn) {
+-        *(Ptr<uint32_t>(argOnReturn).get(emuenv.mem)) = argOnReturnTo;
++    state->thread_contexts.erase(thread->id);
++    load_fiber_context(*thread, caller.cpu);
++    if (caller.result) {
++        *caller.result.get(emuenv.mem) = argOnReturnTo;
+     }
+ 
+     return SCE_FIBER_OK;
+@@ -394,7 +399,7 @@ EXPORT(SceUInt32, sceFiberRun, SceFiber *fiber, SceUInt32 argOnRunTo, Ptr<SceUIn
+     }
+ 
+     setup_fiber_to_run(emuenv, fiber, thread->cpu->get_sp(), argOnRunTo);
+-    set_thread_context(*state, thread->id, thread->cpu->get_context());
++    set_thread_context(*state, thread->id, thread->cpu->get_context(), argOnReturn);
+     set_thread_fiber(*state, thread->id, fiber);
+ 
+     load_fiber_context(*thread, *fiber->cpu);

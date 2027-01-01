@@ -1,0 +1,131 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index deddd90023..43ec1d44cb 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -265,6 +265,14 @@ struct PlayerState {
+     uint32_t last_sample_rate = 0;
+     uint32_t last_sample_count = 0;
+ 
++    bool has_audio_track() const;
++    bool has_video_track() const;
++    struct AudioInfo {
++        uint16_t channels{};
++        uint32_t sample_rate{};
++        uint32_t bytes_per_frame{};
++    };
++    AudioInfo audio_info() const;
+     DecoderSize get_size();
+     uint64_t get_framerate_microseconds();
+ 
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index 55e6bafc3f..bc4988523c 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -27,11 +27,41 @@ extern "C" {
+ #include <libavformat/avformat.h>
+ }
+ 
++#include <algorithm>
+ #include <cassert>
+ 
++bool PlayerState::has_audio_track() const {
++    return audio_context && avcodec_is_open(audio_context);
++}
++
++bool PlayerState::has_video_track() const {
++    return video_context && avcodec_is_open(video_context);
++}
++
++PlayerState::AudioInfo PlayerState::audio_info() const {
++    if (!has_audio_track())
++        return {};
++    const int channels = audio_context->ch_layout.nb_channels;
++    const int rate = audio_context->sample_rate;
++    if (channels <= 0 || channels > UINT16_MAX || rate <= 0)
++        return {};
++    const uint32_t samples = last_sample_count ? last_sample_count
++        : static_cast<uint32_t>(std::max(0, audio_context->frame_size));
++    const uint64_t bytes = uint64_t(samples) * channels * sizeof(int16_t);
++    return { static_cast<uint16_t>(channels), static_cast<uint32_t>(rate),
++        bytes <= UINT32_MAX ? static_cast<uint32_t>(bytes) : 0U };
++}
++
+ uint64_t PlayerState::get_framerate_microseconds() {
+-    AVRational rational = format->streams[video_stream_id]->avg_frame_rate;
+-    return 1000000ull * rational.den / rational.num;
++    if (!format || !has_video_track() || video_stream_id < 0)
++        return 0;
++    AVStream *stream = format->streams[video_stream_id];
++    AVRational rate = stream->avg_frame_rate;
++    if (rate.num <= 0 || rate.den <= 0)
++        rate = av_guess_frame_rate(format, stream, nullptr);
++    if (rate.num <= 0 || rate.den <= 0)
++        return 0;
++    return 1000000ull * rate.den / rate.num;
+ }
+ 
+ DecoderSize PlayerState::get_size() {
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index a5612ead09..4c1659598f 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -312,10 +312,10 @@ EXPORT(int, sceAvPlayerDisableStream) {
+ 
+ EXPORT(int32_t, sceAvPlayerStreamCount, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    if (!state->find(player_handle))
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    STUBBED("ALWAYS RETURN 2 (VIDEO AND AUDIO)");
+-    return 2;
++    return int(player_info->player.has_video_track()) + int(player_info->player.has_audio_track());
+ }
+ 
+ EXPORT(int32_t, sceAvPlayerEnableStream, SceUID player_handle, uint32_t stream_no) {
+@@ -374,24 +374,27 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+     if (player_handle == 0) {
+         return SCE_AVPLAYER_ERROR_ILLEGAL_ADDR;
+     }
+-    STUBBED("ALWAYS SUSPECTS 2 STREAMS: VIDEO AND AUDIO");
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     const auto player_info = state->find(player_handle);
+     if (!player_info)
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+-    if (stream_no == 0) { // suspect always two streams: audio and video //first is video
+-        DecoderSize size = player_info->player.get_size();
++    auto &player = player_info->player;
++    const bool video = player.has_video_track();
++    if (video && stream_no == 0) {
++        const DecoderSize size = player.get_size();
++        *stream_info = {};
+         stream_info->stream_type = MediaType::VIDEO;
+         stream_info->stream_details.video.width = size.width;
+         stream_info->stream_details.video.height = size.height;
+-        stream_info->stream_details.video.aspect_ratio = static_cast<float>(size.width) / static_cast<float>(size.height);
++        stream_info->stream_details.video.aspect_ratio = size.height ? static_cast<float>(size.width) / size.height : 0.0f;
+         strcpy(stream_info->stream_details.video.language, "ENG");
+-    } else if (stream_no == 1) { // audio
+-        player_info->player.receive_audio(); // TODO: Get audio info without skipping data frames
++    } else if (player.has_audio_track() && stream_no == static_cast<uint32_t>(video)) {
++        const auto info = player.audio_info();
++        *stream_info = {};
+         stream_info->stream_type = MediaType::AUDIO;
+-        stream_info->stream_details.audio.channels = player_info->player.last_channels;
+-        stream_info->stream_details.audio.sample_rate = player_info->player.last_sample_rate;
+-        stream_info->stream_details.audio.size = player_info->player.last_channels * player_info->player.last_sample_count * sizeof(int16_t);
++        stream_info->stream_details.audio.channels = info.channels;
++        stream_info->stream_details.audio.sample_rate = info.sample_rate;
++        stream_info->stream_details.audio.size = info.bytes_per_frame;
+         strcpy(stream_info->stream_details.audio.language, "ENG");
+     } else {
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+@@ -402,7 +405,7 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo *frame_info) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     const auto player_info = state->find(player_handle);
+-    if (!player_info || !frame_info) {
++    if (!player_info || !frame_info || !player_info->player.has_video_track()) {
+         return false;
+     }
+ 

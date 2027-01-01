@@ -1,0 +1,132 @@
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index a7de226c3d..42f7ebbb14 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -106,6 +106,7 @@ using ModuleUidByNid = std::map<uint32_t, uint32_t>;
+ 
+ struct KernelState {
+     bool offline_http_ssl = false;
++    bool offline_network = false;
+ 
+     KernelState();
+ 
+diff --git a/vita3k/modules/SceNet/SceNet.cpp b/vita3k/modules/SceNet/SceNet.cpp
+index 40557b188d..cc08c02315 100644
+--- a/vita3k/modules/SceNet/SceNet.cpp
++++ b/vita3k/modules/SceNet/SceNet.cpp
+@@ -136,6 +136,24 @@ static int ret_net_errno(EmuEnvState &emuenv, int thread_id, int ret) {
+         return (_r < 0 ? RET_ERROR(_r) : _r);             \
+     } while (0)
+ 
++static bool network_offline(const EmuEnvState &emuenv) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++    return emuenv.kernel.offline_network;
++#else
++    return false;
++#endif
++}
++
++static bool unreachable(const EmuEnvState &emuenv, const SceNetSockaddr *addr, unsigned int len) {
++    if (!network_offline(emuenv) || !addr)
++        return false;
++    if (len < sizeof(SceNetSockaddrIn) || addr->sa_family != SCE_NET_AF_INET)
++        return true;
++    SceNetSockaddrIn in;
++    std::memcpy(&in, addr, sizeof(in));
++    return (ntohl(in.sin_addr.s_addr) >> 24) != 127;
++}
++
+ EXPORT(int, sceNetAccept, int sid, SceNetSockaddr *addr, unsigned int *addrlen) {
+     TRACY_FUNC(sceNetAccept, sid, addr, addrlen);
+     auto sock = lock_and_find(sid, emuenv.net.socks, emuenv.kernel.mutex);
+@@ -167,6 +185,8 @@ EXPORT(int, sceNetClearDnsCache) {
+ EXPORT(int, sceNetConnect, int sid, const SceNetSockaddr *addr, unsigned int addrlen) {
+     TRACY_FUNC(sceNetConnect, sid, addr, addrlen);
+     auto sock = lock_and_find(sid, emuenv.net.socks, emuenv.kernel.mutex);
++    if (sock && unreachable(emuenv, addr, addrlen))
++        RET_NET_ERRNO(SCE_NET_ERROR_EHOSTUNREACH);
+ 
+     RET_NET_ERRNO(sock ? sock->connect(addr, addrlen) : SCE_NET_ERROR_EBADF);
+ }
+@@ -526,6 +546,8 @@ EXPORT(int, sceNetResolverGetError) {
+ 
+ EXPORT(int, sceNetResolverStartAton, int rid, const SceNetInAddr *addr, char *hostname, int len, int timeout, int retry, int flags) {
+     TRACY_FUNC(sceNetResolverStartAton, rid, addr, hostname, len, timeout, retry, flags);
++    if (network_offline(emuenv))
++        RET_NET_ERRNO(SCE_NET_ERROR_ENETDOWN);
+     struct hostent *resolved = gethostbyaddr(reinterpret_cast<const char *>(addr), len, AF_INET);
+     strcpy(hostname, resolved->h_name);
+     return 0;
+@@ -533,6 +555,11 @@ EXPORT(int, sceNetResolverStartAton, int rid, const SceNetInAddr *addr, char *ho
+ 
+ EXPORT(int, sceNetResolverStartNtoa, int rid, const char *hostname, SceNetInAddr *addr, int timeout, int retry, int flags) {
+     TRACY_FUNC(sceNetResolverStartNtoa, rid, hostname, addr, timeout, retry, flags);
++    if (network_offline(emuenv)) {
++        if (addr)
++            memset(addr, 0, sizeof(*addr));
++        RET_NET_ERRNO(SCE_NET_ERROR_ENETDOWN);
++    }
+     struct hostent *resolved = gethostbyname(hostname);
+     if (resolved == nullptr) {
+         memset(addr, 0, sizeof(*addr));
+@@ -555,6 +582,8 @@ EXPORT(int, sceNetSendmsg, int sid, const SceNetMsghdr *msg, int flags) {
+     auto sock = lock_and_find(sid, emuenv.net.socks, emuenv.kernel.mutex);
+     if (!sock)
+         RET_NET_ERRNO(SCE_NET_ERROR_EBADF);
++    if (unreachable(emuenv, msg->msg_name.get(emuenv.mem), msg->msg_namelen))
++        RET_NET_ERRNO(SCE_NET_ERROR_EHOSTUNREACH);
+ 
+     size_t total_len = 0;
+     for (int i = 0; i < msg->msg_iovlen; ++i) {
+@@ -579,6 +608,8 @@ EXPORT(int, sceNetSendto, int sid, const void *msg, unsigned int len, int flags,
+     auto sock = lock_and_find(sid, emuenv.net.socks, emuenv.kernel.mutex);
+     if (!sock)
+         RET_NET_ERRNO(SCE_NET_ERROR_EBADF);
++    if (unreachable(emuenv, to, tolen))
++        RET_NET_ERRNO(SCE_NET_ERROR_EHOSTUNREACH);
+ 
+     SceNetSockaddrIn to_in;
+     std::memcpy(&to_in, to, sizeof(SceNetSockaddrIn));
+diff --git a/vita3k/modules/SceNetCtl/SceNetCtl.cpp b/vita3k/modules/SceNetCtl/SceNetCtl.cpp
+index b27d42912c..89e9b0116a 100644
+--- a/vita3k/modules/SceNetCtl/SceNetCtl.cpp
++++ b/vita3k/modules/SceNetCtl/SceNetCtl.cpp
+@@ -569,6 +569,11 @@ EXPORT(int, sceNetCtlInetGetInfo, int code, SceNetCtlInfo *info) {
+         return RET_ERROR(SCE_NET_CTL_ERROR_INVALID_ADDR);
+     }
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++    if (emuenv.kernel.offline_network && code != SCE_NETCTL_INFO_GET_DEVICE && code != SCE_NETCTL_INFO_GET_ETHER_ADDR)
++        return RET_ERROR(SCE_NET_CTL_ERROR_NOT_CONNECTED);
++#endif
++
+     const auto addr = net_utils::get_selected_assigned_addr(emuenv.cfg.adhoc_addr);
+ 
+     switch (code) {
+@@ -683,6 +688,12 @@ EXPORT(int, sceNetCtlInetGetState, int *state) {
+         return RET_ERROR(SCE_NET_CTL_ERROR_INVALID_ADDR);
+     }
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++    if (emuenv.kernel.offline_network) {
++        *state = SCE_NET_CTL_STATE_DISCONNECTED;
++        return 0;
++    }
++#endif
+     *state = SCE_NET_CTL_STATE_IPOBTAINED;
+     return STUBBED("state = SCE_NETCTL_STATE_CONNECTED");
+ }
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index f9ddc49cf3..72fd2496e8 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -161,7 +161,9 @@ static void log_import_call(char emulation_level, uint32_t nid, SceUID thread_id
+ void configure_offline_web(EmuEnvState &emuenv) {
+     auto &active = emuenv.kernel.offline_http_ssl;
+     active = false;
++    emuenv.kernel.offline_network = false;
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE && NWVITA_EXPERIMENTAL_OFFLINE_HTTP_SSL
++    emuenv.kernel.offline_network = !emuenv.cfg.http_enable;
+     if (emuenv.cfg.http_enable || emuenv.cfg.current_config.modules_mode != ModulesMode::AUTOMATIC
+         || emuenv.io.app_path.empty() || emuenv.io.title_id.empty())
+         return;

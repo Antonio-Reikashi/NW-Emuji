@@ -1,0 +1,13 @@
+diff --git a/vita3k/modules/SceMp4/guest_io_table.h b/vita3k/modules/SceMp4/guest_io_table.h
+index 8672a36747..7d6cc6aaf9 100644
+--- a/vita3k/modules/SceMp4/guest_io_table.h
++++ b/vita3k/modules/SceMp4/guest_io_table.h
+@@ -30,7 +30,7 @@ public:
+ 
+     bool open(uint32_t path) {
+         const auto opened = call(table.open, { table.user, path, 0, 0, 0 });
+-        if (!opened || static_cast<int32_t>(*opened) <= 0)
++        if (!opened || static_cast<int32_t>(*opened) < 0)
+             return false;
+         const auto bytes = call(table.size, { table.user, 0, 0, 0, 0 });
+         if (!bytes || static_cast<int64_t>(*bytes) <= 0)

@@ -1,0 +1,11 @@
+--- a/vice/src/iecbus/iecbus.c
++++ b/vice/src/iecbus/iecbus.c
+@@ -568,3 +568,8 @@
+         return 0;
+     }
+ }
++
++uint8_t *nw64_iec_atn(void)
++{
++    return &iec_old_atn;
++}

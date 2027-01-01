@@ -1,0 +1,28 @@
+diff --git a/vita3k/modules/ScePgf/pgf_bitmap.h b/vita3k/modules/ScePgf/pgf_bitmap.h
+index a10f474fcb..8a8989bb71 100644
+--- a/vita3k/modules/ScePgf/pgf_bitmap.h
++++ b/vita3k/modules/ScePgf/pgf_bitmap.h
+@@ -81,13 +81,21 @@ class Face {
+         records = pointers + packed_size(glyph_count, ptr_bits);
+         if (records >= data.size())
+             return false;
++        std::vector<size_t> starts;
++        starts.reserve(glyph_count);
+         for (uint32_t i = 0; i < glyph_count; ++i) {
+             const uint64_t relative = uint64_t(table_entry(p + pointers, ptr_bits, i)) * 4;
+             if (relative + 2 > data.size() - records)
+                 return false;
+-            const size_t start = records + size_t(relative);
++            starts.push_back(records + size_t(relative));
++        }
++        std::sort(starts.begin(), starts.end());
++        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
++        for (size_t i = 0; i < starts.size(); ++i) {
++            const size_t start = starts[i];
++            const size_t end = i + 1 == starts.size() ? data.size() : starts[i + 1];
+             const unsigned length = le16(p + start) & 0x3fff;
+-            if (length < 8 || length > data.size() - start)
++            if (length < 8 || length > end - start)
+                 return false;
+         }
+         info = { int32_t(le(p + 244)), int32_t(le(p + 248)), int32_t(le(p + 212)), int32_t(le(p + 216)),

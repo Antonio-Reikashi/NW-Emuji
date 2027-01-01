@@ -1,0 +1,835 @@
+diff --git a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+index 25c9c55db8..5ff0ecbcde 100644
+--- a/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
++++ b/vita3k/modules/SceSystemGesture/SceSystemGesture.cpp
+@@ -17,6 +17,633 @@
+ 
+ #include <module/module.h>
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "gesture_abi.h"
++
++
++#include <kernel/state.h>
++#include <touch/touch.h>
++#include <util/tracy.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <cmath>
++#include <map>
++#include <mutex>
++#include <vector>
++
++TRACY_MODULE_NAME(SceSystemGesture);
++
++enum SceSystemGestureError : uint32_t {
++    SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT = 0x80890001,
++    SCE_SYSTEM_GESTURE_ERROR_NOT_SUPPORTED_GESTURE = 0x80890002,
++    SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED = 0x80890003,
++    SCE_SYSTEM_GESTURE_ERROR_INDEX_OUT_OF_ARRAY = 0x80890004,
++    SCE_SYSTEM_GESTURE_ERROR_EVENT_DATA_NOT_FOUND = 0x80890005,
++};
++
++namespace {
++
++constexpr int TAP_SLOP = 32;
++constexpr uint64_t TAP_MAX_TIME = 500000;
++constexpr uint64_t HOLD_DEFAULT_TIME = 500000;
++constexpr uint64_t TAP_REPEAT_WINDOW = 350000;
++
++struct Primitive {
++    uint16_t id = 0;
++    uint8_t port = 0;
++    uint8_t finger = 0;
++    SceSystemGestureVector2 pressed{};
++    SceSystemGestureVector2 current{};
++    int16_t pressed_force = 0;
++    int16_t current_force = 0;
++    uint64_t pressed_time = 0;
++    uint64_t current_time = 0;
++};
++
++struct Recognizer {
++    int32_t type = 0;
++    uint8_t port = 0;
++    SceSystemGestureRectangle rect{};
++    SceSystemGestureTouchRecognizerParameter param{};
++    uint64_t updated_time = 0;
++    uint64_t primitive_serial = 0;
++    std::vector<SceSystemGestureTouchEvent> events;
++
++    uint32_t active_event = 0;
++    uint16_t tracked[2] = {};
++    int tracked_count = 0;
++    float pinch_start = 0.0f;
++    SceSystemGestureVector2 last[2] = {};
++
++    uint8_t tap_count = 0;
++    uint64_t last_tap_time = 0;
++    SceSystemGestureVector2 last_tap_pos{};
++};
++
++}
++
++struct SystemGestureState {
++    std::mutex mutex;
++    bool initialized = false;
++    uint16_t next_primitive_id = 1;
++    uint32_t next_event_id = 1;
++    uint64_t serial = 0;
++    uint64_t sample_time[2] = {};
++    std::vector<Primitive> live;
++    std::vector<SceSystemGesturePrimitiveTouchEvent> primitive_events;
++    std::vector<uint8_t> primitive_event_ports;
++    std::map<Address, Recognizer> recognizers;
++};
++
++LIBRARY_INIT(SceSystemGesture) {
++    emuenv.kernel.obj_store.create<SystemGestureState>();
++}
++
++static uint64_t now_us() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static bool inside(const SceSystemGestureRectangle &rect, const SceSystemGestureVector2 &p) {
++    if (rect.width <= 0 || rect.height <= 0)
++        return true;
++    return p.x >= rect.x && p.y >= rect.y && p.x < rect.x + rect.width && p.y < rect.y + rect.height;
++}
++
++static int distance(const SceSystemGestureVector2 &a, const SceSystemGestureVector2 &b) {
++    const int dx = a.x - b.x;
++    const int dy = a.y - b.y;
++    return static_cast<int>(std::hypot(static_cast<double>(dx), static_cast<double>(dy)));
++}
++
++static SceSystemGestureVector2 delta(const SceSystemGestureVector2 &now, const SceSystemGestureVector2 &before) {
++    return { static_cast<int16_t>(now.x - before.x), static_cast<int16_t>(now.y - before.y) };
++}
++
++static SceSystemGesturePrimitiveTouchEvent make_primitive_event(const Primitive &p, int32_t state, const SceSystemGestureVector2 &previous, int16_t previous_force, uint64_t previous_time) {
++    SceSystemGesturePrimitiveTouchEvent e{};
++    e.eventState = state;
++    e.primitiveID = p.id;
++    e.pressedPosition = p.pressed;
++    e.pressedForce = p.pressed_force;
++    e.currentPosition = p.current;
++    e.currentForce = p.current_force;
++    e.deltaVector = delta(p.current, previous);
++    e.deltaForce = static_cast<int16_t>(p.current_force - previous_force);
++    e.deltaTime = p.current_time - previous_time;
++    e.elapsedTime = p.current_time - p.pressed_time;
++    return e;
++}
++
++static void update_primitives(SystemGestureState &state, const SceTouchData *front, const SceTouchData *back) {
++    const uint64_t fallback_time = now_us();
++    std::vector<SceSystemGesturePrimitiveTouchEvent> events;
++    std::vector<uint8_t> event_ports;
++    std::vector<Primitive> next;
++
++    const SceTouchData *ports[2] = { front, back };
++    for (uint8_t port = 0; port < 2; ++port) {
++        const SceTouchData *data = ports[port];
++        if (!data) {
++            for (const auto &p : state.live)
++                if (p.port == port)
++                    next.push_back(p);
++            continue;
++        }
++        const uint64_t time = std::max(state.sample_time[port], data->timeStamp ? uint64_t(data->timeStamp) : fallback_time);
++        state.sample_time[port] = time;
++        const uint32_t count = std::min<uint32_t>(data->reportNum, SCE_TOUCH_MAX_REPORT);
++        for (uint32_t i = 0; i < count; ++i) {
++            const SceTouchReport &report = data->report[i];
++            const SceSystemGestureVector2 pos{ report.x, report.y };
++            auto it = std::ranges::find_if(state.live, [&](const Primitive &p) { return p.port == port && p.finger == report.id; });
++            if (it == state.live.end()) {
++                Primitive p;
++                p.id = state.next_primitive_id++;
++                if (state.next_primitive_id == 0)
++                    state.next_primitive_id = 1;
++                p.port = port;
++                p.finger = report.id;
++                p.pressed = p.current = pos;
++                p.pressed_force = p.current_force = report.force;
++                p.pressed_time = p.current_time = time;
++                events.push_back(make_primitive_event(p, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, pos, report.force, time));
++                event_ports.push_back(port);
++                next.push_back(p);
++            } else {
++                Primitive p = *it;
++                const auto previous = p.current;
++                const auto previous_force = p.current_force;
++                const auto previous_time = p.current_time;
++                p.current = pos;
++                p.current_force = report.force;
++                p.current_time = time;
++                events.push_back(make_primitive_event(p, SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, previous, previous_force, previous_time));
++                event_ports.push_back(port);
++                next.push_back(p);
++            }
++        }
++        for (const auto &p : state.live) {
++            if (p.port != port)
++                continue;
++            const bool still_down = std::ranges::any_of(next, [&](const Primitive &n) { return n.port == port && n.finger == p.finger && n.id == p.id; });
++            if (!still_down) {
++                Primitive ended = p;
++                ended.current_time = time;
++                events.push_back(make_primitive_event(ended, SCE_SYSTEM_GESTURE_TOUCH_STATE_END, p.current, p.current_force, p.current_time));
++                event_ports.push_back(port);
++            }
++        }
++    }
++
++    state.live = std::move(next);
++    state.primitive_events = std::move(events);
++    state.primitive_event_ports = std::move(event_ports);
++    ++state.serial;
++}
++
++static SceSystemGestureTouchEvent &push_event(SystemGestureState &state, Recognizer &rec, uint32_t id, int32_t event_state, uint64_t time) {
++    SceSystemGestureTouchEvent e{};
++    e.eventID = id ? id : state.next_event_id++;
++    e.eventState = event_state;
++    e.gestureType = rec.type;
++    e.updatedTime = time;
++    rec.events.push_back(e);
++    return rec.events.back();
++}
++
++static const SceSystemGesturePrimitiveTouchEvent *find_primitive(const SystemGestureState &state, uint16_t id) {
++    for (const auto &e : state.primitive_events)
++        if (e.primitiveID == id)
++            return &e;
++    return nullptr;
++}
++
++static void update_recognizer(SystemGestureState &state, Recognizer &rec) {
++    rec.events.clear();
++    if (rec.primitive_serial == state.serial)
++        return;
++    rec.primitive_serial = state.serial;
++    const uint64_t time = state.sample_time[rec.port];
++    rec.updated_time = time;
++
++    const auto on_port = [&](const SceSystemGesturePrimitiveTouchEvent &e) {
++        const size_t index = &e - state.primitive_events.data();
++        return index < state.primitive_event_ports.size() && state.primitive_event_ports[index] == rec.port;
++    };
++
++    for (int i = 0; i < rec.tracked_count; ++i) {
++        const auto id = rec.tracked[i];
++        if (!find_primitive(state, id) && std::ranges::none_of(state.live, [id](const Primitive &p) { return p.id == id; })) {
++            rec.tracked_count = 0;
++            break;
++        }
++    }
++
++    switch (rec.type) {
++    case SCE_SYSTEM_GESTURE_TYPE_TAP: {
++        const uint8_t max_taps = std::max<uint8_t>(1, rec.param.tap.maxTapCount);
++        for (const auto &e : state.primitive_events) {
++            if (e.eventState != SCE_SYSTEM_GESTURE_TOUCH_STATE_END || !on_port(e))
++                continue;
++            if (!inside(rec.rect, e.pressedPosition) || distance(e.pressedPosition, e.currentPosition) > TAP_SLOP || e.elapsedTime > TAP_MAX_TIME)
++                continue;
++            const bool repeat = rec.tap_count > 0 && rec.tap_count < max_taps && time - rec.last_tap_time < TAP_REPEAT_WINDOW
++                && distance(rec.last_tap_pos, e.currentPosition) <= TAP_SLOP * 2;
++            rec.tap_count = repeat ? rec.tap_count + 1 : 1;
++            rec.last_tap_time = time;
++            rec.last_tap_pos = e.currentPosition;
++            auto &out = push_event(state, rec, 0, SCE_SYSTEM_GESTURE_TOUCH_STATE_END, time);
++            out.property.tap.primitiveID = e.primitiveID;
++            out.property.tap.position = e.currentPosition;
++            out.property.tap.tappedCount = rec.tap_count;
++        }
++        break;
++    }
++    case SCE_SYSTEM_GESTURE_TYPE_DRAG: {
++        if (rec.tracked_count == 0) {
++            for (const auto &e : state.primitive_events) {
++                if (e.eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END || !on_port(e) || !inside(rec.rect, e.pressedPosition))
++                    continue;
++                if (distance(e.pressedPosition, e.currentPosition) <= TAP_SLOP)
++                    continue;
++                rec.tracked[0] = e.primitiveID;
++                rec.tracked_count = 1;
++                rec.active_event = state.next_event_id++;
++                auto &out = push_event(state, rec, rec.active_event, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, time);
++                out.property.drag.primitiveID = e.primitiveID;
++                out.property.drag.deltaVector = delta(e.currentPosition, e.pressedPosition);
++                out.property.drag.currentPosition = e.currentPosition;
++                out.property.drag.pressedPosition = e.pressedPosition;
++                break;
++            }
++            break;
++        }
++        const auto *e = find_primitive(state, rec.tracked[0]);
++        if (!e)
++            break;
++        const bool ended = e->eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END;
++        auto &out = push_event(state, rec, rec.active_event, ended ? SCE_SYSTEM_GESTURE_TOUCH_STATE_END : SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, time);
++        out.property.drag.primitiveID = e->primitiveID;
++        out.property.drag.deltaVector = e->deltaVector;
++        out.property.drag.currentPosition = e->currentPosition;
++        out.property.drag.pressedPosition = e->pressedPosition;
++        if (ended)
++            rec.tracked_count = 0;
++        break;
++    }
++    case SCE_SYSTEM_GESTURE_TYPE_TAP_AND_HOLD: {
++        const uint64_t hold = rec.param.tapAndHold.timeToInvokeEvent ? rec.param.tapAndHold.timeToInvokeEvent : HOLD_DEFAULT_TIME;
++        if (rec.tracked_count == 0) {
++            for (const auto &e : state.primitive_events) {
++                if (e.eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END || !on_port(e) || !inside(rec.rect, e.pressedPosition))
++                    continue;
++                if (distance(e.pressedPosition, e.currentPosition) > TAP_SLOP || e.elapsedTime < hold)
++                    continue;
++                rec.tracked[0] = e.primitiveID;
++                rec.tracked_count = 1;
++                rec.active_event = state.next_event_id++;
++                auto &out = push_event(state, rec, rec.active_event, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, time);
++                out.property.tapAndHold.primitiveID = e.primitiveID;
++                out.property.tapAndHold.pressedPosition = e.pressedPosition;
++                break;
++            }
++            break;
++        }
++        const auto *e = find_primitive(state, rec.tracked[0]);
++        if (!e)
++            break;
++        const bool ended = e->eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END;
++        auto &out = push_event(state, rec, rec.active_event, ended ? SCE_SYSTEM_GESTURE_TOUCH_STATE_END : SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, time);
++        out.property.tapAndHold.primitiveID = e->primitiveID;
++        out.property.tapAndHold.pressedPosition = e->pressedPosition;
++        if (ended)
++            rec.tracked_count = 0;
++        break;
++    }
++    case SCE_SYSTEM_GESTURE_TYPE_PINCH_OUT_IN: {
++        if (rec.tracked_count < 2) {
++            std::vector<const SceSystemGesturePrimitiveTouchEvent *> down;
++            for (const auto &e : state.primitive_events)
++                if (e.eventState != SCE_SYSTEM_GESTURE_TOUCH_STATE_END && on_port(e) && inside(rec.rect, e.currentPosition))
++                    down.push_back(&e);
++            if (down.size() < 2)
++                break;
++            rec.tracked[0] = down[0]->primitiveID;
++            rec.tracked[1] = down[1]->primitiveID;
++            rec.tracked_count = 2;
++            rec.pinch_start = std::max(1.0f, static_cast<float>(distance(down[0]->currentPosition, down[1]->currentPosition)));
++            rec.last[0] = down[0]->currentPosition;
++            rec.last[1] = down[1]->currentPosition;
++            rec.active_event = state.next_event_id++;
++            auto &out = push_event(state, rec, rec.active_event, SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN, time);
++            out.property.pinchOutIn.scale = 1.0f;
++            for (int i = 0; i < 2; ++i) {
++                out.property.pinchOutIn.primitive[i].primitiveID = down[i]->primitiveID;
++                out.property.pinchOutIn.primitive[i].currentPosition = down[i]->currentPosition;
++                out.property.pinchOutIn.primitive[i].pairedPosition = down[1 - i]->currentPosition;
++            }
++            break;
++        }
++        const auto *a = find_primitive(state, rec.tracked[0]);
++        const auto *b = find_primitive(state, rec.tracked[1]);
++        if (!a && !b)
++            break;
++        const SceSystemGestureVector2 pa = a ? a->currentPosition : rec.last[0];
++        const SceSystemGestureVector2 pb = b ? b->currentPosition : rec.last[1];
++        const bool ended = !a || !b || a->eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END || b->eventState == SCE_SYSTEM_GESTURE_TOUCH_STATE_END;
++        auto &out = push_event(state, rec, rec.active_event, ended ? SCE_SYSTEM_GESTURE_TOUCH_STATE_END : SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE, time);
++        out.property.pinchOutIn.scale = static_cast<float>(std::max(1, distance(pa, pb))) / rec.pinch_start;
++        const SceSystemGestureVector2 positions[2] = { pa, pb };
++        for (int i = 0; i < 2; ++i) {
++            out.property.pinchOutIn.primitive[i].primitiveID = rec.tracked[i];
++            out.property.pinchOutIn.primitive[i].currentPosition = positions[i];
++            out.property.pinchOutIn.primitive[i].deltaVector = delta(positions[i], rec.last[i]);
++            out.property.pinchOutIn.primitive[i].pairedPosition = positions[1 - i];
++            rec.last[i] = positions[i];
++        }
++        if (ended)
++            rec.tracked_count = 0;
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static Recognizer *find_recognizer(SystemGestureState &state, Address address) {
++    const auto it = state.recognizers.find(address);
++    return it == state.recognizers.end() ? nullptr : &it->second;
++}
++
++static void reset_primitives(SystemGestureState &state) {
++    state.live.clear();
++    state.primitive_events.clear();
++    state.primitive_event_ports.clear();
++    state.sample_time[0] = state.sample_time[1] = 0;
++    ++state.serial;
++    for (auto &[address, rec] : state.recognizers) {
++        rec.events.clear();
++        rec.primitive_serial = state.serial;
++        rec.tracked_count = 0;
++        rec.active_event = 0;
++        rec.tap_count = 0;
++        rec.updated_time = 0;
++    }
++}
++
++EXPORT(int, sceSystemGestureInitializePrimitiveTouchRecognizer, const void *parameter) {
++    TRACY_FUNC(sceSystemGestureInitializePrimitiveTouchRecognizer, parameter);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    state->initialized = true;
++    reset_primitives(*state);
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureFinalizePrimitiveTouchRecognizer) {
++    TRACY_FUNC(sceSystemGestureFinalizePrimitiveTouchRecognizer);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    state->initialized = false;
++    state->recognizers.clear();
++    reset_primitives(*state);
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureResetPrimitiveTouchRecognizer) {
++    TRACY_FUNC(sceSystemGestureResetPrimitiveTouchRecognizer);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    reset_primitives(*state);
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureUpdatePrimitiveTouchRecognizer, const SceTouchData *pFrontData, const SceTouchData *pBackData) {
++    TRACY_FUNC(sceSystemGestureUpdatePrimitiveTouchRecognizer, pFrontData, pBackData);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    if (!pFrontData && !pBackData)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    update_primitives(*state, pFrontData, pBackData);
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetPrimitiveTouchEventsCount) {
++    TRACY_FUNC(sceSystemGestureGetPrimitiveTouchEventsCount);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    return static_cast<int>(state->primitive_events.size());
++}
++
++EXPORT(int, sceSystemGestureGetPrimitiveTouchEvents, SceSystemGesturePrimitiveTouchEvent *primitiveEventBuffer, uint32_t capacityOfBuffer, uint32_t *numberOfEvent) {
++    TRACY_FUNC(sceSystemGestureGetPrimitiveTouchEvents, primitiveEventBuffer, capacityOfBuffer, numberOfEvent);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    if (!numberOfEvent || (capacityOfBuffer && !primitiveEventBuffer))
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    const uint32_t count = std::min<uint32_t>(capacityOfBuffer, static_cast<uint32_t>(state->primitive_events.size()));
++    std::copy_n(state->primitive_events.begin(), count, primitiveEventBuffer);
++    *numberOfEvent = count;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetPrimitiveTouchEventByIndex, uint32_t index, SceSystemGesturePrimitiveTouchEvent *primitiveTouchEvent) {
++    TRACY_FUNC(sceSystemGestureGetPrimitiveTouchEventByIndex, index, primitiveTouchEvent);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    if (!primitiveTouchEvent)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    if (index >= state->primitive_events.size())
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INDEX_OUT_OF_ARRAY);
++    *primitiveTouchEvent = state->primitive_events[index];
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetPrimitiveTouchEventByPrimitiveID, uint16_t primitiveID, SceSystemGesturePrimitiveTouchEvent *primitiveTouchEvent) {
++    TRACY_FUNC(sceSystemGestureGetPrimitiveTouchEventByPrimitiveID, primitiveID, primitiveTouchEvent);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    if (!primitiveTouchEvent)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    const auto *e = find_primitive(*state, primitiveID);
++    if (!e)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_EVENT_DATA_NOT_FOUND);
++    *primitiveTouchEvent = *e;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureCreateTouchRecognizer, Ptr<SceSystemGestureTouchRecognizer> touchRecognizer, int32_t gestureType, uint8_t touchPanelPortID, const SceSystemGestureRectangle *rectangle, const SceSystemGestureTouchRecognizerParameter *touchRecognizerParameter) {
++    TRACY_FUNC(sceSystemGestureCreateTouchRecognizer, touchRecognizer, gestureType, touchPanelPortID, rectangle, touchRecognizerParameter);
++    if (!touchRecognizer || touchPanelPortID > 1 || !is_valid_addr_len(emuenv.mem, touchRecognizer.address(), sizeof(SceSystemGestureTouchRecognizer)))
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    switch (gestureType) {
++    case SCE_SYSTEM_GESTURE_TYPE_TAP:
++    case SCE_SYSTEM_GESTURE_TYPE_DRAG:
++    case SCE_SYSTEM_GESTURE_TYPE_TAP_AND_HOLD:
++    case SCE_SYSTEM_GESTURE_TYPE_PINCH_OUT_IN:
++        break;
++    default:
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_SUPPORTED_GESTURE);
++    }
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    Recognizer rec;
++    rec.type = gestureType;
++    rec.port = touchPanelPortID;
++    if (rectangle)
++        rec.rect = *rectangle;
++    if (touchRecognizerParameter)
++        rec.param = *touchRecognizerParameter;
++    rec.primitive_serial = state->serial;
++    rec.updated_time = now_us();
++    memset(touchRecognizer.get(emuenv.mem), 0, sizeof(SceSystemGestureTouchRecognizer));
++    state->recognizers[touchRecognizer.address()] = rec;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetTouchRecognizerInformation, Ptr<const SceSystemGestureTouchRecognizer> touchRecognizer, SceSystemGestureTouchRecognizerInformation *information) {
++    TRACY_FUNC(sceSystemGestureGetTouchRecognizerInformation, touchRecognizer, information);
++    if (!touchRecognizer || !information)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    *information = {};
++    information->gestureType = rec->type;
++    information->touchPanelPortID = rec->port;
++    information->rectangle = rec->rect;
++    information->updatedTime = rec->updated_time;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureResetTouchRecognizer, Ptr<SceSystemGestureTouchRecognizer> touchRecognizer) {
++    TRACY_FUNC(sceSystemGestureResetTouchRecognizer, touchRecognizer);
++    if (!touchRecognizer)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    Recognizer fresh;
++    fresh.type = rec->type;
++    fresh.port = rec->port;
++    fresh.rect = rec->rect;
++    fresh.param = rec->param;
++    fresh.primitive_serial = state->serial;
++    fresh.updated_time = now_us();
++    *rec = fresh;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureUpdateTouchRecognizer, Ptr<SceSystemGestureTouchRecognizer> touchRecognizer) {
++    TRACY_FUNC(sceSystemGestureUpdateTouchRecognizer, touchRecognizer);
++    if (!touchRecognizer)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    if (!state->initialized)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_NOT_INITIALIZED);
++    auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    update_recognizer(*state, *rec);
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureUpdateTouchRecognizerRectangle, Ptr<SceSystemGestureTouchRecognizer> touchRecognizer, const SceSystemGestureRectangle *rectangle) {
++    TRACY_FUNC(sceSystemGestureUpdateTouchRecognizerRectangle, touchRecognizer, rectangle);
++    if (!touchRecognizer || !rectangle)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    rec->rect = *rectangle;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetTouchEventsCount, Ptr<const SceSystemGestureTouchRecognizer> touchRecognizer) {
++    TRACY_FUNC(sceSystemGestureGetTouchEventsCount, touchRecognizer);
++    if (!touchRecognizer)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    return static_cast<int>(rec->events.size());
++}
++
++EXPORT(int, sceSystemGestureGetTouchEvents, Ptr<const SceSystemGestureTouchRecognizer> touchRecognizer, SceSystemGestureTouchEvent *eventBuffer, uint32_t capacityOfBuffer, uint32_t *numberOfEvent) {
++    TRACY_FUNC(sceSystemGestureGetTouchEvents, touchRecognizer, eventBuffer, capacityOfBuffer, numberOfEvent);
++    if (!touchRecognizer || !numberOfEvent || (capacityOfBuffer && !eventBuffer))
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    const uint32_t count = std::min<uint32_t>(capacityOfBuffer, static_cast<uint32_t>(rec->events.size()));
++    std::copy_n(rec->events.begin(), count, eventBuffer);
++    *numberOfEvent = count;
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetTouchEventByIndex, Ptr<const SceSystemGestureTouchRecognizer> touchRecognizer, uint32_t index, SceSystemGestureTouchEvent *touchEvent) {
++    TRACY_FUNC(sceSystemGestureGetTouchEventByIndex, touchRecognizer, index, touchEvent);
++    if (!touchRecognizer || !touchEvent)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    if (index >= rec->events.size())
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INDEX_OUT_OF_ARRAY);
++    *touchEvent = rec->events[index];
++    return 0;
++}
++
++EXPORT(int, sceSystemGestureGetTouchEventByEventID, Ptr<const SceSystemGestureTouchRecognizer> touchRecognizer, uint32_t eventID, SceSystemGestureTouchEvent *touchEvent) {
++    TRACY_FUNC(sceSystemGestureGetTouchEventByEventID, touchRecognizer, eventID, touchEvent);
++    if (!touchRecognizer || !touchEvent)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    auto *state = emuenv.kernel.obj_store.get<SystemGestureState>();
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    const auto *rec = find_recognizer(*state, touchRecognizer.address());
++    if (!rec)
++        return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT);
++    for (const auto &e : rec->events) {
++        if (e.eventID == eventID) {
++            *touchEvent = e;
++            return 0;
++        }
++    }
++    return RET_ERROR(SCE_SYSTEM_GESTURE_ERROR_EVENT_DATA_NOT_FOUND);
++}
++
++#else
++
+ EXPORT(int, sceSystemGestureCreateTouchRecognizer) {
+     return UNIMPLEMENTED();
+ }
+@@ -84,3 +711,5 @@ EXPORT(int, sceSystemGestureUpdateTouchRecognizer) {
+ EXPORT(int, sceSystemGestureUpdateTouchRecognizerRectangle) {
+     return UNIMPLEMENTED();
+ }
++
++#endif
+diff --git a/vita3k/modules/SceSystemGesture/gesture_abi.h b/vita3k/modules/SceSystemGesture/gesture_abi.h
+new file mode 100644
+index 0000000000..325f6b5ad5
+--- /dev/null
++++ b/vita3k/modules/SceSystemGesture/gesture_abi.h
+@@ -0,0 +1,173 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++using std::int16_t;
++using std::int32_t;
++using std::uint16_t;
++using std::uint32_t;
++using std::uint64_t;
++using std::uint8_t;
++
++enum SceSystemGestureTouchState : int32_t {
++    SCE_SYSTEM_GESTURE_TOUCH_STATE_INACTIVE = 0,
++    SCE_SYSTEM_GESTURE_TOUCH_STATE_BEGIN,
++    SCE_SYSTEM_GESTURE_TOUCH_STATE_ACTIVE,
++    SCE_SYSTEM_GESTURE_TOUCH_STATE_END,
++};
++
++enum SceSystemGestureType : int32_t {
++    SCE_SYSTEM_GESTURE_TYPE_TAP = 1 << 0,
++    SCE_SYSTEM_GESTURE_TYPE_DRAG = 1 << 1,
++    SCE_SYSTEM_GESTURE_TYPE_TAP_AND_HOLD = 1 << 2,
++    SCE_SYSTEM_GESTURE_TYPE_PINCH_OUT_IN = 1 << 3,
++    SCE_SYSTEM_GESTURE_TYPE_ROTATION = 1 << 4,
++};
++
++struct SceSystemGestureVector2 {
++    int16_t x, y;
++};
++
++struct SceSystemGestureRectangle {
++    int16_t x, y, width, height;
++};
++
++struct SceSystemGesturePrimitiveTouchEvent {
++    int32_t eventState;
++    uint16_t primitiveID;
++    SceSystemGestureVector2 pressedPosition;
++    int16_t pressedForce;
++    SceSystemGestureVector2 currentPosition;
++    int16_t currentForce;
++    SceSystemGestureVector2 deltaVector;
++    int16_t deltaForce;
++    uint64_t deltaTime;
++    uint64_t elapsedTime;
++    uint8_t reserved[56];
++};
++
++struct SceSystemGestureTouchRecognizer {
++    uint64_t reserved[2456 / sizeof(uint64_t)];
++};
++
++struct SceSystemGestureTouchRecognizerInformation {
++    int32_t gestureType;
++    uint32_t touchPanelPortID;
++    SceSystemGestureRectangle rectangle;
++    uint64_t updatedTime;
++    uint8_t reserved[256];
++};
++
++union SceSystemGestureTouchRecognizerParameter {
++    uint8_t parameterBuf[64];
++    struct {
++        uint8_t maxTapCount;
++    } tap;
++    struct {
++        uint64_t timeToInvokeEvent;
++    } tapAndHold;
++};
++
++struct SceSystemGestureTapEventProperty {
++    uint16_t primitiveID;
++    SceSystemGestureVector2 position;
++    uint8_t tappedCount;
++    uint8_t reserved[57];
++};
++
++struct SceSystemGestureDragEventProperty {
++    uint16_t primitiveID;
++    SceSystemGestureVector2 deltaVector;
++    SceSystemGestureVector2 currentPosition;
++    SceSystemGestureVector2 pressedPosition;
++    uint8_t reserved[50];
++};
++
++struct SceSystemGestureTapAndHoldEventProperty {
++    uint16_t primitiveID;
++    SceSystemGestureVector2 pressedPosition;
++    uint8_t reserved[58];
++};
++
++struct SceSystemGestureTwoFingerPinch {
++    uint16_t primitiveID;
++    SceSystemGestureVector2 currentPosition;
++    SceSystemGestureVector2 deltaVector;
++    SceSystemGestureVector2 pairedPosition;
++};
++
++struct SceSystemGesturePinchOutInEventProperty {
++    float scale;
++    SceSystemGestureTwoFingerPinch primitive[2];
++    uint8_t reserved[32];
++};
++
++struct SceSystemGestureTwoFingerRotation {
++    uint16_t primitiveID;
++    SceSystemGestureVector2 currentPosition;
++    SceSystemGestureVector2 deltaVector;
++    SceSystemGestureVector2 initialPosition;
++};
++
++struct SceSystemGestureRotationEventProperty {
++    float angle;
++    SceSystemGestureTwoFingerRotation primitive[2];
++    uint8_t touching[2];
++    uint8_t reserved0[2];
++    float principalAngle;
++    uint8_t reserved1[24];
++};
++
++struct SceSystemGestureTouchEvent {
++    uint32_t eventID;
++    int32_t eventState;
++    int32_t gestureType;
++    uint8_t padding[4];
++    uint64_t updatedTime;
++    union {
++        uint8_t propertyBuf[64];
++        SceSystemGestureTapEventProperty tap;
++        SceSystemGestureDragEventProperty drag;
++        SceSystemGestureTapAndHoldEventProperty tapAndHold;
++        SceSystemGesturePinchOutInEventProperty pinchOutIn;
++        SceSystemGestureRotationEventProperty rotation;
++    } property;
++    uint8_t reserved[56];
++};
++
++static_assert(sizeof(SceSystemGestureVector2) == 4);
++static_assert(sizeof(SceSystemGestureRectangle) == 8);
++static_assert(sizeof(SceSystemGesturePrimitiveTouchEvent) == 96);
++static_assert(offsetof(SceSystemGesturePrimitiveTouchEvent, deltaTime) == 24);
++static_assert(offsetof(SceSystemGesturePrimitiveTouchEvent, elapsedTime) == 32);
++static_assert(sizeof(SceSystemGestureTouchRecognizer) == 2456);
++static_assert(sizeof(SceSystemGestureTouchRecognizerInformation) == 280);
++static_assert(sizeof(SceSystemGestureTouchRecognizerParameter) == 64);
++static_assert(sizeof(SceSystemGestureTapEventProperty) == 64);
++static_assert(sizeof(SceSystemGestureDragEventProperty) == 64);
++static_assert(sizeof(SceSystemGestureTapAndHoldEventProperty) == 64);
++static_assert(sizeof(SceSystemGesturePinchOutInEventProperty) == 64);
++static_assert(sizeof(SceSystemGestureRotationEventProperty) == 64);
++static_assert(offsetof(SceSystemGestureRotationEventProperty, touching) == 32);
++static_assert(offsetof(SceSystemGestureRotationEventProperty, principalAngle) == 36);
++static_assert(sizeof(SceSystemGestureTouchEvent) == 144);
++static_assert(offsetof(SceSystemGestureTouchEvent, updatedTime) == 16);
++static_assert(offsetof(SceSystemGestureTouchEvent, property) == 24);
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index d8d4a9b68b..6aab0b71e9 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -20,4 +20,7 @@ LIBRARY(SceAvPlayer)
+ LIBRARY(SceFiber)
+ LIBRARY(taihen)
+ LIBRARY(SceSharedFb)
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++LIBRARY(SceSystemGesture)
++#endif
+ LIBRARY(SceSysmem)

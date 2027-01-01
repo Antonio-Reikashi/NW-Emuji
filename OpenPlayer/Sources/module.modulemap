@@ -1,0 +1,4 @@
+module NWWayfinderGeometry {
+    header "NWWayfinderLayout.h"
+    export *
+}

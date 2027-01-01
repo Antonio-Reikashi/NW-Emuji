@@ -1,0 +1,133 @@
+diff --git a/vita3k/module/include/module/bridge.h b/vita3k/module/include/module/bridge.h
+index 5eb67f5..d397e90 100644
+--- a/vita3k/module/include/module/bridge.h
++++ b/vita3k/module/include/module/bridge.h
+@@ -47,6 +47,9 @@ Arg read_bridged_arg(CPUState &cpu, const MemState &mem) {
+ // Creates a bridge function that reads arguments from the CPU state and calls the export function.
+ template <auto ExportFn, typename Ret, typename... Args>
+ ImportFn make_bridge(const char *name, Ret (*)(EmuEnvState &, SceUID, const char *, Args...)) {
++#ifdef __APPLE__
++    static_assert(!(std::is_same_v<Args, long> || ...) && !(std::is_same_v<Args, unsigned long> || ...), "Guest arguments need a fixed width type");
++#endif
+     static const char *export_name = name;
+     static constexpr auto layout = lay_out<typename BridgeTypes<Args>::ArmType...>();
+ 
+diff --git a/vita3k/module/include/module/vargs.h b/vita3k/module/include/module/vargs.h
+index 47a7e63..9134ba5 100644
+--- a/vita3k/module/include/module/vargs.h
++++ b/vita3k/module/include/module/vargs.h
+@@ -21,6 +21,9 @@
+ #include "lay_out_args.h"
+ #include "read_arg.h"
+ 
++#include <cstdint>
++#include <type_traits>
++
+ namespace module {
+ class vargs {
+     Address currentVaList;
+@@ -41,7 +44,11 @@ public:
+ 
+     template <typename T>
+     T next(CPUState &cpu, MemState &mem) {
+-        if (!currentVaList) {
++        if constexpr (std::is_same_v<T, long>) {
++            return next<std::int32_t>(cpu, mem);
++        } else if constexpr (std::is_same_v<T, unsigned long>) {
++            return next<std::uint32_t>(cpu, mem);
++        } else if (!currentVaList) {
+             const auto state_tuple = add_arg_to_layout<T>(layoutState);
+ 
+             layoutState = std::move(std::get<1>(state_tuple));
+@@ -49,6 +56,7 @@ public:
+ 
+             return read<T>(cpu, currentLayout, mem);
+         } else {
++            currentVaList = align(currentVaList, sizeof(T));
+             const auto out = *Ptr<T>(currentVaList).get(mem);
+             currentVaList += sizeof(T);
+             return out;
+diff --git a/vita3k/modules/SceIpmi/SceIpmi.cpp b/vita3k/modules/SceIpmi/SceIpmi.cpp
+index 045370a..a80af97 100644
+--- a/vita3k/modules/SceIpmi/SceIpmi.cpp
++++ b/vita3k/modules/SceIpmi/SceIpmi.cpp
+@@ -37,7 +37,7 @@ struct BufferInfo {
+     SceSize bufferWrittenSize; // size written by method
+ };
+ 
+-EXPORT(int, _ZN4IPMI6Client12tryGetResultEjPiPvPmm, unsigned int a1, int *a2, void *a3, unsigned long *a4, unsigned long a5) {
++EXPORT(int, _ZN4IPMI6Client12tryGetResultEjPiPvPmm, unsigned int a1, int *a2, void *a3, SceSize *a4, SceSize a5) {
+     return UNIMPLEMENTED();
+ }
+ 
+diff --git a/vita3k/modules/SceLibKernel/SceLibKernel.cpp b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+index dbc283b..caf4f5b 100644
+--- a/vita3k/modules/SceLibKernel/SceLibKernel.cpp
++++ b/vita3k/modules/SceLibKernel/SceLibKernel.cpp
+@@ -462,8 +462,9 @@ EXPORT(int, sceClibVdprintf) {
+     return UNIMPLEMENTED();
+ }
+ 
+-EXPORT(int, sceClibVprintf, const char *fmt, module::vargs args) {
+-    TRACY_FUNC(sceClibVprintf, fmt);
++EXPORT(int, sceClibVprintf, const char *fmt, Address list) {
++    TRACY_FUNC(sceClibVprintf, fmt, list);
++    module::vargs args(list);
+     const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+     if (!thread) {
+         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
+@@ -492,11 +493,11 @@ EXPORT(int, sceClibVsnprintf, char *dst, SceSize dst_max_size, const char *fmt,
+ 
+     int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
+ 
+-    if (!result) {
++    if (result < 0) {
+         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+     }
+ 
+-    return SCE_KERNEL_OK;
++    return result;
+ }
+ 
+ EXPORT(int, sceClibVsnprintfChk) {
+diff --git a/vita3k/modules/SceLibc/SceLibc.cpp b/vita3k/modules/SceLibc/SceLibc.cpp
+index e9ac13b..b14c413 100644
+--- a/vita3k/modules/SceLibc/SceLibc.cpp
++++ b/vita3k/modules/SceLibc/SceLibc.cpp
+@@ -1118,12 +1118,12 @@ EXPORT(int, setjmp) {
+ }
+ #pragma pop_macro("setjmp")
+ 
+-EXPORT(int, setvbuf, FILE *stream, char *buffer, int mode, size_t size) {
++EXPORT(int, setvbuf, FILE *stream, char *buffer, int mode, SceSize size) {
+     TRACY_FUNC(setvbuf, stream, buffer, mode, size);
+     return UNIMPLEMENTED();
+ }
+ 
+-EXPORT(int, snprintf, char *s, size_t n, const char *format, module::vargs args) {
++EXPORT(int, snprintf, char *s, SceSize n, const char *format, module::vargs args) {
+     // TODO: add args to tracy func
+     TRACY_FUNC(snprintf, s, n, format);
+ 
+@@ -1500,7 +1500,7 @@ EXPORT(int, vscanf_s) {
+     return UNIMPLEMENTED();
+ }
+ 
+-EXPORT(int, vsnprintf, char *s, size_t n, const char *format, Address args) {
++EXPORT(int, vsnprintf, char *s, SceSize n, const char *format, Address args) {
+     TRACY_FUNC(vsnprintf, s, n, format, args);
+ 
+     module::vargs vargs(args);
+diff --git a/vita3k/modules/SceSysmem/SceSysclibForDriver.cpp b/vita3k/modules/SceSysmem/SceSysclibForDriver.cpp
+index e4c0128..3de36fb 100644
+--- a/vita3k/modules/SceSysmem/SceSysclibForDriver.cpp
++++ b/vita3k/modules/SceSysmem/SceSysclibForDriver.cpp
+@@ -168,7 +168,7 @@ EXPORT(int, rshift) {
+     return UNIMPLEMENTED();
+ }
+ 
+-EXPORT(int, ksnprintf, char *s, size_t n, const char *format, module::vargs args) {
++EXPORT(int, ksnprintf, char *s, SceSize n, const char *format, module::vargs args) {
+     // TODO: add args to tracy func
+     TRACY_FUNC(ksnprintf, s, n, format);
+ 

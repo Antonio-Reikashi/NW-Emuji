@@ -1,0 +1,1227 @@
+diff --git a/vita3k/modules/SceNgsUser/SceNgs.cpp b/vita3k/modules/SceNgsUser/SceNgs.cpp
+index 45b58c5..088d155 100644
+--- a/vita3k/modules/SceNgsUser/SceNgs.cpp
++++ b/vita3k/modules/SceNgsUser/SceNgs.cpp
+@@ -20,6 +20,7 @@
+ #include "../SceProcessmgr/SceProcessmgr.h"
+ 
+ #include <ngs/state.h>
++#include <ngs/modules/reverb.h>
+ #include <ngs/system.h>
+ #include <util/log.h>
+ #include <util/tracy.h>
+@@ -206,12 +207,27 @@ EXPORT(int, sceNgsAT9GetSectionDetails, uint32_t samples_start, const uint32_t n
+ 
+ EXPORT(int, sceNgsModuleGetNumPresets, ngs::System *system, const SceUInt32 module, SceUInt32 *num_presets) {
+     TRACY_FUNC(sceNgsModuleGetNumPresets, system, module, num_presets);
+-    return UNIMPLEMENTED();
++    if (!num_presets)
++        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
++    *num_presets = (module & 0xFFFF) == ngs::ReverbModule().module_id() ? ngs::REVERB_PRESETS : 0;
++    return SCE_NGS_OK;
+ }
+ 
+-EXPORT(int, sceNgsModuleGetPreset, ngs::System *system, const SceUInt32 module, const SceUInt32 preset_index, void *params_buffer) {
++EXPORT(int, sceNgsModuleGetPreset, ngs::System *system, const SceUInt32 module, const SceUInt32 preset_index, SceNgsBufferInfo *params_buffer) {
+     TRACY_FUNC(sceNgsModuleGetPreset, system, module, preset_index, params_buffer);
+-    return UNIMPLEMENTED();
++    if (!params_buffer)
++        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
++    SceNgsReverbParams params;
++    if ((module & 0xFFFF) != ngs::ReverbModule().module_id() || !ngs::reverb_preset(preset_index, params))
++        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
++    if (!params_buffer->data) {
++        params_buffer->size = sizeof(params);
++        return SCE_NGS_OK;
++    }
++    if (params_buffer->size < sizeof(params) || !params_buffer->data.valid(emuenv.mem))
++        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
++    memcpy(params_buffer->data.get(emuenv.mem), &params, sizeof(params));
++    return SCE_NGS_OK;
+ }
+ 
+ EXPORT(int, sceNgsPatchCreateRouting, SceNgsPatchSetupInfo *patch_info, Ptr<ngs::Patch> *handle) {
+@@ -817,6 +833,9 @@ EXPORT(SceInt32, sceNgsVoiceInit, ngs::Voice *voice, const SceNgsVoicePreset *pr
+     if (voice->state == ngs::VoiceState::VOICE_STATE_ACTIVE)
+         return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
+ 
++    if (voice->is_releasing)
++        voice->rack->system->voice_scheduler.stop(emuenv.mem, voice);
++
+     std::lock_guard<std::mutex> guard(*voice->voice_mutex);
+ 
+     if (init_flags == SCE_NGS_VOICE_INIT_BASE || init_flags == SCE_NGS_VOICE_INIT_ALL) {
+@@ -836,7 +855,6 @@ EXPORT(SceInt32, sceNgsVoiceInit, ngs::Voice *voice, const SceNgsVoicePreset *pr
+ 
+     if (init_flags & SCE_NGS_VOICE_INIT_PRESET) {
+         if (!preset) {
+-            STUBBED("Default preset not implemented");
+             for (size_t i = 0; i < voice->rack->modules.size(); i++) {
+                 if (voice->rack->modules[i])
+                     voice->rack->modules[i]->set_default_preset(emuenv.mem, voice->datas[i]);
+@@ -865,6 +883,9 @@ EXPORT(SceInt32, sceNgsVoiceKeyOff, ngs::Voice *voice) {
+         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
+     }
+ 
++    if (voice->rack->system->voice_scheduler.release(emuenv.mem, voice))
++        return SCE_NGS_OK;
++
+     voice->is_keyed_off = true;
+     voice->rack->system->voice_scheduler.off(emuenv.mem, voice);
+ 
+diff --git a/vita3k/ngs/CMakeLists.txt b/vita3k/ngs/CMakeLists.txt
+index 4b05fad..688d21a 100644
+--- a/vita3k/ngs/CMakeLists.txt
++++ b/vita3k/ngs/CMakeLists.txt
+@@ -5,6 +5,7 @@ add_library(
+ 	src/modules/compressor.cpp
+ 	src/modules/delay.cpp
+ 	src/modules/distortion.cpp
++	src/modules/effect.cpp
+ 	src/modules/envelope.cpp
+ 	src/modules/equalizer.cpp
+ 	src/modules/filter.cpp
+diff --git a/vita3k/ngs/include/ngs/biquad.h b/vita3k/ngs/include/ngs/biquad.h
+index eb9edd2..81187e0 100644
+--- a/vita3k/ngs/include/ngs/biquad.h
++++ b/vita3k/ngs/include/ngs/biquad.h
+@@ -56,7 +56,7 @@ inline Coefficients design(uint32_t raw_mode, float frequency, float resonance,
+     const double nyquist = sample_rate * 0.5;
+     const double f = std::clamp(std::isfinite(frequency) ? static_cast<double>(frequency) : nyquist, 1.0, nyquist * 0.999);
+     const double q = std::clamp(std::isfinite(resonance) && resonance > 0.f ? static_cast<double>(resonance) : 0.7071067811865476, 0.01, 100.0);
+-    const double amplitude = std::clamp(std::isfinite(gain) && gain > 0.f ? static_cast<double>(gain) : 1.0, 1e-4, 1e4);
++    const double amplitude = std::clamp(!std::isfinite(gain) || gain == 0.f ? 1.0 : gain < 0.f ? std::pow(10.0, gain / 20.0) : static_cast<double>(gain), 1e-4, 1e4);
+     const double w = 2.0 * pi * f / sample_rate;
+     const double cw = std::cos(w), sw = std::sin(w);
+     const double alpha = sw / (2.0 * q);
+diff --git a/vita3k/ngs/include/ngs/effects.h b/vita3k/ngs/include/ngs/effects.h
+new file mode 100644
+index 0000000..e74afbb
+--- /dev/null
++++ b/vita3k/ngs/include/ngs/effects.h
+@@ -0,0 +1,386 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++namespace ngs::effects {
++
++struct EnvelopeSettings {
++    std::array<float, 4> frames{};
++    std::array<float, 4> levels{};
++    std::array<bool, 4> curved{};
++    uint32_t points = 0;
++    float release_frames = 0.f;
++    int32_t loop_start = 0;
++    int32_t loop_end = -1;
++};
++
++struct EnvelopeProgress {
++    float height = 1.f;
++    float release_scale = 1.f;
++    uint32_t position = 0;
++    int32_t point = 0;
++    int32_t releasing = 0;
++};
++
++inline bool envelope(const EnvelopeSettings &settings, EnvelopeProgress &progress, const float *in, float *out, uint32_t frames) {
++    const int32_t last = static_cast<int32_t>(std::min<uint32_t>(settings.points, 4)) - 1;
++    const bool loops = settings.loop_end >= 0 && settings.loop_end <= last && settings.loop_start >= 0 && settings.loop_start <= settings.loop_end;
++    const float release_step = settings.release_frames >= 1.f ? 1.f / settings.release_frames : 1.f;
++    progress.point = std::clamp(progress.point, 0, std::max(last, 0));
++    for (uint32_t i = 0; i < frames; ++i) {
++        float height = 1.f;
++        if (last >= 0) {
++            for (int32_t hops = 0; hops <= last; ++hops) {
++                if (loops && !progress.releasing && progress.point == settings.loop_end && settings.loop_start < settings.loop_end)
++                    progress.point = settings.loop_start;
++                if (progress.point >= last || static_cast<float>(progress.position) < settings.frames[progress.point])
++                    break;
++                if (loops && !progress.releasing && progress.point == settings.loop_end)
++                    break;
++                progress.position = 0;
++                ++progress.point;
++            }
++            const int32_t point = progress.point;
++            const bool held = point >= last || (loops && !progress.releasing && point == settings.loop_end);
++            height = settings.levels[point];
++            if (!held) {
++                float t = static_cast<float>(progress.position) / settings.frames[point];
++                if (settings.curved[point])
++                    t = t * t * (3.f - 2.f * t);
++                height += (settings.levels[point + 1] - height) * t;
++                ++progress.position;
++            }
++        }
++        progress.height = height;
++        if (progress.releasing)
++            progress.release_scale = std::max(0.f, progress.release_scale - release_step);
++        const float gain = height * progress.release_scale;
++        out[i * 2] = in[i * 2] * gain;
++        out[i * 2 + 1] = in[i * 2 + 1] * gain;
++    }
++    return progress.releasing && progress.release_scale <= 0.f;
++}
++
++inline float decibels(float value) {
++    return std::pow(10.f, value / 20.f);
++}
++
++inline float millibels(float value) {
++    return !std::isfinite(value) || value <= -9600.f ? 0.f : std::pow(10.f, std::min(value, 2000.f) / 2000.f);
++}
++
++inline float settle(float value) {
++    return std::isfinite(value) && std::fabs(value) > 1e-20f ? value : 0.f;
++}
++
++inline float bounded(float value, float low, float high, float fallback) {
++    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
++}
++
++inline float onepole_for(float gain, float frequency, float rate) {
++    const float g = std::clamp(gain, 1e-3f, 1.f);
++    if (g > 0.9999f)
++        return 0.f;
++    const float c = std::cos(2.f * 3.14159265f * std::min(frequency, rate * 0.49f) / rate);
++    const float a = 1.f - g * g, b = 1.f - g * g * c;
++    return std::clamp((b - std::sqrt(std::max(b * b - a * a, 0.f))) / a, 0.f, 0.9995f);
++}
++
++struct ReverbSettings {
++    float room = -1000.f, room_hf = 0.f, room_lf = 0.f, dry = 0.f;
++    float decay = 1.f, decay_hf = 0.5f;
++    float reflections = -10000.f, reflections_delay = 0.f, reflections_scale = 1.f;
++    float reverb = 0.f, reverb_delay = 0.f;
++    float diffusion = 100.f, density = 100.f;
++    float hf_reference = 5000.f, lf_reference = 250.f;
++    std::array<uint32_t, 2> pattern{ 0, 1 };
++    float rate = 48000.f;
++
++    bool operator==(const ReverbSettings &) const = default;
++};
++
++constexpr uint32_t reverb_lines = 8;
++constexpr uint32_t reverb_taps = 6;
++constexpr uint32_t reverb_ring = 1u << 15;
++constexpr uint32_t reverb_line = 1u << 12;
++constexpr uint32_t reverb_diffuser = 1u << 10;
++constexpr uint32_t reverb_memory = reverb_ring * 2 + reverb_line * reverb_lines + reverb_diffuser * 4;
++
++struct ReverbProgress {
++    ReverbSettings settings;
++    uint32_t ready = 0;
++    uint32_t position = 0;
++    float dry = 0.f, early = 0.f, late = 0.f, inject = 0.f;
++    float shade = 0.f, bass = 0.f, bass_gain = 0.f, diffusion = 0.f;
++    uint32_t late_offset = 0;
++    std::array<std::array<uint32_t, reverb_taps>, 2> tap_offset{};
++    std::array<std::array<float, reverb_taps>, 2> tap_gain{};
++    std::array<uint32_t, reverb_lines> length{};
++    std::array<float, reverb_lines> feedback{};
++    std::array<float, reverb_lines> damping{};
++    std::array<float, reverb_lines> damped{};
++    std::array<float, 2> shaded{};
++    std::array<float, 2> low{};
++};
++
++inline void prepare_reverb(ReverbProgress &p, const ReverbSettings &settings) {
++    static constexpr float times[6][reverb_taps] = {
++        { 4.3f, 9.7f, 15.1f, 22.9f, 29.3f, 38.9f }, { 5.9f, 8.3f, 17.3f, 21.1f, 31.7f, 36.1f },
++        { 7.1f, 13.9f, 24.7f, 33.1f, 45.7f, 57.1f }, { 8.9f, 12.1f, 26.3f, 31.9f, 48.1f, 54.7f },
++        { 11.3f, 23.9f, 37.9f, 52.3f, 68.9f, 83.9f }, { 13.7f, 21.7f, 40.1f, 49.9f, 71.3f, 80.9f },
++    };
++    static constexpr float lines[reverb_lines] = { 30.15f, 34.65f, 39.10f, 43.40f, 47.77f, 52.52f, 57.27f, 62.48f };
++    p.settings = settings;
++    p.ready = 1;
++    const float rate = settings.rate;
++    const float decay = bounded(settings.decay, 0.1f, 20.f, 1.f);
++    const float decay_hf = decay * bounded(settings.decay_hf, 0.1f, 1.f, 1.f);
++    const float hf = bounded(settings.hf_reference, 1000.f, 20000.f, 5000.f);
++    const float lf = bounded(settings.lf_reference, 20.f, 1000.f, 250.f);
++    const float room = millibels(settings.room);
++    p.dry = millibels(settings.dry);
++    p.early = room * millibels(settings.reflections);
++    p.late = room * millibels(settings.reverb);
++    p.shade = onepole_for(millibels(settings.room_hf), hf, rate);
++    p.bass = std::exp(-2.f * 3.14159265f * lf / rate);
++    p.bass_gain = millibels(settings.room_lf) - 1.f;
++    p.diffusion = 0.65f * bounded(settings.diffusion, 0.f, 100.f, 100.f) / 100.f;
++
++    const auto ring_offset = [&](float seconds) {
++        return static_cast<uint32_t>(std::clamp(seconds * rate, 1.f, static_cast<float>(reverb_ring - 1)));
++    };
++    const float reflections_delay = bounded(settings.reflections_delay, 0.f, 0.3f, 0.f);
++    const float scale = bounded(settings.reflections_scale, 0.1f, 2.f, 1.f);
++    p.late_offset = ring_offset(reflections_delay + bounded(settings.reverb_delay, 0.f, 0.1f, 0.f));
++    for (uint32_t ch = 0; ch < 2; ++ch) {
++        const auto &time = times[std::min<uint32_t>(settings.pattern[ch], 5)];
++        float energy = 0.f;
++        for (uint32_t t = 0; t < reverb_taps; ++t) {
++            p.tap_offset[ch][t] = ring_offset(reflections_delay + time[t] * scale / 1000.f);
++            p.tap_gain[ch][t] = (t % 3 == 1 ? -1.f : 1.f) * time[0] / time[t];
++            energy += p.tap_gain[ch][t] * p.tap_gain[ch][t];
++        }
++        for (float &gain : p.tap_gain[ch])
++            gain /= std::sqrt(energy);
++    }
++
++    const float size = 0.4f + 0.6f * bounded(settings.density, 0.f, 100.f, 100.f) / 100.f;
++    float kept = 0.f;
++    for (uint32_t i = 0; i < reverb_lines; ++i) {
++        p.length[i] = std::clamp<uint32_t>(static_cast<uint32_t>(lines[i] * size * rate / 1000.f), 2, reverb_line - 1);
++        const float seconds = static_cast<float>(p.length[i]) / rate;
++        p.feedback[i] = std::pow(10.f, -3.f * seconds / decay);
++        p.damping[i] = onepole_for(std::pow(10.f, -3.f * seconds / decay_hf) / p.feedback[i], hf, rate);
++        kept += p.feedback[i] * p.feedback[i] / reverb_lines;
++    }
++    p.inject = std::sqrt(std::max(1.f - kept, 1e-6f) / (2.f * kept));
++}
++
++inline void reverb(const ReverbSettings &settings, ReverbProgress &p, float *memory, const float *in, float *out, uint32_t frames) {
++    if (!p.ready || !(p.settings == settings))
++        prepare_reverb(p, settings);
++    float *ring = memory;
++    float *lines = ring + reverb_ring * 2;
++    float *diffusers = lines + reverb_line * reverb_lines;
++    static constexpr uint32_t spread[4] = { 229, 683, 251, 727 };
++
++    for (uint32_t i = 0; i < frames; ++i, ++p.position) {
++        const uint32_t at = p.position;
++        float *slot = ring + (at & (reverb_ring - 1)) * 2;
++        for (uint32_t ch = 0; ch < 2; ++ch) {
++            const float x = settle(in[i * 2 + ch]);
++            p.low[ch] = settle(x + (p.low[ch] - x) * p.bass);
++            const float shaped = x + p.low[ch] * p.bass_gain;
++            p.shaded[ch] = settle(shaped + (p.shaded[ch] - shaped) * p.shade);
++            slot[ch] = p.shaded[ch];
++        }
++
++        float wet[2];
++        for (uint32_t ch = 0; ch < 2; ++ch) {
++            float early = 0.f;
++            for (uint32_t t = 0; t < reverb_taps; ++t)
++                early += p.tap_gain[ch][t] * ring[((at - p.tap_offset[ch][t]) & (reverb_ring - 1)) * 2 + (ch ^ (t & 1))];
++            wet[ch] = early * p.early;
++        }
++
++        float feed[2];
++        const float *late = ring + ((at - p.late_offset) & (reverb_ring - 1)) * 2;
++        for (uint32_t ch = 0; ch < 2; ++ch) {
++            float x = late[ch] * p.inject;
++            for (uint32_t d = 0; d < 2; ++d) {
++                float *line = diffusers + reverb_diffuser * (ch * 2 + d);
++                const float held = line[(at - spread[ch * 2 + d]) & (reverb_diffuser - 1)];
++                const float stored = settle(x - held * p.diffusion);
++                line[at & (reverb_diffuser - 1)] = stored;
++                x = held + stored * p.diffusion;
++            }
++            feed[ch] = x;
++        }
++
++        float sum = 0.f;
++        std::array<float, reverb_lines> y;
++        for (uint32_t l = 0; l < reverb_lines; ++l) {
++            const float held = lines[l * reverb_line + ((at - p.length[l]) & (reverb_line - 1))];
++            p.damped[l] = settle(held + (p.damped[l] - held) * p.damping[l]);
++            y[l] = p.damped[l] * p.feedback[l];
++            sum += y[l];
++        }
++        sum *= 2.f / reverb_lines;
++        float tail[2] = { 0.f, 0.f };
++        for (uint32_t l = 0; l < reverb_lines; ++l) {
++            const float source = ((l & 1) ? -feed[0] : feed[0]) + ((l & 4) ? -feed[1] : feed[1]);
++            lines[l * reverb_line + (at & (reverb_line - 1))] = settle(source * 0.70710678f + y[l] - sum);
++            tail[l & 1] += (l & 2) ? -y[l] : y[l];
++        }
++        for (uint32_t ch = 0; ch < 2; ++ch)
++            out[i * 2 + ch] = in[i * 2 + ch] * p.dry + wet[ch] + tail[ch] * p.late;
++    }
++}
++
++struct CompressorSettings {
++    float ratio = 1.f, threshold = 0.f, attack_ms = 0.f, release_ms = 0.f, makeup = 0.f, knee = 0.f;
++    bool linked = true, peak = false;
++};
++
++struct CompressorProgress {
++    std::array<float, 2> level{};
++    std::array<float, 2> change{};
++    std::array<float, 2> input{ -100.f, -100.f };
++    std::array<float, 2> output{ -100.f, -100.f };
++};
++
++inline bool neutral(const CompressorSettings &s) {
++    return s.ratio <= 1.f && s.makeup == 0.f;
++}
++
++inline float compressed(float level, const CompressorSettings &s) {
++    const float slope = 1.f / std::max(s.ratio, 1.f) - 1.f;
++    const float over = level - s.threshold;
++    if (s.knee > 0.f && std::fabs(over) * 2.f < s.knee)
++        return slope * (over + s.knee / 2.f) * (over + s.knee / 2.f) / (2.f * s.knee);
++    return over > 0.f ? slope * over : 0.f;
++}
++
++inline void compressor(const CompressorSettings &s, CompressorProgress &p, const float *key, const float *in, float *out, uint32_t frames, float rate) {
++    const auto step = [&](float ms) { return ms > 0.f ? 1.f - std::exp(-1000.f / (ms * rate)) : 1.f; };
++    const float attack = step(s.attack_ms), release = step(s.release_ms), window = step(5.f);
++    const float makeup = decibels(s.makeup);
++    const float floor = std::max(std::pow(10.f, (s.threshold - std::max(s.knee, 0.f) / 2.f) / (s.peak ? 20.f : 10.f)), 1e-10f);
++    for (uint32_t i = 0; i < frames; ++i) {
++        float level[2];
++        for (uint32_t ch = 0; ch < 2; ++ch) {
++            const float x = settle(key[i * 2 + ch]);
++            level[ch] = s.peak ? std::fabs(x) : x * x;
++        }
++        if (s.linked)
++            level[0] = level[1] = std::max(level[0], level[1]);
++        for (uint32_t ch = 0; ch < 2; ++ch) {
++            p.level[ch] = settle(s.peak ? level[ch] : p.level[ch] + (level[ch] - p.level[ch]) * window);
++            const float wanted = p.level[ch] <= floor ? 0.f : compressed((s.peak ? 20.f : 10.f) * std::log10(p.level[ch]), s);
++            p.change[ch] = settle(p.change[ch] + (wanted - p.change[ch]) * (wanted < p.change[ch] ? attack : release));
++            if (p.change[ch] > -1e-4f)
++                p.change[ch] = 0.f;
++            out[i * 2 + ch] = in[i * 2 + ch] * (p.change[ch] == 0.f ? 1.f : decibels(p.change[ch])) * makeup;
++        }
++    }
++    for (uint32_t ch = 0; ch < 2; ++ch) {
++        p.input[ch] = (s.peak ? 20.f : 10.f) * std::log10(std::max(p.level[ch], 1e-10f));
++        p.output[ch] = p.input[ch] + p.change[ch] + s.makeup;
++    }
++}
++
++enum class TapFilter : uint32_t { off, lowpass, highpass, allpass };
++
++struct DelayTap {
++    float frames = 0.f, volume = 0.f, feedback = 0.f, coefficient = 0.f, phase = 0.f, sway = 0.f;
++    TapFilter filter = TapFilter::off;
++};
++
++struct DelaySettings {
++    float dry = 1.f, sway_step = 0.f;
++    std::array<DelayTap, 4> taps{};
++};
++
++constexpr uint32_t delay_ring = 1u << 17;
++
++struct DelayProgress {
++    uint32_t position = 0;
++    float sway = 0.f;
++    std::array<std::array<float, 2>, 4> x{};
++    std::array<std::array<float, 2>, 4> y{};
++};
++
++inline void delay(const DelaySettings &s, DelayProgress &p, float *ring, const float *in, float *out, uint32_t frames) {
++    float total = 0.f;
++    for (const DelayTap &tap : s.taps)
++        total += std::fabs(tap.feedback);
++    const float limit = total > 0.98f ? 0.98f / total : 1.f;
++    for (uint32_t i = 0; i < frames; ++i, ++p.position) {
++        float wet[2] = { in[i * 2] * s.dry, in[i * 2 + 1] * s.dry };
++        float back[2] = { 0.f, 0.f };
++        for (uint32_t t = 0; t < 4; ++t) {
++            const DelayTap &tap = s.taps[t];
++            if (tap.volume == 0.f && tap.feedback == 0.f)
++                continue;
++            float distance = tap.frames;
++            if (tap.sway > 0.f)
++                distance += tap.sway * 0.5f * (1.f + std::sin(2.f * 3.14159265f * (p.sway + tap.phase)));
++            distance = std::clamp(distance, 1.f, static_cast<float>(delay_ring - 2));
++            const uint32_t whole = static_cast<uint32_t>(distance);
++            const float part = distance - static_cast<float>(whole);
++            const float *near = ring + ((p.position - whole) & (delay_ring - 1)) * 2;
++            const float *far = ring + ((p.position - whole - 1) & (delay_ring - 1)) * 2;
++            for (uint32_t ch = 0; ch < 2; ++ch) {
++                const float x = near[ch] + (far[ch] - near[ch]) * part;
++                float y = x;
++                switch (tap.filter) {
++                case TapFilter::lowpass:
++                case TapFilter::highpass: {
++                    const float low = settle(x + (p.y[t][ch] - x) * tap.coefficient);
++                    p.y[t][ch] = low;
++                    y = tap.filter == TapFilter::lowpass ? low : x - low;
++                    break;
++                }
++                case TapFilter::allpass:
++                    y = settle(p.x[t][ch] + tap.coefficient * (p.y[t][ch] - x));
++                    p.x[t][ch] = x;
++                    p.y[t][ch] = y;
++                    break;
++                default:
++                    break;
++                }
++                wet[ch] += y * tap.volume;
++                back[ch] += y * tap.feedback * limit;
++            }
++        }
++        p.sway += s.sway_step;
++        p.sway -= std::floor(p.sway);
++        float *slot = ring + (p.position & (delay_ring - 1)) * 2;
++        for (uint32_t ch = 0; ch < 2; ++ch) {
++            slot[ch] = settle(in[i * 2 + ch] + back[ch]);
++            out[i * 2 + ch] = wet[ch];
++        }
++    }
++}
++
++}
+diff --git a/vita3k/ngs/include/ngs/modules/compressor.h b/vita3k/ngs/include/ngs/modules/compressor.h
+index 6d769ab..e5d0b53 100644
+--- a/vita3k/ngs/include/ngs/modules/compressor.h
++++ b/vita3k/ngs/include/ngs/modules/compressor.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <ngs/modules/effect.h>
+ #include <ngs/system.h>
+ #include <ngs/types.h>
+ 
+@@ -51,10 +52,11 @@ struct SceNgsCompressorStates {
+ 
+ namespace ngs {
+ 
+-struct CompressorModule : public Module {
++struct CompressorModule : public EffectModule {
+ public:
+     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
+     uint32_t module_id() const override { return 0x5CE1; }
++    uint32_t get_guest_state_size() const override { return sizeof(SceNgsCompressorStates); }
+ 
+     static constexpr uint32_t get_max_parameter_size() {
+         return sizeof(SceNgsCompressorParams);
+diff --git a/vita3k/ngs/include/ngs/modules/delay.h b/vita3k/ngs/include/ngs/modules/delay.h
+index 67b5c31..2b1a854 100644
+--- a/vita3k/ngs/include/ngs/modules/delay.h
++++ b/vita3k/ngs/include/ngs/modules/delay.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <ngs/modules/effect.h>
+ #include <ngs/system.h>
+ #include <ngs/types.h>
+ 
+@@ -49,7 +50,7 @@ struct SceNgsDelayParams {
+ 
+ namespace ngs {
+ 
+-class DelayModule : public Module {
++class DelayModule : public EffectModule {
+ public:
+     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
+     uint32_t module_id() const override { return 0x5CEB; }
+diff --git a/vita3k/ngs/include/ngs/modules/effect.h b/vita3k/ngs/include/ngs/modules/effect.h
+new file mode 100644
+index 0000000..8325ac9
+--- /dev/null
++++ b/vita3k/ngs/include/ngs/modules/effect.h
+@@ -0,0 +1,66 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <ngs/system.h>
++
++#include <new>
++#include <type_traits>
++#include <vector>
++
++namespace ngs {
++
++struct EffectState : public ModuleLogicalState {
++    std::vector<uint8_t> memory;
++    std::vector<float> line;
++
++    template <typename T>
++    T &get() {
++        static_assert(std::is_trivially_copyable_v<T>);
++        if (memory.size() != sizeof(T)) {
++            memory.resize(sizeof(T));
++            new (memory.data()) T();
++        }
++        return *reinterpret_cast<T *>(memory.data());
++    }
++
++    void restart() {
++        memory.clear();
++        std::fill(line.begin(), line.end(), 0.f);
++    }
++};
++
++struct EffectBlock {
++    const float *in = nullptr;
++    float *out = nullptr;
++    uint32_t frames = 0;
++    float rate = 48000.f;
++};
++
++class EffectModule : public Module {
++public:
++    std::unique_ptr<ModuleLogicalState> create_logical_state() const override { return std::make_unique<EffectState>(); }
++    void set_default_preset(const MemState &mem, ModuleData &data) override;
++    void on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) override;
++
++protected:
++    static EffectBlock begin(ModuleData &data);
++    static void finish(ModuleData &data, const EffectBlock &block);
++};
++
++}
+diff --git a/vita3k/ngs/include/ngs/modules/envelope.h b/vita3k/ngs/include/ngs/modules/envelope.h
+index b78e5fd..813b34b 100644
+--- a/vita3k/ngs/include/ngs/modules/envelope.h
++++ b/vita3k/ngs/include/ngs/modules/envelope.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <ngs/modules/effect.h>
+ #include <ngs/system.h>
+ #include <ngs/types.h>
+ 
+@@ -53,10 +54,13 @@ struct SceNgsEnvelopeStates {
+ 
+ namespace ngs {
+ 
+-struct EnvelopeModule : public Module {
++struct EnvelopeModule : public EffectModule {
+ public:
+     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
++    void on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) override;
++    bool holds_release(const MemState &mem, ModuleData &data) const override;
+     uint32_t module_id() const override { return 0x5CE3; }
++    uint32_t get_guest_state_size() const override { return sizeof(SceNgsEnvelopeStates); }
+ 
+     static constexpr uint32_t get_max_parameter_size() {
+         return sizeof(SceNgsEnvelopeParams);
+diff --git a/vita3k/ngs/include/ngs/modules/reverb.h b/vita3k/ngs/include/ngs/modules/reverb.h
+index 08461c8..a2b2b83 100644
+--- a/vita3k/ngs/include/ngs/modules/reverb.h
++++ b/vita3k/ngs/include/ngs/modules/reverb.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <ngs/modules/effect.h>
+ #include <ngs/system.h>
+ #include <ngs/types.h>
+ 
+@@ -53,7 +54,7 @@ struct SceNgsReverbParams {
+ 
+ namespace ngs {
+ 
+-class ReverbModule : public Module {
++class ReverbModule : public EffectModule {
+ public:
+     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
+     uint32_t module_id() const override { return 0x5CE7; }
+@@ -66,4 +67,7 @@ public:
+     }
+ };
+ 
++constexpr uint32_t REVERB_PRESETS = 30;
++bool reverb_preset(uint32_t index, SceNgsReverbParams &params);
++
+ } // namespace ngs
+diff --git a/vita3k/ngs/include/ngs/scheduler.h b/vita3k/ngs/include/ngs/scheduler.h
+index 17b1799..8b12a43 100644
+--- a/vita3k/ngs/include/ngs/scheduler.h
++++ b/vita3k/ngs/include/ngs/scheduler.h
+@@ -79,6 +79,7 @@ public:
+     bool resume(const MemState &mem, Voice *voice);
+     bool stop(const MemState &mem, Voice *voice);
+     bool off(const MemState &mem, Voice *voice);
++    bool release(const MemState &mem, Voice *voice);
+ 
+     void update(KernelState &kern, const MemState &mem, const SceUID thread_id);
+ 
+diff --git a/vita3k/ngs/include/ngs/system.h b/vita3k/ngs/include/ngs/system.h
+index 2b0664c..67d2923 100644
+--- a/vita3k/ngs/include/ngs/system.h
++++ b/vita3k/ngs/include/ngs/system.h
+@@ -236,6 +236,7 @@ public:
+     virtual void on_state_change(const MemState &mem, ModuleData &v, const VoiceState previous) {}
+     virtual void on_param_change(const MemState &mem, ModuleData &data) {}
+     virtual void cleanup_voice_state(ModuleData &data) {}
++    virtual bool holds_release(const MemState &mem, ModuleData &data) const { return false; }
+ 
+     virtual void initialize_voice_data(ModuleData &data) const {
+         const uint32_t guest_state_size = get_guest_state_size();
+@@ -284,6 +285,7 @@ struct Voice {
+     bool is_pending;
+     bool is_paused;
+     bool is_keyed_off;
++    bool is_releasing = false;
+     uint32_t frame_count;
+ 
+     using Patches = std::vector<Ptr<Patch>>;
+diff --git a/vita3k/ngs/src/modules/compressor.cpp b/vita3k/ngs/src/modules/compressor.cpp
+index 208e3d8..74f3155 100644
+--- a/vita3k/ngs/src/modules/compressor.cpp
++++ b/vita3k/ngs/src/modules/compressor.cpp
+@@ -15,19 +15,43 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <ngs/effects.h>
+ #include <ngs/modules/compressor.h>
+-#include <util/log.h>
+ 
+ namespace ngs {
+ 
+ bool CompressorModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+-    if (!data.is_bypassed) {
+-        const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
+-        if (desc->id == SCE_NGS_COMPRESSOR_PARAMS_STRUCT_ID || desc->id == SCE_NGS_COMPRESSOR_PARAMS_STRUCT_ID_V2) {
+-            LOG_WARN_ONCE("Game is using unimplemented compressor audio module");
+-        }
+-    }
++    if (data.is_bypassed || !data.info.data)
++        return false;
++    const auto *params = data.get_parameters<SceNgsCompressorParams>(mem);
++    if (params->desc.id != SCE_NGS_COMPRESSOR_PARAMS_STRUCT_ID && params->desc.id != SCE_NGS_COMPRESSOR_PARAMS_STRUCT_ID_V2)
++        return false;
++
++    effects::CompressorSettings settings;
++    const float ratio = effects::bounded(params->fRatio, 0.f, 1000.f, 1.f);
++    settings.ratio = ratio >= 1.f ? ratio : 1.f / std::max(ratio, 0.001f);
++    settings.threshold = effects::bounded(params->fThreshold, -100.f, 0.f, 0.f);
++    settings.attack_ms = effects::bounded(params->fAttack, 0.f, 10.f, 0.f) * 1000.f;
++    settings.release_ms = effects::bounded(params->fRelease, 0.f, 10.f, 0.f) * 1000.f;
++    settings.makeup = effects::bounded(params->fMakeupGain, -48.f, 48.f, 0.f);
++    settings.knee = effects::bounded(params->fSoftKnee, 0.f, 48.f, 0.f);
++    settings.linked = params->nStereoLink == SCE_NGS_COMPRESSOR_STEREO_LINK_ON;
++    settings.peak = params->nPeakMode == SCE_NGS_COMPRESSOR_PEAK_MODE;
++    if (effects::neutral(settings))
++        return false;
++
++    const EffectBlock block = begin(data);
++    if (!block.in)
++        return false;
++    auto &progress = data.get_logical_state<EffectState>()->get<effects::CompressorProgress>();
++    effects::compressor(settings, progress, block.in, block.in, block.out, block.frames, block.rate);
++    finish(data, block);
+ 
++    auto *state = data.get_state<SceNgsCompressorStates>();
++    for (int ch = 0; ch < SCE_NGS_MAX_SYSTEM_CHANNELS; ch++) {
++        state->fInputLevel[ch] = progress.input[ch];
++        state->fOutputLevel[ch] = progress.output[ch];
++    }
+     return false;
+ }
+-} // namespace ngs
++}
+diff --git a/vita3k/ngs/src/modules/delay.cpp b/vita3k/ngs/src/modules/delay.cpp
+index 01e3a1e..0f657a0 100644
+--- a/vita3k/ngs/src/modules/delay.cpp
++++ b/vita3k/ngs/src/modules/delay.cpp
+@@ -15,19 +15,57 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <ngs/effects.h>
+ #include <ngs/modules/delay.h>
+-#include <util/log.h>
+ 
+ namespace ngs {
+ 
+ bool DelayModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+-    if (!data.is_bypassed) {
+-        const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
+-        if (desc->id == SCE_NGS_DELAY_PARAMS_STRUCT_ID) {
+-            LOG_WARN_ONCE("Game is using unimplemented delay audio module");
++    if (data.is_bypassed || !data.info.data)
++        return false;
++    const auto *params = data.get_parameters<SceNgsDelayParams>(mem);
++    if (params->desc.id != SCE_NGS_DELAY_PARAMS_STRUCT_ID)
++        return false;
++
++    const EffectBlock block = begin(data);
++    if (!block.in)
++        return false;
++
++    effects::DelaySettings settings;
++    settings.dry = effects::bounded(params->fDryVol, 0.f, 4.f, 1.f);
++    settings.sway_step = effects::bounded(params->fModRate, 0.f, 100.f, 0.f) / block.rate;
++    for (int i = 0; i < SCE_NGS_DELAY_MAX_TAPS; i++) {
++        const SceNgsDelayTap &from = params->taps[i];
++        effects::DelayTap &tap = settings.taps[i];
++        tap.frames = effects::bounded(from.fDelayMillisecs, 0.f, 10000.f, 0.f) * block.rate / 1000.f;
++        tap.volume = effects::bounded(from.fVolume, -4.f, 4.f, 0.f);
++        tap.feedback = effects::bounded(from.fFeedback, -1.f, 1.f, 0.f);
++        tap.phase = effects::bounded(from.fPhaseOffsetDeg, -360.f, 360.f, 0.f) / 360.f;
++        tap.sway = effects::bounded(from.fModWidthMillisecs, 0.f, 100.f, 0.f) * block.rate / 1000.f;
++        const float angle = 3.14159265f * effects::bounded(from.fCutoff, 1.f, block.rate * 0.49f, block.rate * 0.49f) / block.rate;
++        switch (from.eFilterMode) {
++        case SCE_NGS_DELAY_FILTER_MODE_LOWPASS_ONEPOLE:
++            tap.filter = effects::TapFilter::lowpass;
++            tap.coefficient = std::exp(-2.f * angle);
++            break;
++        case SCE_NGS_DELAY_FILTER_MODE_HIGHPASS_ONEPOLE:
++            tap.filter = effects::TapFilter::highpass;
++            tap.coefficient = std::exp(-2.f * angle);
++            break;
++        case SCE_NGS_DELAY_FILTER_MODE_ALLPASS:
++            tap.filter = effects::TapFilter::allpass;
++            tap.coefficient = (1.f - std::tan(angle)) / (1.f + std::tan(angle));
++            break;
++        default:
++            break;
+         }
+     }
+ 
++    auto *state = data.get_logical_state<EffectState>();
++    if (state->line.empty())
++        state->line.assign(static_cast<size_t>(effects::delay_ring) * 2, 0.f);
++    effects::delay(settings, state->get<effects::DelayProgress>(), state->line.data(), block.in, block.out, block.frames);
++    finish(data, block);
+     return false;
+ }
+-} // namespace ngs
++}
+diff --git a/vita3k/ngs/src/modules/effect.cpp b/vita3k/ngs/src/modules/effect.cpp
+new file mode 100644
+index 0000000..7cdc952
+--- /dev/null
++++ b/vita3k/ngs/src/modules/effect.cpp
+@@ -0,0 +1,51 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#include <ngs/modules/effect.h>
++
++namespace ngs {
++
++void EffectModule::set_default_preset(const MemState &mem, ModuleData &data) {
++    if (data.info.data)
++        std::memset(data.info.data.get(mem), 0, data.info.size);
++}
++
++void EffectModule::on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) {
++    if (data.parent->state == VOICE_STATE_ACTIVE && previous == VOICE_STATE_AVAILABLE)
++        data.get_logical_state<EffectState>()->restart();
++}
++
++EffectBlock EffectModule::begin(ModuleData &data) {
++    const System &system = *data.parent->rack->system;
++    EffectBlock block;
++    block.frames = static_cast<uint32_t>(std::max(system.granularity, 0));
++    block.rate = static_cast<float>(std::max(system.sample_rate, 1));
++    block.in = reinterpret_cast<const float *>(data.parent->products[0].data);
++    data.ensure_scratch_size(static_cast<size_t>(block.frames) * 2 * sizeof(float));
++    block.out = reinterpret_cast<float *>(data.scratch_data.data());
++    return block;
++}
++
++void EffectModule::finish(ModuleData &data, const EffectBlock &block) {
++    if (!block.in)
++        return;
++    const uint32_t outputs = std::min<uint32_t>(data.parent->rack->vdef->output_count, MAX_VOICE_OUTPUT);
++    for (uint32_t i = 0; i < outputs; i++)
++        data.parent->products[i].data = data.scratch_data.data();
++}
++
++}
+diff --git a/vita3k/ngs/src/modules/envelope.cpp b/vita3k/ngs/src/modules/envelope.cpp
+index 2a3bd20..78714a7 100644
+--- a/vita3k/ngs/src/modules/envelope.cpp
++++ b/vita3k/ngs/src/modules/envelope.cpp
+@@ -15,19 +15,67 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <ngs/effects.h>
+ #include <ngs/modules/envelope.h>
+-#include <util/log.h>
++
++#include <cmath>
+ 
+ namespace ngs {
+ 
++namespace {
++
++const SceNgsEnvelopeParams *settings_of(const MemState &mem, ModuleData &data) {
++    if (data.is_bypassed || !data.info.data)
++        return nullptr;
++    const auto *params = data.get_parameters<SceNgsEnvelopeParams>(mem);
++    return params->desc.id == SCE_NGS_ENVELOPE_PARAMS_STRUCT_ID ? params : nullptr;
++}
++
++}
++
++void EnvelopeModule::on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) {
++    EffectModule::on_state_change(mem, data, previous);
++    if (data.parent->state == VOICE_STATE_FINALIZING)
++        data.get_logical_state<EffectState>()->get<effects::EnvelopeProgress>().releasing = 1;
++}
++
++bool EnvelopeModule::holds_release(const MemState &mem, ModuleData &data) const {
++    const auto *params = settings_of(mem, data);
++    return params && params->uReleaseMsecs != 0;
++}
++
+ bool EnvelopeModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+-    if (!data.is_bypassed) {
+-        const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
+-        if (desc->id == SCE_NGS_ENVELOPE_PARAMS_STRUCT_ID) {
+-            LOG_WARN_ONCE("Game is using unimplemented envelope audio module");
+-        }
++    const auto *params = settings_of(mem, data);
++    if (!params)
++        return data.parent->is_releasing;
++
++    const EffectBlock block = begin(data);
++    if (!block.in)
++        return false;
++
++    const float frames_per_ms = block.rate / 1000.f;
++    effects::EnvelopeSettings settings;
++    for (uint32_t i = 0; i < SCE_NGS_ENVELOPE_MAX_POINTS; i++) {
++        const SceNgsEnvelopePoint &point = params->envelopePoints[i];
++        settings.frames[i] = static_cast<float>(point.uMsecsToNextPoint) * frames_per_ms;
++        settings.levels[i] = std::isfinite(point.fAmplitude) ? point.fAmplitude : 0.f;
++        settings.curved[i] = point.eCurveType == SCE_NGS_ENVELOPE_CURVED;
+     }
++    settings.points = params->uNumPoints;
++    settings.release_frames = static_cast<float>(params->uReleaseMsecs) * frames_per_ms;
++    settings.loop_start = static_cast<int32_t>(params->uLoopStart);
++    settings.loop_end = params->nLoopEnd;
++
++    auto &progress = data.get_logical_state<EffectState>()->get<effects::EnvelopeProgress>();
++    const bool released = effects::envelope(settings, progress, block.in, block.out, block.frames);
++    finish(data, block);
+ 
+-    return false;
++    auto *state = data.get_state<SceNgsEnvelopeStates>();
++    state->fCurrentHeight = progress.height;
++    state->fPosition = static_cast<float>(progress.position) / frames_per_ms;
++    state->fReleaseScale = progress.release_scale;
++    state->nCurrentPoint = progress.point;
++    state->nReleasing = progress.releasing;
++    return released;
++}
+ }
+-} // namespace ngs
+diff --git a/vita3k/ngs/src/modules/reverb.cpp b/vita3k/ngs/src/modules/reverb.cpp
+index 067be28..e0b9529 100644
+--- a/vita3k/ngs/src/modules/reverb.cpp
++++ b/vita3k/ngs/src/modules/reverb.cpp
+@@ -15,19 +15,105 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <ngs/effects.h>
+ #include <ngs/modules/reverb.h>
+-#include <util/log.h>
+ 
+ namespace ngs {
+ 
++bool reverb_preset(uint32_t index, SceNgsReverbParams &params) {
++    static constexpr float presets[REVERB_PRESETS][10] = {
++        { -10000.0f, 0.0f, 1.00f, 0.50f, -10000.0f, 0.020f, -10000.0f, 0.040f, 100.0f, 100.0f },
++        { -1000.0f, -100.0f, 1.49f, 0.83f, -2602.0f, 0.007f, 200.0f, 0.011f, 100.0f, 100.0f },
++        { -1000.0f, -6000.0f, 0.17f, 0.10f, -1204.0f, 0.001f, 207.0f, 0.002f, 100.0f, 100.0f },
++        { -1000.0f, -454.0f, 0.40f, 0.83f, -1646.0f, 0.002f, 53.0f, 0.003f, 100.0f, 100.0f },
++        { -1000.0f, -1200.0f, 1.49f, 0.54f, -370.0f, 0.007f, 1030.0f, 0.011f, 100.0f, 60.0f },
++        { -1000.0f, -6000.0f, 0.50f, 0.10f, -1376.0f, 0.003f, -1104.0f, 0.004f, 100.0f, 100.0f },
++        { -1000.0f, -300.0f, 2.31f, 0.64f, -711.0f, 0.012f, 83.0f, 0.017f, 100.0f, 100.0f },
++        { -1000.0f, -476.0f, 4.32f, 0.59f, -789.0f, 0.020f, -289.0f, 0.030f, 100.0f, 100.0f },
++        { -1000.0f, -500.0f, 3.92f, 0.70f, -1230.0f, 0.020f, -2.0f, 0.029f, 100.0f, 100.0f },
++        { -1000.0f, 0.0f, 2.91f, 1.30f, -602.0f, 0.015f, -302.0f, 0.022f, 100.0f, 100.0f },
++        { -1000.0f, -698.0f, 7.24f, 0.33f, -1166.0f, 0.020f, 16.0f, 0.030f, 100.0f, 100.0f },
++        { -1000.0f, -1000.0f, 10.05f, 0.23f, -602.0f, 0.020f, 198.0f, 0.030f, 100.0f, 100.0f },
++        { -1000.0f, -4000.0f, 0.30f, 0.10f, -1831.0f, 0.002f, -1630.0f, 0.030f, 100.0f, 100.0f },
++        { -1000.0f, -300.0f, 1.49f, 0.59f, -1219.0f, 0.007f, 441.0f, 0.011f, 100.0f, 100.0f },
++        { -1000.0f, -237.0f, 2.70f, 0.79f, -1214.0f, 0.013f, 395.0f, 0.020f, 100.0f, 100.0f },
++        { -1000.0f, -270.0f, 1.49f, 0.86f, -1204.0f, 0.007f, -4.0f, 0.011f, 100.0f, 100.0f },
++        { -1000.0f, -3300.0f, 1.49f, 0.54f, -2560.0f, 0.162f, -613.0f, 0.088f, 79.0f, 100.0f },
++        { -1000.0f, -800.0f, 1.49f, 0.67f, -2273.0f, 0.007f, -2217.0f, 0.011f, 50.0f, 100.0f },
++        { -1000.0f, -2500.0f, 1.49f, 0.21f, -2780.0f, 0.300f, -2014.0f, 0.100f, 27.0f, 100.0f },
++        { -1000.0f, -1000.0f, 1.49f, 0.83f, -10000.0f, 0.061f, 500.0f, 0.025f, 100.0f, 100.0f },
++        { -1000.0f, -2000.0f, 1.49f, 0.50f, -2466.0f, 0.179f, -2514.0f, 0.100f, 21.0f, 100.0f },
++        { -1000.0f, 0.0f, 1.65f, 1.50f, -1363.0f, 0.008f, -1153.0f, 0.012f, 100.0f, 100.0f },
++        { -1000.0f, -1000.0f, 2.81f, 0.14f, 429.0f, 0.014f, 648.0f, 0.021f, 80.0f, 60.0f },
++        { -1000.0f, -4000.0f, 1.49f, 0.10f, -449.0f, 0.007f, 1700.0f, 0.011f, 100.0f, 100.0f },
++        { -1000.0f, -600.0f, 1.10f, 0.83f, -400.0f, 0.005f, 500.0f, 0.010f, 100.0f, 100.0f },
++        { -1000.0f, -600.0f, 1.30f, 0.83f, -1000.0f, 0.010f, -200.0f, 0.020f, 100.0f, 100.0f },
++        { -1000.0f, -600.0f, 1.50f, 0.83f, -1600.0f, 0.020f, -1000.0f, 0.040f, 100.0f, 100.0f },
++        { -1000.0f, -600.0f, 1.80f, 0.70f, -1300.0f, 0.015f, -800.0f, 0.030f, 100.0f, 100.0f },
++        { -1000.0f, -600.0f, 1.80f, 0.70f, -2000.0f, 0.030f, -1400.0f, 0.060f, 100.0f, 100.0f },
++        { -1000.0f, -200.0f, 1.30f, 0.90f, 0.0f, 0.002f, 0.0f, 0.010f, 100.0f, 75.0f },
++    };
++    if (index >= REVERB_PRESETS)
++        return false;
++    const float *p = presets[index];
++    params = { { SCE_NGS_REVERB_PARAMS_STRUCT_ID, sizeof(SceNgsReverbParams) },
++        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], 5000.f,
++        { SCE_NGS_REVERB_ROOM1_LEFT, SCE_NGS_REVERB_ROOM1_RIGHT }, 100.f, 80.f, 0.f, -10000.f };
++    return true;
++}
++
+ bool ReverbModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+-    if (!data.is_bypassed) {
+-        const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
+-        if (desc->id == SCE_NGS_REVERB_PARAMS_STRUCT_ID) {
+-            LOG_WARN_ONCE("Game is using unimplemented reverb audio module");
++    if (data.is_bypassed || !data.info.data)
++        return false;
++    const auto *params = data.get_parameters<SceNgsReverbParams>(mem);
++    if (params->desc.id != SCE_NGS_REVERB_PARAMS_STRUCT_ID && params->desc.id != SCE_NGS_REVERB_PARAMS_STRUCT_ID_V2)
++        return false;
++
++    const EffectBlock block = begin(data);
++    if (!block.in)
++        return false;
++
++    const bool full = params->desc.size >= sizeof(SceNgsReverbParams);
++    effects::ReverbSettings settings;
++    settings.room = params->fRoom;
++    settings.room_hf = params->fRoomHF;
++    settings.decay = params->fDecayTime;
++    settings.decay_hf = params->fDecayHFRatio;
++    settings.reflections = params->fReflections;
++    settings.reflections_delay = params->fReflectionsDelay;
++    settings.reverb = params->fReverb;
++    settings.reverb_delay = params->fReverbDelay;
++    settings.diffusion = params->fDiffusion;
++    settings.density = params->fDensity;
++    settings.hf_reference = params->fHFReference;
++    if (full) {
++        settings.pattern = { static_cast<uint32_t>(params->eEarlyReflectionPattern[0]), static_cast<uint32_t>(params->eEarlyReflectionPattern[1]) };
++        settings.reflections_scale = params->fEarlyReflectionScalar / 100.f;
++        settings.lf_reference = params->fLFReference;
++        settings.room_lf = params->fRoomLF;
++        settings.dry = params->fDryMB;
++    }
++    settings.rate = block.rate;
++
++    const float room = effects::millibels(settings.room);
++    const bool wet = room * (effects::millibels(settings.reflections) + effects::millibels(settings.reverb)) > 0.f;
++    if (!wet) {
++        const float dry = effects::millibels(settings.dry);
++        if (dry == 0.f) {
++            data.parent->products[0].data = nullptr;
++            return false;
+         }
++        for (uint32_t i = 0; i < block.frames * 2; i++)
++            block.out[i] = block.in[i] * dry;
++        finish(data, block);
++        return false;
+     }
+ 
++    auto *state = data.get_logical_state<EffectState>();
++    if (state->line.empty())
++        state->line.assign(effects::reverb_memory, 0.f);
++    effects::reverb(settings, state->get<effects::ReverbProgress>(), state->line.data(), block.in, block.out, block.frames);
++    finish(data, block);
+     return false;
+ }
+-} // namespace ngs
++}
+diff --git a/vita3k/ngs/src/ngs.cpp b/vita3k/ngs/src/ngs.cpp
+index 89e0eeb..da57b6b 100644
+--- a/vita3k/ngs/src/ngs.cpp
++++ b/vita3k/ngs/src/ngs.cpp
+@@ -98,10 +98,8 @@ int32_t VoiceInputManager::receive(const MemState &mem, ngs::Patch *patch, const
+     // Try mixing, also with the use of this volume matrix
+     // Dest is our voice to receive this data.
+     for (int32_t k = 0; k < dest->rack->system->granularity; k++) {
+-        dest_buffer[k * 2] = std::clamp(dest_buffer[k * 2] + data_to_mix_in[k * 2] * volume_matrix[0][0]
+-                + data_to_mix_in[k * 2 + 1] * volume_matrix[1][0],
+-            -1.0f, 1.0f);
+-        dest_buffer[k * 2 + 1] = std::clamp(dest_buffer[k * 2 + 1] + data_to_mix_in[k * 2] * volume_matrix[0][1] + data_to_mix_in[k * 2 + 1] * volume_matrix[1][1], -1.0f, 1.0f);
++        dest_buffer[k * 2] += data_to_mix_in[k * 2] * volume_matrix[0][0] + data_to_mix_in[k * 2 + 1] * volume_matrix[1][0];
++        dest_buffer[k * 2 + 1] += data_to_mix_in[k * 2] * volume_matrix[0][1] + data_to_mix_in[k * 2 + 1] * volume_matrix[1][1];
+     }
+ 
+     return 0;
+@@ -156,6 +154,7 @@ void Voice::init(Rack *mama) {
+     is_pending = false;
+     is_paused = false;
+     is_keyed_off = false;
++    is_releasing = false;
+ 
+     datas.resize(mama->modules.size());
+ 
+diff --git a/vita3k/ngs/src/scheduler.cpp b/vita3k/ngs/src/scheduler.cpp
+index 7eebfd2..0e2af79 100644
+--- a/vita3k/ngs/src/scheduler.cpp
++++ b/vita3k/ngs/src/scheduler.cpp
+@@ -61,6 +61,9 @@ void VoiceScheduler::deque_insert(const MemState &mem, Voice *voice) {
+ }
+ 
+ bool VoiceScheduler::play(const MemState &mem, Voice *voice) {
++    if (voice->is_releasing)
++        stop(mem, voice);
++
+     if (voice->state != VOICE_STATE_AVAILABLE)
+         return false;
+ 
+@@ -109,6 +112,10 @@ bool VoiceScheduler::stop(const MemState &mem, Voice *voice) {
+         deque_voice(voice);
+ 
+     voice->is_paused = false;
++    if (voice->is_releasing) {
++        voice->is_releasing = false;
++        voice->is_keyed_off = false;
++    }
+ 
+     return true;
+ }
+@@ -122,6 +129,24 @@ bool VoiceScheduler::off(const MemState &mem, Voice *voice) {
+     return true;
+ }
+ 
++bool VoiceScheduler::release(const MemState &mem, Voice *voice) {
++    const std::lock_guard<std::recursive_mutex> guard(mutex);
++    if (voice->state != VOICE_STATE_ACTIVE || voice->is_paused)
++        return voice->is_releasing;
++
++    const std::lock_guard<std::mutex> voice_guard(*voice->voice_mutex);
++    bool held = false;
++    for (size_t i = 0; i < voice->datas.size(); i++)
++        held |= voice->rack->modules[i] && voice->rack->modules[i]->holds_release(mem, voice->datas[i]);
++    if (!held)
++        return false;
++
++    voice->is_releasing = true;
++    voice->transition(mem, VOICE_STATE_FINALIZING);
++    voice->is_keyed_off = true;
++    return true;
++}
++
+ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID thread_id) {
+     std::unique_lock<std::recursive_mutex> scheduler_lock(mutex);
+     is_updating = true;
+@@ -151,6 +176,7 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
+             }
+         }
+         if (finished) {
++            voice->is_releasing = false;
+             voice->is_keyed_off = true;
+             voice->transition(mem, VOICE_STATE_FINALIZING);
+             if (voice->finished_callback) {
+diff --git a/vita3k/ngs/src/snapshot.cpp b/vita3k/ngs/src/snapshot.cpp
+index e9621fd..df24f34 100644
+--- a/vita3k/ngs/src/snapshot.cpp
++++ b/vita3k/ngs/src/snapshot.cpp
+@@ -18,6 +18,7 @@
+ #include <ngs/snapshot.h>
+ 
+ #include <ngs/modules/atrac9.h>
++#include <ngs/modules/effect.h>
+ #include <ngs/modules/filter.h>
+ #include <ngs/modules/player.h>
+ #include <ngs/state.h>
+@@ -44,6 +45,7 @@ enum class LogicalKind : uint8_t {
+     atrac9,
+     player,
+     filter_chain,
++    effect,
+ };
+ 
+ struct Out {
+@@ -137,6 +139,8 @@ LogicalKind kind_of(const ModuleLogicalState *logical) {
+         return LogicalKind::player;
+     if (dynamic_cast<const FilterChainState *>(logical))
+         return LogicalKind::filter_chain;
++    if (dynamic_cast<const EffectState *>(logical))
++        return LogicalKind::effect;
+     return static_cast<LogicalKind>(0xFF);
+ }
+ 
+@@ -171,6 +175,12 @@ void put_logical(Out &out, const ModuleLogicalState *logical) {
+         out.put(chain.sample_rate);
+         break;
+     }
++    case LogicalKind::effect: {
++        const auto &effect = *static_cast<const EffectState *>(logical);
++        out.put_vector(effect.memory);
++        out.put_vector(effect.line);
++        break;
++    }
+     default:
+         break;
+     }
+@@ -180,7 +190,10 @@ bool get_logical(In &in, ModuleData &data) {
+     LogicalKind kind{};
+     if (!in.get(kind))
+         return false;
+-    if (kind != kind_of(data.logical_state.get()))
++    const LogicalKind expected = kind_of(data.logical_state.get());
++    if (kind == LogicalKind::none && expected == LogicalKind::effect)
++        return true;
++    if (kind != expected)
+         return false;
+     switch (kind) {
+     case LogicalKind::none:
+@@ -199,6 +212,10 @@ bool get_logical(In &in, ModuleData &data) {
+         auto &chain = *static_cast<FilterChainState *>(data.logical_state.get());
+         return in.get_vector(chain.params) && in.get(chain.coefficients) && in.get(chain.history) && in.get(chain.sample_rate);
+     }
++    case LogicalKind::effect: {
++        auto &effect = *static_cast<EffectState *>(data.logical_state.get());
++        return in.get_vector(effect.memory) && in.get_vector(effect.line);
++    }
+     default:
+         return false;
+     }
+@@ -236,6 +253,7 @@ bool get_voice(In &in, Voice &voice) {
+     if (!in.get(state) || !in.get(voice.is_pending) || !in.get(voice.is_paused) || !in.get(voice.is_keyed_off) || !in.get(voice.frame_count))
+         return false;
+     voice.state = static_cast<VoiceState>(state);
++    voice.is_releasing = voice.state == VOICE_STATE_FINALIZING;
+     for (auto &port : voice.patches) {
+         uint32_t count = 0;
+         if (!in.get(count) || count > 4096)

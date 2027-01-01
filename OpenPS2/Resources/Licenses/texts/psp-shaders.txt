@@ -1,0 +1,281 @@
+PSP shader pack (various authors)
+SPDX-License-Identifier: GPL-2.0-or-later AND GPL-3.0-or-later AND MIT AND LicenseRef-Public-Domain
+© Hyllian, guest(r), DeSmuME team, AMD and others
+https://github.com/hrydgard/ppsspp/tree/master/assets/shaders
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/4xhqglsl.fsh (notice at the top of the file) -----
+// 4xGLSL HqFilter shader, Modified to use in PPSSPP. Grabbed from:
+// http://forums.ngemu.com/showthread.php?t=76098
+
+// by guest(r) (guest.r@gmail.com)
+// License: GNU-GPL
+
+// Shader notes: looks better with sprite games
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/5xBR-lv2.fsh (notice at the top of the file) -----
+/*
+   Hyllian's xBR-lv2 Shader Accuracy (tweak by guest.r)
+
+   Copyright (C) 2011-2015 Hyllian - sergiogdb@gmail.com
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+   Incorporates some of the ideas from SABR shader. Thanks to Joshua Street.
+*/
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/5xBR.fsh (notice at the top of the file) -----
+/*
+   Hyllian's 5xBR v3.5a Shader
+   
+   Copyright (C) 2011 Hyllian/Jararaca - sergiogdb@gmail.com
+  
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License
+   as published by the Free Software Foundation; either version 2
+   of the License, or (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+   
+*/
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/5xBR.vsh (notice at the top of the file) -----
+/*
+   Hyllian's 5xBR v3.5a Shader
+   
+   Copyright (C) 2011 Hyllian/Jararaca - sergiogdb@gmail.com
+  
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License
+   as published by the Free Software Foundation; either version 2
+   of the License, or (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+   
+*/
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/aacolor.fsh (notice at the top of the file) -----
+// AA-Color shader, Modified to use in PPSSPP. Grabbed from:
+// http://forums.ngemu.com/showthread.php?t=76098
+
+// by guest(r) (guest.r@gmail.com)
+// license: GNU-GPL
+
+// Color variables
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/aacolor.vsh (notice at the top of the file) -----
+// by guest(r) - guest.r@gmail.com
+// license: GNU-GPL
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/cartoon.fsh (notice at the top of the file) -----
+// Modified to use in PPSSPP. Grabbed from:
+// http://forums.ngemu.com/showthread.php?t=76098
+
+// Advanced Cartoon shader I
+// by guest(r) (guest.r@gmail.com)
+// license: GNU-GPL
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/fsr_easu.fsh (notice at the top of the file) -----
+// MIT License
+//
+// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/fsr_rcas.fsh (notice at the top of the file) -----
+// MIT License
+//
+// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/psp_color.fsh (notice at the top of the file) -----
+/*
+	psp_color vertex shader
+	
+	Original code written by hunterk, modified by Pokefan531 and
+	released into the public domain
+	
+	'Ported' (i.e. copy/paste) to PPSSPP format by jdgleaver
+	
+	This program is free software; you can redistribute it and/or modify it
+	under the terms of the GNU General Public License as published by the Free
+	Software Foundation; either version 2 of the License, or (at your option)
+	any later version.
+	
+	Notes: This shader replicates the LCD dynamics of the PSP 1000 and PSP 2000
+*/
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_2xbrz.csh (notice at the top of the file) -----
+// 4xBRZ shader - Copyright (C) 2014-2016 DeSmuME team (GPL2+)
+// Hyllians xBR-vertex code and texel mapping
+// Copyright (C) 2011/2016 Hyllian - sergiogdb@gmail.com
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_4xbrz.csh (notice at the top of the file) -----
+// 4xBRZ shader - Copyright (C) 2014-2016 DeSmuME team (GPL2+)
+// Hyllians xBR-vertex code and texel mapping
+// Copyright (C) 2011/2016 Hyllian - sergiogdb@gmail.com
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_mmpx.csh (notice at the top of the file) -----
+/* =========================================================================
+ * MMPX
+ * by Morgan McGuire and Mara Gagiu
+ * https:/／casual-effects.com/research/McGuire2021PixelArt/
+ * License: MIT
+ * =========================================================================
+ * MMPX Enhanced
+ * =========================================================================
+ * An optimized refinement of the original MMPX shader that addresses key 
+ * visual artifacts while fully preserving the baseline's signature performance and efficiency.
+ *
+ * (C) 2025-2026 by crashGG.
+ * ========================================================================= */
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_mmpx_adv.csh (notice at the top of the file) -----
+/* =========================================================================
+ * MMPX
+ * by Morgan McGuire and Mara Gagiu
+ * https://casual-effects.com/research/McGuire2021PixelArt/
+ * License: MIT
+ * =========================================================================
+ * MMPX Advanced v3.2
+ * =========================================================================
+ * An optimized and heavily expanded derivative of the MMPX algorithm.
+ * 
+ * The baseline MMPX implementation relies on a minimalist rule-set, which 
+ * inherently suffers from topological conflicts at complex intersections, 
+ * manifesting as jarring structural artifacts, "bubbles," and "spurs." 
+ * 
+ * MMPX Advanced introduces comprehensive morphological analysis, utilizing a 
+ * vast array of high-precision conditional predicates to expand the 
+ * architectural logic by an order of magnitude. Through exhaustive conflict-
+ * scenario analysis and granular edge-case resolution, this refinement 
+ * completely eliminates morphological glitches. 
+ * 
+ * Furthermore, the integration of approximate pixel-matching logic effectively 
+ * addresses unmapped topological configurations overlooked by the baseline 
+ * specification, thereby delivering flawless detail reconstruction while 
+ * preserving the authentic pixel-art aesthetic.
+ * 
+ * Copyright (c) 2025-2026 by crashGG.
+ * ========================================================================= */
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_nnedi3_2x_single.csh (notice at the top of the file) -----
+// Derived from NNEDI3 prescaler shaders in bjin/mpv-prescalers.
+// Upstream repository is distributed under the LGPL-3.0 license.
+// Original NNEDI3 algorithm by tritical.
+// Adapted for PPSSPP single-pass texture scaling with shared memory (2x).
+// Uses flat shared memory with aliasing and half-float packing (uvec2) for ~6.5KB peak.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_nnedi3_4x_single.csh (notice at the top of the file) -----
+// Derived from NNEDI3 prescaler shaders in bjin/mpv-prescalers.
+// Upstream repository is distributed under the LGPL-3.0 license.
+// Original NNEDI3 algorithm by tritical.
+// Adapted for PPSSPP single-pass texture scaling with shared memory (4x).
+// Uses flat shared memory with aliasing and half-float packing (uvec2) for ~19KB peak.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_nnedi3_mp_nns16_pass1_buffer.csh (notice at the top of the file) -----
+// Derived from NNEDI3 prescaler shaders in bjin/mpv-prescalers.
+// Upstream repository is distributed under the LGPL-3.0 license.
+// Original NNEDI3 algorithm by tritical.
+// Adapted for PPSSPP.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_nnedi3_mp_nns16_pass1_image.csh (notice at the top of the file) -----
+// Derived from NNEDI3 prescaler shaders in bjin/mpv-prescalers.
+// Upstream repository is distributed under the LGPL-3.0 license.
+// Original NNEDI3 algorithm by tritical.
+// Adapted for PPSSPP.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/tex_nnedi3_mp_nns16_pass2.csh (notice at the top of the file) -----
+// Derived from NNEDI3 prescaler shaders in bjin/mpv-prescalers.
+// Upstream repository is distributed under the LGPL-3.0 license.
+// Original NNEDI3 algorithm by tritical.
+// Adapted for PPSSPP.
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/upscale_bicubic.fsh (notice at the top of the file) -----
+// Bicubic upscaling shader.
+// Implements Mitchell-Netravali class filters (aka BC-splines), see:
+// https://en.wikipedia.org/wiki/Mitchell%E2%80%93Netravali_filters .
+
+----- OpenPlayer/Vendor/ppsspp/assets/shaders/videoAA.fsh (notice at the top of the file) -----
+/*
+   AA shader 4.o / AA shader 4.o - filtro
+   
+   Copyright (C) 2014 guest(r) - guest.r@gmail.com
+
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License
+   as published by the Free Software Foundation; either version 2
+   of the License, or (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+
+*/

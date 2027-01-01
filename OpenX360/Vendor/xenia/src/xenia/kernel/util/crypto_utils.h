@@ -1,0 +1,32 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2024 Ben Vanik. All rights reserved.                             *
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
+ */
+
+#ifndef XENIA_KERNEL_UTIL_CRYPTO_UTILS_H_
+#define XENIA_KERNEL_UTIL_CRYPTO_UTILS_H_
+
+#include <cstdint>
+#include <filesystem>
+
+namespace xe {
+namespace kernel {
+namespace util {
+
+void SetInstallSeedPath(const std::filesystem::path& path);
+const uint8_t* GetInstallKey(uint32_t idx);
+
+const uint8_t* GetXeKey(uint32_t idx, bool devkit = false);
+
+void RC4(const uint8_t* key, uint32_t key_size_in, const uint8_t* data,
+         uint32_t data_size, uint8_t* out, uint32_t out_size);
+
+}  // namespace util
+}  // namespace kernel
+}  // namespace xe
+
+#endif  // XENIA_KERNEL_UTIL_CRYPTO_UTILS_H_

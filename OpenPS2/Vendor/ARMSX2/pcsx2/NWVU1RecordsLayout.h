@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#if defined(NW_NOJIT_VU1_RECORDS_LONG) && NW_NOJIT_VU1_RECORDS_LONG
+#define NW_VU1_PAIR_BITS 7
+#define NW_VU1_PAIR_MASK 127u
+#define NW_VU1_STALL_BIT 0x20000u
+#define NW_VU1_DELAY_BIT 0x10000u
+#define NW_VU1_FLOW_BITS 0x30000u
+#define NW_VU1_FLOW_BITS_LC 0x30000u
+#define NW_VU1_FLOW_BITS_RAW 0x30000
+#else
+#define NW_VU1_PAIR_BITS 5
+#define NW_VU1_PAIR_MASK 31u
+#define NW_VU1_STALL_BIT 0x8000u
+#define NW_VU1_DELAY_BIT 0x4000u
+#define NW_VU1_FLOW_BITS 0xC000u
+#define NW_VU1_FLOW_BITS_LC 0xc000u
+#define NW_VU1_FLOW_BITS_RAW 0xc000
+#endif

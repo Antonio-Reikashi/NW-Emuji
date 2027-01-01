@@ -1,0 +1,192 @@
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 4859b9df0a..fdbf174147 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -18,6 +18,7 @@
+ #include <optional>
+ #include <string>
+ #include <thread>
++#include <vector>
+ 
+ #include <fmt/format.h>
+ 
+@@ -29,7 +30,12 @@
+ #include "Common/WindowSystemInfo.h"
+ #include "Core/Boot/Boot.h"
+ #include "Core/BootManager.h"
++#include "Common/Crypto/SHA1.h"
++#include "DiscIO/Blob.h"
++#include "DiscIO/DiscUtils.h"
+ #include "DiscIO/Volume.h"
++#include "DiscIO/VolumeDisc.h"
++#include "DiscIO/WIABlob.h"
+ #include "DiscIO/VolumeWii.h"
+ #include "Core/PowerPC/NWSprintConfig.h"
+ #include "Core/Config/GraphicsSettings.h"
+@@ -429,6 +435,141 @@ int nwd_probe_ex(const char* path, nwd_disc_info_ex* info, uint32_t* banner_rgba
+   return r == 1 ? 1 : (r < 0 ? r : 1);
+ }
+ 
++}
++
++namespace
++{
++class NWDiscSizedBlob final : public DiscIO::BlobReader
++{
++public:
++  NWDiscSizedBlob(std::unique_ptr<DiscIO::BlobReader> inner, u64 size)
++      : m_inner(std::move(inner)), m_size(size)
++  {
++  }
++  DiscIO::BlobType GetBlobType() const override { return m_inner->GetBlobType(); }
++  std::unique_ptr<DiscIO::BlobReader> CopyReader() const override
++  {
++    return std::make_unique<NWDiscSizedBlob>(m_inner->CopyReader(), m_size);
++  }
++  u64 GetRawSize() const override { return m_inner->GetRawSize(); }
++  u64 GetDataSize() const override { return m_size; }
++  DiscIO::DataSizeType GetDataSizeType() const override { return DiscIO::DataSizeType::Accurate; }
++  u64 GetBlockSize() const override { return m_inner->GetBlockSize(); }
++  bool HasFastRandomAccessInBlock() const override { return m_inner->HasFastRandomAccessInBlock(); }
++  std::string GetCompressionMethod() const override { return m_inner->GetCompressionMethod(); }
++  std::optional<int> GetCompressionLevel() const override { return m_inner->GetCompressionLevel(); }
++  bool Read(u64 offset, u64 size, u8* out) override
++  {
++    if (offset + size > m_size)
++      return false;
++    const u64 inner_size = m_inner->GetDataSize();
++    const u64 readable = offset < inner_size ? std::min(size, inner_size - offset) : 0;
++    if (readable && !m_inner->Read(offset, readable, out))
++      return false;
++    std::fill_n(out + readable, size - readable, u8(0));
++    return true;
++  }
++
++private:
++  std::unique_ptr<DiscIO::BlobReader> m_inner;
++  u64 m_size;
++};
++
++std::unique_ptr<DiscIO::BlobReader> NWConvertibleBlob(const char* path)
++{
++  std::unique_ptr<DiscIO::BlobReader> blob = DiscIO::CreateBlobReader(path);
++  if (!blob || blob->GetBlobType() == DiscIO::BlobType::RVZ)
++    return nullptr;
++  if (blob->GetDataSizeType() == DiscIO::DataSizeType::Accurate)
++    return blob;
++  std::unique_ptr<DiscIO::VolumeDisc> volume = DiscIO::CreateDisc(path);
++  if (!volume || volume->GetVolumeType() != DiscIO::Platform::GameCubeDisc ||
++      blob->GetDataSize() < DiscIO::MINI_DVD_SIZE / 2)
++    return nullptr;
++  return std::make_unique<NWDiscSizedBlob>(std::move(blob), DiscIO::MINI_DVD_SIZE);
++}
++}
++
++extern "C" {
++
++int nwd_can_convert_rvz(const char* path)
++{
++  if (!path)
++    return 0;
++  if (!NWConvertibleBlob(path))
++    return 0;
++  std::unique_ptr<DiscIO::VolumeDisc> volume = DiscIO::CreateDisc(path);
++  if (!volume)
++    return 0;
++#ifdef NW_DECRYPTED_ONLY
++  if (volume->GetVolumeType() == DiscIO::Platform::WiiDisc)
++    return 0;
++#endif
++  return 1;
++}
++
++int nwd_convert_rvz(const char* src, const char* dst, int level, uint32_t chunk_size,
++                    nwd_progress_fn progress, void* user)
++{
++  if (!src || !dst || !nwd_can_convert_rvz(src))
++    return NWD_CONVERT_UNSUPPORTED;
++  if (level <= 0)
++    level = 5;
++  if (chunk_size == 0)
++    chunk_size = 128 * 1024;
++  if (chunk_size < 32 * 1024 || chunk_size > 2 * 1024 * 1024 || (chunk_size & (chunk_size - 1)))
++    return NWD_CONVERT_UNSUPPORTED;
++  std::unique_ptr<DiscIO::BlobReader> blob = NWConvertibleBlob(src);
++  if (!blob)
++    return NWD_CONVERT_READ_FAILED;
++  bool canceled = false;
++  const auto callback = [&](const std::string&, float fraction) {
++    if (progress && !progress(user, fraction))
++      canceled = true;
++    return !canceled;
++  };
++  const bool ok = DiscIO::ConvertToWIAOrRVZ(blob.get(), src, dst, true,
++                                            DiscIO::WIARVZCompressionType::Zstd, level,
++                                            static_cast<int>(chunk_size), callback);
++  if (ok)
++    return NWD_CONVERT_OK;
++  std::error_code ec;
++  std::filesystem::remove(dst, ec);
++  if (canceled)
++    return NWD_CONVERT_CANCELED;
++  return NWD_CONVERT_WRITE_FAILED;
++}
++
++int nwd_hash_disc(const char* path, uint64_t length, uint8_t sha1[20], uint64_t* hashed,
++                  nwd_progress_fn progress, void* user)
++{
++  if (!path || !sha1)
++    return NWD_CONVERT_UNSUPPORTED;
++  std::unique_ptr<DiscIO::BlobReader> blob = DiscIO::CreateBlobReader(path);
++  if (!blob)
++    return NWD_CONVERT_UNSUPPORTED;
++  if (length == 0 && blob->GetDataSizeType() != DiscIO::DataSizeType::Accurate)
++    return NWD_CONVERT_UNSUPPORTED;
++  const u64 size = length ? length : blob->GetDataSize();
++  if (hashed)
++    *hashed = size;
++  auto context = Common::SHA1::CreateContext();
++  std::vector<u8> buffer(2 * 1024 * 1024);
++  for (u64 offset = 0; offset < size;)
++  {
++    const u64 n = std::min<u64>(buffer.size(), size - offset);
++    if (!blob->Read(offset, n, buffer.data()))
++      return NWD_CONVERT_READ_FAILED;
++    context->Update(buffer.data(), static_cast<size_t>(n));
++    offset += n;
++    if (progress && !progress(user, static_cast<float>(offset) / static_cast<float>(size)))
++      return NWD_CONVERT_CANCELED;
++  }
++  const auto digest = context->Finish();
++  std::memcpy(sha1, digest.data(), 20);
++  return NWD_CONVERT_OK;
++}
++
+ void nwd_set_wiimote(int player, const nwd_wiimote_state* state)
+ {
+   if (player < 0 || player > 3 || !s_initialized)
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index 116947679c..0221cf72b5 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -221,6 +221,20 @@ typedef struct nwd_wiimote_state
+ NWD_API void nwd_set_wiimote(int player, const nwd_wiimote_state* state);
+ NWD_API void nwd_get_stats(nwd_stats* stats);
+ 
++typedef int (*nwd_progress_fn)(void* user, float fraction);
++
++#define NWD_CONVERT_OK 0
++#define NWD_CONVERT_UNSUPPORTED (-1)
++#define NWD_CONVERT_CANCELED (-3)
++#define NWD_CONVERT_READ_FAILED (-4)
++#define NWD_CONVERT_WRITE_FAILED (-5)
++
++NWD_API int nwd_can_convert_rvz(const char* path);
++NWD_API int nwd_convert_rvz(const char* src, const char* dst, int level, uint32_t chunk_size,
++                            nwd_progress_fn progress, void* user);
++NWD_API int nwd_hash_disc(const char* path, uint64_t length, uint8_t sha1[20], uint64_t* hashed,
++                          nwd_progress_fn progress, void* user);
++
+ #ifdef __cplusplus
+ }
+ #endif

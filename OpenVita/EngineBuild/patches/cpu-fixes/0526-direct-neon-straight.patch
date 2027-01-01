@@ -1,0 +1,173 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 7270ceb2fa..9422ecbe35 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -97,6 +97,9 @@
+ #endif
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
++#ifndef OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++#define OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT OPENVITA_CPU_OPT_DIRECT_ARM
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_NEON25
+ #define OPENVITA_CPU_OPT_DIRECT_NEON25 0
+ #endif
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index cb94fd329d..1c462f0578 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -777,7 +777,16 @@
+ #else
+ #define D_VLOOP_LD_WORDS(va_,m_) for(unsigned k=0;k<(m_);k++){DE[dop->d+k]=uint32_t(D_LOAD(uint32_t,4,va_));va_+=4;}
+ #endif
+-#if OPENVITA_CPU_OPT_DIRECT_RUNS
++#if OPENVITA_CPU_OPT_DIRECT_RUNS && OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++#define D_VLOOP_LD(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
++        if(m_==1)DE[dop->d]=uint32_t(D_LOAD(uint32_t,4,va)); \
++        else if(D_VSPAN(va,4u*m_))d_load_run(drc_base+va,&DE[dop->d],m_); \
++        else D_VLOOP_LD_WORDS(va,m_)}
++#define D_VLOOP_ST(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
++        if(m_==1)D_STORE(uint32_t,4,va,DE[dop->d]); \
++        else if(D_VSPAN(va,4u*m_)&&!store_may_hit_code_aligned(va,4u*m_))d_store_run(drc_base,va,&DE[dop->d],m_); \
++        else for(unsigned k=0;k<m_;k++){D_STORE(uint32_t,4,va,DE[dop->d+k]);va+=4;}}
++#elif OPENVITA_CPU_OPT_DIRECT_RUNS
+ #define D_VLOOP_LD(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
+         if(m_>1&&D_VSPAN(va,4u*m_))d_load_run(drc_base+va,&DE[dop->d],m_); \
+         else D_VLOOP_LD_WORDS(va,m_)}
+@@ -1081,15 +1090,32 @@
+         uint32x4_t p_;vok_=d_vsfp32(2,D_VL(dop->n),D_VS(dop->m),p_)&&d_vsfp32(1,D_VL(dop->d),p_,vo_))
+ #if OPENVITA_CPU_OPT_DIRECT_NEON25
+ #define D_F25OK(v_) ((((v_)&0x7f800000u)!=0x7f800000u||((v_)&0x7fffffu)==0)&&(((v_)&0x7f800000u)!=0||((v_)&0x7fffffu)==0))
+-#define D_FCMP25(OP,NB,TEST,NZCV) L_D_##OP:{const unsigned lanes=dop->x;uint32_t out[4],va[4],vb[4];bool fast=true; \
++#if OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++#define D_F25BAD4(v_) vandq_u32(vtstq_u32(v_,vdupq_n_u32(0x7fffffu)),vorrq_u32(vceqq_u32(vandq_u32(v_,vdupq_n_u32(0x7f800000u)),vdupq_n_u32(0x7f800000u)), \
++        vceqzq_u32(vandq_u32(v_,vdupq_n_u32(0x7f800000u)))))
++#define D_FCMP25V(NB,VTEST) { \
++        const uint32x4_t a4_=dop->x==4?vld1q_u32(&DE[(NB)?dop->n:dop->m]):vcombine_u32(vld1_u32(&DE[(NB)?dop->n:dop->m]),vdup_n_u32(0)); \
++        const uint32x4_t b4_=(NB)?(dop->x==4?vld1q_u32(&DE[dop->m]):vcombine_u32(vld1_u32(&DE[dop->m]),vdup_n_u32(0))):vdupq_n_u32(0); \
++        if(vmaxvq_u32(vorrq_u32(D_F25BAD4(a4_),D_F25BAD4(b4_)))==0){ \
++            const float32x4_t a_=vreinterpretq_f32_u32(a4_),b_=vreinterpretq_f32_u32(b4_);const uint32x4_t r_=(VTEST); \
++            if(dop->x==4)vst1q_u32(&DE[dop->d],r_);else vst1_u32(&DE[dop->d],vget_low_u32(r_));DN();}}
++#else
++#define D_FCMP25V(NB,VTEST)
++#endif
++#define D_FCMP25(OP,NB,TEST,NZCV,VTEST) L_D_##OP:{if(dop->x==4||dop->x==2)D_FCMP25V(NB,VTEST) \
++        const unsigned lanes=dop->x;uint32_t out[4],va[4],vb[4];bool fast=true; \
+         for(unsigned j=0;j<lanes;j++){va[j]=(NB)?DE[dop->n+j]:DE[dop->m+j];vb[j]=(NB)?DE[dop->m+j]:0u;fast=fast&&D_F25OK(va[j])&&D_F25OK(vb[j]);} \
+         if(fast){for(unsigned j=0;j<lanes;j++){const float a_=std::bit_cast<float>(va[j]),b_=std::bit_cast<float>(vb[j]);out[j]=(TEST)?~0u:0u;}} \
+         else{D_NCTL;for(unsigned j=0;j<lanes;j++){const auto r_=arm_fp(32,FPArithmetic::compare,va[j],vb[j],ctl);out[j]=(NZCV)?~0u:0u;state.fpscr|=r_.exceptions;}} \
+         for(unsigned j=0;j<lanes;j++)DE[dop->d+j]=out[j];DN();}
+-    D_FCMP25(VCEQZF,0,a_==b_,r_.nzcv==0x60000000u)
+-    D_FCMP25(VCEQF,1,a_==b_,r_.nzcv==0x60000000u)
+-    D_FCMP25(VCGTF,1,a_>b_,r_.nzcv==0x20000000u)
++    D_FCMP25(VCEQZF,0,a_==b_,r_.nzcv==0x60000000u,vceqq_f32(a_,b_))
++    D_FCMP25(VCEQF,1,a_==b_,r_.nzcv==0x60000000u,vceqq_f32(a_,b_))
++    D_FCMP25(VCGTF,1,a_>b_,r_.nzcv==0x20000000u,vcgtq_f32(a_,b_))
+ #undef D_FCMP25
++#undef D_FCMP25V
++#ifdef D_F25BAD4
++#undef D_F25BAD4
++#endif
+ #undef D_F25OK
+     L_D_NFP_PADD:{
+         D_NCTL;const uint32_t pa[2]={DE[dop->n],DE[dop->m]},pb[2]={DE[dop->n+1],DE[dop->m+1]};uint32_t out[2];
+@@ -1139,10 +1165,21 @@
+ #undef D_NF
+ #undef D_NCTL
+ #undef D_NHOST
++#if OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++#define D_NBIT(OP,expr) L_D_##OP:{ \
++        if(dop->x==2){uint64_t n_,m_,d_,n1,m1,d1;std::memcpy(&n_,&DE[dop->n],8);std::memcpy(&m_,&DE[dop->m],8);std::memcpy(&d_,&DE[dop->d],8); \
++            std::memcpy(&n1,&DE[dop->n+2],8);std::memcpy(&m1,&DE[dop->m+2],8);std::memcpy(&d1,&DE[dop->d+2],8);(void)d_;(void)n_;(void)d1;(void)n1; \
++            const uint64_t o0=(expr);{const uint64_t n_=n1,m_=m1,d_=d1;(void)d_;(void)n_;const uint64_t o1=(expr); \
++            std::memcpy(&DE[dop->d],&o0,8);std::memcpy(&DE[dop->d+2],&o1,8);}} \
++        else{uint64_t n_,m_,d_;std::memcpy(&n_,&DE[dop->n],8);std::memcpy(&m_,&DE[dop->m],8);std::memcpy(&d_,&DE[dop->d],8);(void)d_;(void)n_; \
++            const uint64_t o0=(expr);std::memcpy(&DE[dop->d],&o0,8);} \
++        DN();}
++#else
+ #define D_NBIT(OP,expr) L_D_##OP:{uint64_t out[2]; \
+         for(unsigned j=0;j<dop->x;j++){uint64_t n_,m_,d_;std::memcpy(&n_,&DE[dop->n+2*j],8);std::memcpy(&m_,&DE[dop->m+2*j],8); \
+             std::memcpy(&d_,&DE[dop->d+2*j],8);(void)d_;(void)n_;out[j]=(expr);} \
+         for(unsigned j=0;j<dop->x;j++)std::memcpy(&DE[dop->d+2*j],&out[j],8);DN();}
++#endif
+     D_NBIT(VAND,n_&m_) D_NBIT(VORR,n_|m_) D_NBIT(VEOR,n_^m_) D_NBIT(VBIC,n_&~m_) D_NBIT(VORN,n_|~m_)
+     D_NBIT(VBSL,(n_&d_)|(m_&~d_)) D_NBIT(VBIT,(n_&m_)|(d_&~m_)) D_NBIT(VBIF,(d_&m_)|(n_&~m_))
+ #undef D_NBIT
+@@ -1150,7 +1187,13 @@
+ #define D_SETQ(i,v) do{const uint64_t q_=(v);std::memcpy(&DE[i],&q_,8);}while(0)
+     L_D_VCONST:{
+         const uint64_t k=input->direct_consts[dop->imm];
++#if OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++        if(dop->x==0){D_SETQ(dop->d,k);if(dop->m==2)D_SETQ(dop->d+2,k);}
++        else if(dop->x==1){D_SETQ(dop->d,D_Q(dop->d)|k);if(dop->m==2)D_SETQ(dop->d+2,D_Q(dop->d+2)|k);}
++        else{D_SETQ(dop->d,D_Q(dop->d)&k);if(dop->m==2)D_SETQ(dop->d+2,D_Q(dop->d+2)&k);}
++#else
+         for(unsigned j=0;j<dop->m;j++){const uint64_t v=dop->x==0?k:dop->x==1?(D_Q(dop->d+2*j)|k):(D_Q(dop->d+2*j)&k);D_SETQ(dop->d+2*j,v);}
++#endif
+         DN();
+     }
+     L_D_VDUPS:{
+@@ -1161,16 +1204,43 @@
+         DN();
+     }
+     L_D_VEXT:{
++#if OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++        if(dop->x==8){
++            const unsigned __int128 c=(unsigned __int128)D_Q(dop->n)|((unsigned __int128)D_Q(dop->m)<<64);
++            D_SETQ(dop->d,uint64_t(c>>(8u*dop->imm)));
++        } else {
++            const unsigned __int128 lo=(unsigned __int128)D_Q(dop->n)|((unsigned __int128)D_Q(dop->n+2)<<64);
++            const unsigned __int128 hi=(unsigned __int128)D_Q(dop->m)|((unsigned __int128)D_Q(dop->m+2)<<64);
++            const unsigned sh=8u*dop->imm;
++            const unsigned __int128 r=sh?((lo>>sh)|(hi<<(128u-sh))):lo;
++            D_SETQ(dop->d,uint64_t(r));D_SETQ(dop->d+2,uint64_t(r>>64));
++        }
++        DN();
++#else
+         uint8_t cat[32];const unsigned w=dop->x;
+         std::memcpy(cat,&DE[dop->n],w);std::memcpy(cat+w,&DE[dop->m],w);
+         std::memcpy(&DE[dop->d],cat+dop->imm,w);DN();
++#endif
+     }
+ #define D_LANES(BODY) { \
+         const unsigned es=dop->x;const uint64_t ones=es==64?~0ull:((1ull<<es)-1);const unsigned s=dop->imm; \
+         for(unsigned j=0;j<dop->n;j++){uint64_t dv=D_Q(dop->d+2*j);const uint64_t mv=D_Q(dop->m+2*j);uint64_t r=0; \
+             for(unsigned l=0;l<64;l+=es){const uint64_t a=(mv>>l)&ones,d0=(dv>>l)&ones;BODY;r|=(lane&ones)<<l;}D_SETQ(dop->d+2*j,r);} }
++#if OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++#define D_SHIFT_INSERT(LEFT) { \
++        const unsigned es=dop->x,s=dop->imm; \
++        if(s<es){const uint64_t ones=es==64?~0ull:((1ull<<es)-1); \
++            const uint64_t rep=es==8?0x0101010101010101ull:es==16?0x0001000100010001ull:es==32?0x0000000100000001ull:1ull; \
++            const uint64_t mk=((LEFT)?((ones<<s)&ones):(ones>>s))*rep; \
++            for(unsigned j=0;j<2;j++){if(j==dop->n)break;const uint64_t dv=D_Q(dop->d+2*j),mv=D_Q(dop->m+2*j); \
++                D_SETQ(dop->d+2*j,(dv&~mk)|(((LEFT)?(mv<<s):(mv>>s))&mk));}} }
++    L_D_VSRI:D_SHIFT_INSERT(false) DN();
++    L_D_VSLI:D_SHIFT_INSERT(true) DN();
++#undef D_SHIFT_INSERT
++#else
+     L_D_VSRI:D_LANES(const uint64_t sh=s>=es?0:a>>s;const uint64_t mask=s>=es?0:ones>>s;const uint64_t lane=(d0&~mask)|sh;) DN();
+     L_D_VSLI:D_LANES(const uint64_t sh=s>=es?0:(a<<s)&ones;const uint64_t mask=s>=es?0:(ones<<s)&ones;const uint64_t lane=(d0&~mask)|sh;) DN();
++#endif
+ #undef D_LANES
+     L_D_VTRN:{
+         const unsigned es=dop->x;const uint64_t ones=es==64?~0ull:((1ull<<es)-1);
+@@ -1219,6 +1289,19 @@
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+     L_D_VCMPZF:{
++#if OPENVITA_CPU_OPT_DIRECT_NEON_STRAIGHT
++        if(dop->x==4||dop->x==2) {
++            const uint32x4_t v4=dop->x==4?vld1q_u32(&DE[dop->m]):vcombine_u32(vld1_u32(&DE[dop->m]),vdup_n_u32(0));
++            const uint32x4_t e4=vandq_u32(v4,vdupq_n_u32(0x7f800000u));
++            const uint32x4_t bad=vorrq_u32(vceqq_u32(e4,vdupq_n_u32(0x7f800000u)),vandq_u32(vceqzq_u32(e4),vtstq_u32(v4,vdupq_n_u32(0x7fffffu))));
++            if(vmaxvq_u32(bad)==0) {
++                const float32x4_t f=vreinterpretq_f32_u32(v4);
++                const uint32x4_t r=dop->imm==0?vcgtzq_f32(f):dop->imm==1?vcgezq_f32(f):dop->imm==2?vclezq_f32(f):vcltzq_f32(f);
++                if(dop->x==4)vst1q_u32(&DE[dop->d],r);else vst1_u32(&DE[dop->d],vget_low_u32(r));
++                DN();
++            }
++        }
++#endif
+         const unsigned lanes=dop->x,k=dop->imm;uint32_t out[4],va[4];bool fast=true;
+         for(unsigned j=0;j<lanes;j++){va[j]=DE[dop->m+j];const uint32_t e_=va[j]&0x7f800000u;
+             fast=fast&&e_!=0x7f800000u&&(e_!=0||(va[j]&0x7fffffu)==0);}

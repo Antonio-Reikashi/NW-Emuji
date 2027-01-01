@@ -1,0 +1,357 @@
+diff --git a/vita3k/modules/ScePgf/ScePgf.cpp b/vita3k/modules/ScePgf/ScePgf.cpp
+index f61c7632b3..43d75e0d36 100644
+--- a/vita3k/modules/ScePgf/ScePgf.cpp
++++ b/vita3k/modules/ScePgf/ScePgf.cpp
+@@ -162,6 +162,17 @@ struct SceFontCharInfo {
+     short shadowId;
+ };
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++struct SceFontNewLibParams32 {
++    uint32_t userData, numFonts, cache;
++    uint32_t allocFunc, freeFunc, openFunc, closeFunc, readFunc, seekFunc, errorFunc, ioFinishFunc;
++};
++static_assert(sizeof(SceFontNewLibParams32) == 0x2c);
++static_assert(sizeof(SceFontInfo) == 0x108 && sizeof(SceFontCharInfo) == 0x3c);
++static_assert(sizeof(SceFontGlyphImage) == 0x18 && sizeof(SceFontImageRect) == 4);
++static_assert(offsetof(SceFontInfo, maxGlyphWidthF) == 40 && offsetof(SceFontInfo, maxGlyphWidth) == 80);
++#include "pgf_service.inc"
++#else
+ EXPORT(int, sceFontClose, SceFontHandle fontHandle) {
+     return UNIMPLEMENTED();
+ }
+@@ -253,3 +264,4 @@ EXPORT(int, sceFontSetAltCharacterCode, SceFontLibHandle libHandle, unsigned int
+ EXPORT(int, sceFontSetResolution, SceFontLibHandle libHandle, float hRes, float vRes) {
+     return UNIMPLEMENTED();
+ }
++#endif
+diff --git a/vita3k/modules/ScePgf/pgf_service.inc b/vita3k/modules/ScePgf/pgf_service.inc
+new file mode 100644
+index 0000000000..58017e6b3c
+--- /dev/null
++++ b/vita3k/modules/ScePgf/pgf_service.inc
+@@ -0,0 +1,312 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++// Portions Copyright (C) 2012- PPSSPP Project
++#include "pgf_bitmap.h"
++
++#include <emuenv/state.h>
++#include <kernel/state.h>
++#include <mem/functions.h>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <mutex>
++
++namespace {
++enum PgfError : uint32_t {
++    PgfOK = 0, PgfNoMemory = 0x80460001, PgfInvalidLib = 0x80460002,
++    PgfInvalidArg = 0x80460003, PgfFileOpen = 0x80460005,
++    PgfTooMany = 0x80460009, PgfInvalidData = 0x8046000a,
++};
++
++struct PgfLibrary {
++    uint32_t max_fonts;
++    uint32_t open = 0;
++    uint32_t alternate = '_';
++    float horizontal_dpi = 72.0f, vertical_dpi = 72.0f;
++};
++struct PgfFont {
++    Address owner;
++    pgf::Face face;
++};
++struct PgfState {
++    std::mutex mutex;
++    std::map<Address, PgfLibrary> libraries;
++    std::map<Address, PgfFont> fonts;
++};
++using ErrorOut = Ptr<uint32_t>;
++
++template<class T>
++bool pgf_valid(const MemState &mem, Ptr<T> ptr) {
++    return ptr && ptr.address() % alignof(T) == 0 && is_valid_addr_len(mem, ptr.address(), sizeof(T));
++}
++bool pgf_error_ok(const MemState &mem, ErrorOut err) {
++    return !err || pgf_valid(mem, err);
++}
++void pgf_status(MemState &mem, ErrorOut out, PgfError err) {
++    if (out)
++        *out.get(mem) = err;
++}
++
++PgfError pgf_lookup(const PgfState &state, Address handle, uint32_t code, pgf::Glyph &out, bool pixels) {
++    auto f = state.fonts.find(handle);
++    if (f == state.fonts.end())
++        return PgfInvalidArg;
++    const auto &face = f->second.face;
++    auto alt = state.libraries.at(f->second.owner).alternate;
++    if (face.glyph(code, out, pixels))
++        return PgfOK;
++    if (pixels && face.glyph(code, out, false))
++        return PgfInvalidData;
++    if (code >= face.metrics().first_code && code != alt) {
++        if (face.glyph(alt, out, pixels))
++            return PgfOK;
++        if (pixels && face.glyph(alt, out, false))
++            return PgfInvalidData;
++    }
++    out = {};
++    return PgfOK;
++}
++
++int pgf_draw(EmuEnvState &env, Address id, uint32_t code, Ptr<const SceFontGlyphImage> image,
++    int clip_x, int clip_y, int clip_w, int clip_h) {
++    if (!pgf_valid(env.mem, image))
++        return int(PgfInvalidArg);
++    const auto dest = *image.get(env.mem);
++    if (dest.pixelFormat > 4)
++        return int(PgfInvalidArg);
++    const int bpp = dest.pixelFormat == 2 ? 1 : dest.pixelFormat == 3 ? 3 : 4;
++    const unsigned row = dest.pixelFormat < 2 ? (dest.bufWidth + 1U) / 2 : dest.bufWidth * bpp;
++    const uint32_t extent = dest.bufHeight ? (uint32_t(dest.bufHeight) - 1) * dest.bytesPerLine + row : 0;
++    if (row > dest.bytesPerLine || (extent && (!dest.bufferPtr || !is_valid_addr_len(env.mem, dest.bufferPtr, extent))))
++        return int(PgfInvalidArg);
++    pgf::Glyph glyph{};
++    auto &state = *env.kernel.obj_store.get<PgfState>();
++    {
++        const std::lock_guard lock(state.mutex);
++        auto err = pgf_lookup(state, id, code, glyph, true);
++        if (err)
++            return int(err);
++    }
++    if (glyph.width <= 0 || glyph.height <= 0 || !extent || clip_w <= 0 || clip_h <= 0)
++        return 0;
++    if (glyph.coverage.size() != size_t(glyph.width) * glyph.height)
++        return int(PgfInvalidData);
++    const int x0 = dest.xPos64 >> 6, y0 = dest.yPos64 >> 6;
++    const int fraction = int(uint32_t(dest.xPos64) & 63U);
++    const int begin_x = std::max({0, x0, clip_x}), begin_y = std::max({0, y0, clip_y});
++    const int64_t end_x = std::min({int64_t(dest.bufWidth), int64_t(x0) + glyph.width + (fraction != 0), int64_t(clip_x) + clip_w});
++    const int64_t end_y = std::min({int64_t(dest.bufHeight), int64_t(y0) + glyph.height, int64_t(clip_y) + clip_h});
++    auto *dst = Ptr<uint8_t>(dest.bufferPtr).get(env.mem);
++    const int scale = dest.pixelFormat < 2 ? 1 : 17;
++    for (int y = begin_y; y < end_y; ++y) {
++        const auto *src = glyph.coverage.data() + size_t(y - y0) * glyph.width;
++        auto *line = dst + size_t(y) * dest.bytesPerLine;
++        for (int x = begin_x; x < end_x; ++x) {
++            const int col = x - x0;
++            const int current = col < glyph.width ? src[col] * scale : 0;
++            const int previous = col > 0 ? src[col - 1] * scale : 0;
++            const int value = (previous * fraction) / 64 + (current * (64 - fraction) + 63) / 64;
++            if (dest.pixelFormat < 2) {
++                auto &byte = line[x / 2];
++                int shift = ((x & 1) ^ int(dest.pixelFormat)) * 4;
++                int value4 = std::min(15, int((byte >> shift) & 15) + value);
++                byte = uint8_t((byte & ~(15 << shift)) | (value4 << shift));
++            } else {
++                for (int c = 0; c < bpp; ++c) {
++                    auto &byte = line[x * bpp + c];
++                    byte = uint8_t(std::min(255, int(byte) + value));
++                }
++            }
++        }
++    }
++    return 0;
++}
++}
++
++LIBRARY_INIT(ScePgf) {
++    emuenv.kernel.obj_store.create<PgfState>();
++}
++
++EXPORT(Address, sceFontNewLib, Ptr<const SceFontNewLibParams32> init, ErrorOut error) {
++    if (!pgf_error_ok(emuenv.mem, error)) return 0;
++    if (!pgf_valid(emuenv.mem, init) || !init.get(emuenv.mem)->numFonts) {
++        pgf_status(emuenv.mem, error, PgfInvalidArg);
++        return 0;
++    }
++    const auto limit = init.get(emuenv.mem)->numFonts;
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    const Address id = alloc(emuenv.mem, sizeof(uint32_t), "ScePgfLib");
++    if (id) s.libraries.emplace(id, PgfLibrary{limit});
++    pgf_status(emuenv.mem, error, id ? PgfOK : PgfNoMemory);
++    return id;
++}
++
++EXPORT(Address, sceFontOpenUserMemory, Address lib, Ptr<const uint8_t> data, SceSize size, ErrorOut error) {
++    if (!pgf_error_ok(emuenv.mem, error)) return 0;
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    auto owner = s.libraries.find(lib);
++    PgfError status = PgfOK;
++    Address id = 0;
++    if (owner == s.libraries.end()) status = PgfInvalidLib;
++    else if (!data || !size || !is_valid_addr_len(emuenv.mem, data.address(), size)) status = PgfInvalidArg;
++    else if (size > 64U * 1024U * 1024U) status = PgfInvalidData;
++    else if (owner->second.open >= owner->second.max_fonts) status = PgfTooMany;
++    else {
++        const auto *first = data.get(emuenv.mem);
++        pgf::Face face;
++        if (!face.open(std::vector<uint8_t>(first, first + size))) status = PgfInvalidData;
++        else if (!(id = alloc(emuenv.mem, sizeof(uint32_t), "ScePgfFont"))) status = PgfNoMemory;
++        else {
++            s.fonts.emplace(id, PgfFont{lib, std::move(face)});
++            ++owner->second.open;
++        }
++    }
++    pgf_status(emuenv.mem, error, status);
++    return id;
++}
++EXPORT(int, sceFontClose, Address font) {
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    auto it = s.fonts.find(font);
++    if (it == s.fonts.end()) return int(PgfInvalidArg);
++    --s.libraries.at(it->second.owner).open;
++    s.fonts.erase(it);
++    free(emuenv.mem, font);
++    return 0;
++}
++EXPORT(int, sceFontDoneLib, Address lib) {
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    if (!s.libraries.erase(lib)) return int(PgfInvalidLib);
++    for (auto it = s.fonts.begin(); it != s.fonts.end();) {
++        if (it->second.owner != lib) { ++it; continue; }
++        free(emuenv.mem, it->first);
++        it = s.fonts.erase(it);
++    }
++    free(emuenv.mem, lib);
++    return 0;
++}
++EXPORT(int, sceFontSetAltCharacterCode, Address lib, uint32_t code) {
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    auto it = s.libraries.find(lib);
++    if (it == s.libraries.end()) return int(PgfInvalidLib);
++    it->second.alternate = code;
++    return 0;
++}
++EXPORT(int, sceFontGetCharInfo, Address font, uint32_t code, Ptr<SceFontCharInfo> result) {
++    if (!pgf_valid(emuenv.mem, result)) return int(PgfInvalidArg);
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    pgf::Glyph glyph{};
++    auto err = pgf_lookup(s, font, code, glyph, false);
++    if (err) return int(err);
++    const auto desc = int32_t(uint32_t(glyph.bearing_y[0]) - uint32_t(glyph.dimension[1]));
++    *result.get(emuenv.mem) = {
++        uint32_t(glyph.width), uint32_t(glyph.height), uint32_t(glyph.left), uint32_t(glyph.top),
++        uint32_t(glyph.dimension[0]), uint32_t(glyph.dimension[1]), glyph.bearing_y[0], desc,
++        glyph.bearing_x[0], glyph.bearing_y[0], glyph.bearing_x[1], glyph.bearing_y[1],
++        glyph.advance[0], glyph.advance[1], int16_t(glyph.shadow_flags), int16_t(glyph.shadow_id)
++    };
++    return 0;
++}
++EXPORT(int, sceFontGetCharImageRect, Address font, uint32_t code, Ptr<SceFontImageRect> result) {
++    if (!pgf_valid(emuenv.mem, result)) return int(PgfInvalidArg);
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    pgf::Glyph glyph{};
++    auto err = pgf_lookup(s, font, code, glyph, false);
++    if (err) return int(err);
++    *result.get(emuenv.mem) = {uint16_t(glyph.width), uint16_t(glyph.height)};
++    return 0;
++}
++EXPORT(int, sceFontGetFontInfo, Address font, Ptr<SceFontInfo> result) {
++    if (!pgf_valid(emuenv.mem, result)) return int(PgfInvalidArg);
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    auto it = s.fonts.find(font);
++    if (it == s.fonts.end()) return int(PgfInvalidArg);
++    const auto m = it->second.face.metrics();
++    SceFontInfo info{};
++    const int32_t values[] = {m.width, m.height, m.ascender, m.descender, m.left_x, m.base_y, m.center_x, m.top_y, m.advance_x, m.advance_y};
++    float decimal[10];
++    for (int i = 0; i < 10; ++i) decimal[i] = float(values[i]) / 64.0f;
++    std::memcpy(&info.maxGlyphWidthI, values, sizeof(values));
++    std::memcpy(&info.maxGlyphWidthF, decimal, sizeof(decimal));
++    info.maxGlyphWidth = m.max_width;
++    info.maxGlyphHeight = m.max_height;
++    info.charMapLength = m.char_count;
++    info.shadowMapLength = m.shadow_count;
++    info.BPP = m.bpp;
++    *result.get(emuenv.mem) = info;
++    return 0;
++}
++EXPORT(int, sceFontGetCharGlyphImage, Address font, uint32_t code, Ptr<const SceFontGlyphImage> image) {
++    return pgf_draw(emuenv, font, code, image, 0, 0, UINT16_MAX, UINT16_MAX);
++}
++EXPORT(int, sceFontGetCharGlyphImage_Clip, Address font, uint32_t code, Ptr<const SceFontGlyphImage> image, int x, int y, int w, int h) {
++    return pgf_draw(emuenv, font, code, image, x, y, w, h);
++}
++EXPORT(int, sceFontFlush, Address font) {
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    return s.fonts.contains(font) ? 0 : int(PgfInvalidArg);
++}
++EXPORT(int, sceFontSetResolution, Address lib, float horizontal, float vertical) {
++    auto &s = *emuenv.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    auto it = s.libraries.find(lib);
++    if (it == s.libraries.end()) return int(PgfInvalidLib);
++    if (!std::isfinite(horizontal) || !std::isfinite(vertical) || horizontal <= 0 || vertical <= 0) return int(PgfInvalidArg);
++    it->second.horizontal_dpi = horizontal;
++    it->second.vertical_dpi = vertical;
++    return 0;
++}
++static float pgf_convert(EmuEnvState &env, Address lib, float value, ErrorOut error, bool horizontal, bool to_points) {
++    if (!pgf_error_ok(env.mem, error)) return 0;
++    auto &s = *env.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    auto it = s.libraries.find(lib);
++    if (it == s.libraries.end() || !std::isfinite(value)) {
++        pgf_status(env.mem, error, it == s.libraries.end() ? PgfInvalidLib : PgfInvalidArg);
++        return 0;
++    }
++    const float dpi = horizontal ? it->second.horizontal_dpi : it->second.vertical_dpi;
++    pgf_status(env.mem, error, PgfOK);
++    return to_points ? value * (72.0f / dpi) : value * (dpi / 72.0f);
++}
++EXPORT(float, sceFontPixelToPointH, Address lib, float value, ErrorOut error) { return pgf_convert(emuenv, lib, value, error, true, true); }
++EXPORT(float, sceFontPixelToPointV, Address lib, float value, ErrorOut error) { return pgf_convert(emuenv, lib, value, error, false, true); }
++EXPORT(float, sceFontPointToPixelH, Address lib, float value, ErrorOut error) { return pgf_convert(emuenv, lib, value, error, true, false); }
++EXPORT(float, sceFontPointToPixelV, Address lib, float value, ErrorOut error) { return pgf_convert(emuenv, lib, value, error, false, false); }
++
++static PgfError pgf_catalog(EmuEnvState &env, Address lib) {
++    auto &s = *env.kernel.obj_store.get<PgfState>();
++    const std::lock_guard lock(s.mutex);
++    return s.libraries.contains(lib) ? PgfOK : PgfInvalidLib;
++}
++EXPORT(int, sceFontGetNumFontList, Address lib, ErrorOut err) {
++    if (!pgf_error_ok(emuenv.mem, err)) return 0;
++    pgf_status(emuenv.mem, err, pgf_catalog(emuenv, lib));
++    return 0;
++}
++EXPORT(int, sceFontGetFontList, Address lib, Ptr<SceFontStyle> styles, int count) {
++    return count < 0 ? int(PgfInvalidArg) : int(pgf_catalog(emuenv, lib));
++}
++static int pgf_missing(EmuEnvState &env, Address lib, ErrorOut err, PgfError reason, int value) {
++    if (!pgf_error_ok(env.mem, err)) return value;
++    auto status = pgf_catalog(env, lib);
++    pgf_status(env.mem, err, status == PgfOK ? reason : status);
++    return value;
++}
++EXPORT(int, sceFontFindFont, Address lib, Ptr<const SceFontStyle> style, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, -1); }
++EXPORT(int, sceFontFindOptimumFont, Address lib, Ptr<const SceFontStyle> style, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, -1); }
++EXPORT(int, sceFontGetFontInfoByIndexNumber, Address lib, Ptr<SceFontStyle> style, int unknown, int index) {
++    auto status = pgf_catalog(emuenv, lib);
++    return int(status == PgfOK ? PgfInvalidArg : status);
++}
++EXPORT(Address, sceFontOpen, Address lib, int index, int mode, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfInvalidArg, 0); }
++EXPORT(Address, sceFontOpenUserFile, Address lib, Ptr<const char> name, int mode, ErrorOut err) { return pgf_missing(emuenv, lib, err, PgfFileOpen, 0); }
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index 58d6e3a91c..85122df165 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -24,6 +24,7 @@ LIBRARY(SceFiber)
+ LIBRARY(taihen)
+ LIBRARY(SceSharedFb)
+ #if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++LIBRARY(ScePgf)
+ LIBRARY(SceSystemGesture)
+ #endif
+ LIBRARY(SceSysmem)

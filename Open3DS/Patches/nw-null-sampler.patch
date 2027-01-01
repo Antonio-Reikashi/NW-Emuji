@@ -1,0 +1,22 @@
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ae7f3c73c3..8d93aa3e23 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -698,7 +698,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+             switch (texture.config.type.Value()) {
+             case TextureType::TextureCube:
+             case TextureType::ShadowCube: {
+-                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SURFACE_CUBE_ID);
++                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
+                 if (instance.IsNullDescriptorSupported()) {
+                     update_queue.AddImageSampler(texture_set, texture_index, 0, vk::ImageView{},
+                                                  null_sampler.Handle());
+@@ -710,7 +710,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+                 break;
+             }
+             default: {
+-                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SURFACE_ID);
++                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
+                 if (instance.IsNullDescriptorSupported()) {
+                     update_queue.AddImageSampler(texture_set, texture_index, 0, vk::ImageView{},
+                                                  null_sampler.Handle());

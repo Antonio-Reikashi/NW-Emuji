@@ -1,0 +1,48 @@
+--- a/vice/src/resid/sid.cc
++++ b/vice/src/resid/sid.cc
+@@ -28,8 +28,6 @@
+ #include <cmath>
+ #include <cassert>
+ 
+-#include <iostream>
+-#include <fstream>
+ using namespace std;
+ 
+ #ifndef round
+@@ -502,26 +500,6 @@
+ // ----------------------------------------------------------------------------
+ void SID::debugoutput(void)
+ {
+-    static int recording = -1;
+-    static ofstream myFile;
+-    static int lastn;
+-    int n = filter.output();
+-    if (recording == -1) {
+-        /* the first call opens the file */
+-        recording = 0;
+-        myFile.open ("resid.raw", ios::out | ios::binary);
+-        lastn = n;
+-        std::cout << "reSID: waiting for output to change..." << std::endl;
+-    } else if ((recording == 0) && (lastn != n)) {
+-        /* start recording when the reSID output changes */
+-        recording = 1;
+-        std::cout << "reSID: starting recording..." << std::endl;
+-    }
+-    /* write 16bit little endian signed data */
+-    if (recording) {
+-        myFile.put(n & 0xff);
+-        myFile.put((n >> 8) & 0xff);
+-    }
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -530,9 +508,6 @@
+ void SID::enable_raw_debug_output(bool enable)
+ {
+     raw_debug_output = enable;
+-    if (enable) {
+-        std::cout << "reSID: raw output enabled." << std::endl;
+-    }
+ }
+ 
+ // ----------------------------------------------------------------------------

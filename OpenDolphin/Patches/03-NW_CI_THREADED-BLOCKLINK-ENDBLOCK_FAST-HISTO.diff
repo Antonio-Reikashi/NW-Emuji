@@ -1,0 +1,511 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index 5717ba122b..690d835bdf 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+ 
++#include <cstddef>
++
+ #include <span>
+ #include <sstream>
+ #include <utility>
+@@ -41,7 +43,7 @@ bool CachedInterpreter::Init()
+   AllocCodeSpace(CODE_SIZE);
+   ResetFreeMemoryRanges();
+ 
+-  jo.enableBlocklink = false;
++  jo.enableBlocklink = NW_CI_BLOCKLINK != 0;
+ 
+   if (!m_block_cache.Init())
+     return false;
+@@ -53,8 +55,65 @@ bool CachedInterpreter::Init()
+   return true;
+ }
+ 
++#if NW_CI_HISTO
++#include <algorithm>
++#include <unordered_map>
++namespace
++{
++struct NWPairHash
++{
++  size_t operator()(const std::pair<const char*, const char*>& p) const
++  {
++    return std::hash<const void*>()(p.first) * 31 + std::hash<const void*>()(p.second);
++  }
++};
++std::unordered_map<std::pair<const char*, const char*>, u64, NWPairHash> s_nw_counts;
++}
++struct CachedInterpreter::NWCountOperands
++{
++  const char* name;
++  const char* prev;
++};
++s32 CachedInterpreter::NWCount(PowerPC::PowerPCState&, const NWCountOperands& o)
++{
++  s_nw_counts[{o.name, nullptr}]++;
++  if (o.prev)
++    s_nw_counts[{o.prev, o.name}]++;
++  return sizeof(AnyCallback) + sizeof(o);
++}
++static void NWPrintHisto()
++{
++  std::vector<std::pair<u64, std::pair<const char*, const char*>>> ops, pairs;
++  u64 total = 0;
++  for (auto& [k, v] : s_nw_counts)
++  {
++    if (k.second == nullptr)
++    {
++      ops.push_back({v, k});
++      total += v;
++    }
++    else
++      pairs.push_back({v, k});
++  }
++  std::sort(ops.rbegin(), ops.rend());
++  std::sort(pairs.rbegin(), pairs.rend());
++  extern unsigned long long g_nw_blocks_destroyed, g_nw_links_written, g_nw_links_cleared;
++  fprintf(stdout, "NWHISTO total=%llu blocks_destroyed=%llu links_written=%llu links_cleared=%llu\n",
++          (unsigned long long)total, g_nw_blocks_destroyed, g_nw_links_written, g_nw_links_cleared);
++  for (size_t i = 0; i < ops.size() && i < 60; i++)
++    fprintf(stdout, "NWOP %6.2f%% %s\n", 100.0 * ops[i].first / total, ops[i].second.first);
++  for (size_t i = 0; i < pairs.size() && i < 60; i++)
++    fprintf(stdout, "NWPAIR %6.2f%% %s+%s\n", 100.0 * pairs[i].first / total,
++            pairs[i].second.first, pairs[i].second.second);
++  fflush(stdout);
++}
++#endif
++
+ void CachedInterpreter::Shutdown()
+ {
++#if NW_CI_HISTO
++  NWPrintHisto();
++#endif
+   m_block_cache.Shutdown();
+ }
+ 
+@@ -67,6 +126,10 @@ void CachedInterpreter::ExecuteOneBlock()
+     return;
+   }
+ 
++#if NW_CI_THREADED
++  (*reinterpret_cast<const TCallback*>(normal_entry))(m_ppc_state, normal_entry);
++  return;
++#endif
+   auto& ppc_state = m_ppc_state;
+   while (true)
+   {
+@@ -131,13 +194,41 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+ {
+   ppc_state.pc = ppc_state.npc;
+   ppc_state.downcount -= operands.downcount;
+-  PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
+-                                    operands.num_fp_inst, ppc_state);
++#if NW_CI_ENDBLOCK_FAST
++  if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
++#endif
++    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
++                                      operands.num_fp_inst, ppc_state);
+   if constexpr (profiled)
+     JitBlock::ProfileData::EndProfiling(operands.profile_data, operands.downcount);
+   return 0;
+ }
+ 
++#if NW_CI_BLOCKLINK
++void CachedInterpreter::EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self)
++{
++  const auto& operands =
++      *reinterpret_cast<const EndBlockLinkedOperands*>(self + sizeof(AnyCallback));
++  ppc_state.pc = ppc_state.npc;
++  ppc_state.downcount -= operands.downcount;
++#if NW_CI_ENDBLOCK_FAST
++  if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
++#endif
++    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
++                                      operands.num_fp_inst, ppc_state);
++  if (ppc_state.downcount > 0 && *operands.state_ptr == CPU::State::Running &&
++      static_cast<u32>(ppc_state.feature_flags) == operands.feature_flags)
++  {
++    const u32 pc = ppc_state.pc;
++    const u8* dest = pc == operands.exit_addr[0] ? operands.dest[0] :
++                     pc == operands.exit_addr[1] ? operands.dest[1] :
++                                                   nullptr;
++    if (dest)
++      [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(dest))(ppc_state, dest);
++  }
++}
++#endif
++
+ template <bool write_pc>
+ s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
+                                  const InterpretOperands& operands)
+@@ -234,7 +325,7 @@ bool CachedInterpreter::HandleFunctionHooking(u32 address)
+   if (!result)
+     return false;
+ 
+-  Write(HLEFunction, {m_system, address, result.hook_index});
++  WriteT<CallbackCast(HLEFunction)>({m_system, address, result.hook_index});
+ 
+   if (result.type != HLE::HookType::Replace)
+     return false;
+@@ -244,16 +335,49 @@ bool CachedInterpreter::HandleFunctionHooking(u32 address)
+   return true;
+ }
+ 
+-void CachedInterpreter::WriteEndBlock()
++void CachedInterpreter::WriteEndBlock(int num_exits, u32 exit0, u32 exit1)
+ {
++#if NW_CI_BLOCKLINK
++  if (num_exits > 0 && !IsProfilingEnabled())
++  {
++    EndBlockLinkedOperands operands{};
++    operands.downcount = js.downcountAmount;
++    operands.num_load_stores = js.numLoadStoreInst;
++    operands.num_fp_inst = js.numFloatingPointInst;
++    operands.feature_flags = static_cast<u32>(js.curBlock->feature_flags);
++    operands.state_ptr = m_system.GetCPU().GetStatePtr();
++    operands.exit_addr[0] = exit0;
++    operands.exit_addr[1] = num_exits > 1 ? exit1 : exit0;
++    operands.dest[0] = nullptr;
++    operands.dest[1] = nullptr;
++    u8* const op_base = GetWritableCodePtr() + sizeof(AnyCallback);
++    WriteRawT(&EndBlockLinked, operands);
++    if (!HasWriteFailed())
++    {
++      for (int i = 0; i < num_exits; i++)
++      {
++        JitBlock::LinkData ld{};
++        ld.exitPtrs = op_base + offsetof(EndBlockLinkedOperands, dest) + i * sizeof(const u8*);
++#ifdef _M_ARM_64
++        ld.exitFarcode = nullptr;
++#endif
++        ld.exitAddress = i == 0 ? exit0 : exit1;
++        ld.linkStatus = false;
++        ld.call = false;
++        js.curBlock->linkData.push_back(ld);
++      }
++    }
++    return;
++  }
++#endif
+   if (IsProfilingEnabled())
+   {
+-    Write(EndBlock<true>, {{js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst},
++    WriteT<CallbackCast(EndBlock<true>)>({{js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst},
+                            js.curBlock->profile_data.get()});
+   }
+   else
+   {
+-    Write(EndBlock<false>, {js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst});
++    WriteT<CallbackCast(EndBlock<false>)>({js.downcountAmount, js.numLoadStoreInst, js.numFloatingPointInst});
+   }
+ }
+ 
+@@ -354,6 +478,7 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   js.numLoadStoreInst = 0;
+   js.numFloatingPointInst = 0;
+   js.curBlock = b;
++  m_nw_pending_cmp.valid = false;
+ 
+   auto& interpreter = m_system.GetInterpreter();
+   auto& power_pc = m_system.GetPowerPC();
+@@ -361,7 +486,7 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   auto& breakpoints = power_pc.GetBreakPoints();
+ 
+   if (IsProfilingEnabled())
+-    Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
++    WriteT<CallbackCast(StartProfiledBlock)>({js.curBlock->profile_data.get()});
+ 
+   for (u32 i = 0; i < code_block.m_num_instructions; i++)
+   {
+@@ -381,14 +506,22 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ 
+     if (!op.skip)
+     {
++#if NW_CI_HISTO
++      {
++        const char* prev = nullptr;
++        if (i > 0 && !m_code_buffer[i - 1].skip)
++          prev = m_code_buffer[i - 1].opinfo->opname;
++        WriteT<CallbackCast(NWCount)>({op.opinfo->opname, prev});
++      }
++#endif
+       if (IsDebuggingEnabled() && !cpu.IsStepping() &&
+           breakpoints.IsAddressBreakPoint(js.compilerPC))
+       {
+-        Write(CheckBreakpoint, {power_pc, js.compilerPC, js.downcountAmount});
++        WriteT<CallbackCast(CheckBreakpoint)>({power_pc, js.compilerPC, js.downcountAmount});
+       }
+       if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
+       {
+-        Write(CheckFPU, {power_pc, js.compilerPC, js.downcountAmount});
++        WriteT<CallbackCast(CheckFPU)>({power_pc, js.compilerPC, js.downcountAmount});
+         js.firstFPInstructionFound = true;
+       }
+ 
+@@ -400,28 +533,50 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+             {interpreter, Interpreter::GetInterpreterOp(op.inst), js.compilerPC, op.inst},
+             power_pc,
+             js.downcountAmount};
+-        Write(op.canEndBlock ? CallbackCast(InterpretAndCheckExceptions<true>) :
+-                               CallbackCast(InterpretAndCheckExceptions<false>),
+-              operands);
++        if (op.canEndBlock)
++          WriteT<CallbackCast(InterpretAndCheckExceptions<true>)>(operands);
++        else
++          WriteT<CallbackCast(InterpretAndCheckExceptions<false>)>(operands);
+       }
+       else
+       {
+         const InterpretOperands operands = {interpreter, Interpreter::GetInterpreterOp(op.inst),
+                                             js.compilerPC, op.inst};
+-        Write(op.canEndBlock ? CallbackCast(Interpret<true>) : CallbackCast(Interpret<false>),
+-              operands);
++        if (!NWWriteSpecialized(op))
++        {
++          if (op.canEndBlock)
++            WriteT<CallbackCast(Interpret<true>)>(operands);
++          else
++            WriteT<CallbackCast(Interpret<false>)>(operands);
++        }
+       }
+ 
+       if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
+-        Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
++        WriteT<CallbackCast(CheckIdle)>({m_system.GetCoreTiming(), js.blockStart});
+       if (op.canEndBlock)
+-        WriteEndBlock();
++      {
++        const UGeckoInstruction inst = op.inst;
++        if (inst.OPCD == 18)
++        {
++          const u32 target = (inst.AA ? 0 : op.address) + u32(SignExt26(inst.LI << 2));
++          WriteEndBlock(1, target, 0);
++        }
++        else if (inst.OPCD == 16)
++        {
++          const u32 target = (inst.AA ? 0 : op.address) + u32(SignExt16(s16(inst.BD << 2)));
++          WriteEndBlock(2, target, op.address + 4);
++        }
++        else
++        {
++          WriteEndBlock();
++        }
++      }
+     }
+   }
+   if (code_block.m_broken)
+   {
+-    Write(WriteBrokenBlockNPC, {nextPC});
+-    WriteEndBlock();
++    WriteT<CallbackCast(WriteBrokenBlockNPC)>({nextPC});
++    WriteEndBlock(1, nextPC, 0);
+   }
+ 
+   if (HasWriteFailed())
+@@ -483,3 +638,21 @@ void CachedInterpreter::LogGeneratedCode() const
+   // TODO C++20: std::ostringstream::view()
+   DEBUG_LOG_FMT(DYNA_REC, "{}", std::move(stream).str());
+ }
++
++#if !NW_CI_SPECIALIZED && !NW_CI_DIRECT
++bool CachedInterpreter::NWWriteSpecialized(const PPCAnalyst::CodeOp&)
++{
++  return false;
++}
++#endif
++
++template s32 CachedInterpreter::Interpret<false>(PowerPC::PowerPCState&, const InterpretOperands&);
++template s32 CachedInterpreter::Interpret<true>(PowerPC::PowerPCState&, const InterpretOperands&);
++template s32 CachedInterpreter::InterpretAndCheckExceptions<false>(
++    PowerPC::PowerPCState&, const InterpretAndCheckExceptionsOperands&);
++template s32 CachedInterpreter::InterpretAndCheckExceptions<true>(
++    PowerPC::PowerPCState&, const InterpretAndCheckExceptionsOperands&);
++template s32 CachedInterpreter::EndBlock<false>(PowerPC::PowerPCState&,
++                                                const EndBlockOperands<false>&);
++template s32 CachedInterpreter::EndBlock<true>(PowerPC::PowerPCState&,
++                                               const EndBlockOperands<true>&);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index 87d0b5cd86..9f2654a523 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -61,7 +61,20 @@ private:
+   void ExecuteOneBlock();
+ 
+   bool HandleFunctionHooking(u32 address);
+-  void WriteEndBlock();
++  void WriteEndBlock(int num_exits = 0, u32 exit0 = 0, u32 exit1 = 0);
++  bool NWWriteSpecialized(const PPCAnalyst::CodeOp& op);
++  bool NWWriteHot(const PPCAnalyst::CodeOp& op);
++  bool NWDeferCmp(const PPCAnalyst::CodeOp& op, u8 kind, u8 crf, u8 a, u8 b, u32 imm);
++  struct
++  {
++    bool valid;
++    u8 kind, crf, a, b;
++    u32 imm;
++  } m_nw_pending_cmp{};
++  struct EndBlockLinkedOperands;
++  struct NWCountOperands;
++  static s32 NWCount(PowerPC::PowerPCState& ppc_state, const NWCountOperands& operands);
++  static void EndBlockLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
+ 
+   // Finds a free memory region and sets the code emitter to point at that region.
+   // Returns false if no free memory region can be found.
+@@ -135,6 +148,17 @@ struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOp
+   JitBlock::ProfileData* profile_data;
+ };
+ 
++struct CachedInterpreter::EndBlockLinkedOperands
++{
++  u32 downcount;
++  u32 num_load_stores;
++  u32 num_fp_inst;
++  u32 feature_flags;
++  const CPU::State* state_ptr;
++  u32 exit_addr[2];
++  const u8* dest[2];
++};
++
+ struct CachedInterpreter::InterpretOperands
+ {
+   Interpreter& interpreter;
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+index 8dcac6dbde..79243fe776 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+@@ -6,6 +6,8 @@
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h"
+ #include "Core/PowerPC/JitCommon/JitBase.h"
+ 
++#include <cstring>
++
+ CachedInterpreterBlockCache::CachedInterpreterBlockCache(JitBase& jit) : JitBaseBlockCache{jit}
+ {
+ }
+@@ -16,8 +18,11 @@ bool CachedInterpreterBlockCache::Init()
+   return JitBaseBlockCache::Init();
+ }
+ 
++unsigned long long g_nw_blocks_destroyed = 0, g_nw_links_written = 0, g_nw_links_cleared = 0;
++
+ void CachedInterpreterBlockCache::DestroyBlock(JitBlock& block)
+ {
++  ++g_nw_blocks_destroyed;
+   JitBaseBlockCache::DestroyBlock(block);
+ 
+   if (block.near_begin != block.near_end)
+@@ -32,10 +37,15 @@ void CachedInterpreterBlockCache::ClearRangesToFree()
+ void CachedInterpreterBlockCache::WriteLinkBlock(const JitBlock::LinkData& source,
+                                                  const JitBlock* dest)
+ {
++#if NW_CI_BLOCKLINK
++  const u8* entry = dest ? dest->normalEntry : nullptr;
++  ++(dest ? g_nw_links_written : g_nw_links_cleared);
++  std::memcpy(source.exitPtrs, &entry, sizeof(entry));
++#endif
+ }
+ 
+ void CachedInterpreterBlockCache::WriteDestroyBlock(const JitBlock& block)
+ {
+   CachedInterpreterEmitter emitter(block.normalEntry, block.near_end);
+-  emitter.Write(CachedInterpreterEmitter::PoisonCallback);
++  emitter.WritePoison();
+ }
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+index 08fb70e683..421481630b 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
+@@ -31,10 +31,20 @@ s32 CachedInterpreterEmitter::PoisonCallback(PowerPC::PowerPCState& ppc_state, c
+   return 0;
+ }
+ 
++void CachedInterpreterEmitter::ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self)
++{
++  PoisonCallback(ppc_state, nullptr);
++}
++
+ void CachedInterpreterCodeBlock::PoisonMemory()
+ {
+   DEBUG_ASSERT(reinterpret_cast<std::uintptr_t>(region) % alignof(AnyCallback) == 0);
+   DEBUG_ASSERT(region_size % sizeof(AnyCallback) == 0);
+   std::fill(reinterpret_cast<AnyCallback*>(region),
+-            reinterpret_cast<AnyCallback*>(region + region_size), AnyCallbackCast(PoisonCallback));
++            reinterpret_cast<AnyCallback*>(region + region_size),
++#if NW_CI_THREADED
++            std::bit_cast<AnyCallback>(&ThreadedPoison));
++#else
++            AnyCallbackCast(PoisonCallback));
++#endif
+ }
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+index 9a07cc61d5..769d4e0870 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+@@ -10,6 +10,7 @@
+ 
+ #include "Common/CodeBlock.h"
+ #include "Common/CommonTypes.h"
++#include "Core/PowerPC/NWSprintConfig.h"
+ 
+ namespace PowerPC
+ {
+@@ -53,7 +54,57 @@ protected:
+     return disassemble;
+   }
+ 
++  using TCallback = void (*)(PowerPC::PowerPCState& ppc_state, const u8* self);
++  template <class T>
++  struct CallbackOperands;
++  template <class O>
++  struct CallbackOperands<s32 (*)(PowerPC::PowerPCState&, const O&)>
++  {
++    using type = O;
++  };
++  template <auto F>
++  using OperandsOf = typename CallbackOperands<decltype(F)>::type;
++
++  template <auto F>
++  static void ThreadedAdapter(PowerPC::PowerPCState& ppc_state, const u8* self)
++  {
++    const s32 distance =
++        F(ppc_state, *reinterpret_cast<const OperandsOf<F>*>(self + sizeof(AnyCallback)));
++    if (distance == 0)
++      return;
++    const u8* next = self + distance;
++    [[clang::musttail]] return (*reinterpret_cast<const TCallback*>(next))(ppc_state, next);
++  }
++  static void ThreadedPoison(PowerPC::PowerPCState& ppc_state, const u8* self);
++
+ public:
++  template <auto F>
++  void WriteT(const OperandsOf<F>& operands)
++  {
++#if NW_CI_THREADED
++    using Operands = OperandsOf<F>;
++    static_assert(
++        std::is_trivially_copyable_v<Operands> && std::is_trivially_destructible_v<Operands> &&
++        alignof(Operands) <= alignof(AnyCallback) && sizeof(Operands) % alignof(AnyCallback) == 0);
++    Write(std::bit_cast<AnyCallback>(&ThreadedAdapter<F>), &operands, sizeof(Operands));
++#else
++    Write(F, operands);
++#endif
++  }
++  template <class Operands>
++  void WriteRawT(TCallback callback, const Operands& operands)
++  {
++    Write(std::bit_cast<AnyCallback>(callback), &operands, sizeof(Operands));
++  }
++  void WritePoison()
++  {
++#if NW_CI_THREADED
++    Write(std::bit_cast<AnyCallback>(&ThreadedPoison), nullptr, 0);
++#else
++    Write(PoisonCallback);
++#endif
++  }
++
+   CachedInterpreterEmitter() = default;
+   explicit CachedInterpreterEmitter(u8* begin, u8* end) : m_code(begin), m_code_end(end) {}
+ 

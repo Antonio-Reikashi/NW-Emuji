@@ -1,0 +1,220 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index d9dd43d899..2339a4422d 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -379,6 +379,7 @@ struct MemoryAccess {
+     virtual uint64_t read(uint32_t address, unsigned bytes) const = 0;
+     virtual void write(uint32_t address, uint64_t value, unsigned bytes) = 0;
+     virtual std::optional<uint32_t> read_code(uint32_t address) const = 0;
++    virtual bool commit_inflate(uint32_t, const uint8_t*, uint32_t, uint32_t, uint32_t) { return false; }
+     virtual bool supports_exclusive() const { return false; }
+     virtual uint64_t read_exclusive(uint32_t,unsigned) { throw std::runtime_error("Exclusive memory access unavailable"); }
+     virtual bool write_exclusive(uint32_t,uint64_t,unsigned) { throw std::runtime_error("Exclusive memory access unavailable"); }
+@@ -763,7 +764,6 @@ private:
+     bool nk_writable(uint32_t address, uint32_t length) const noexcept;
+     void nk_copy(uint32_t dst, uint32_t src, uint32_t length) noexcept;
+     void nk_fill(uint32_t dst, uint8_t value, uint32_t length) noexcept;
+-    void nk_put(uint32_t dst, const uint8_t* src, uint32_t length) noexcept;
+     std::vector<uint8_t> nk_inflate_out;
+     template<class Step> bool nk_strings(uint32_t a, uint32_t b, Step step) const noexcept;
+     void nk_publish_stats() noexcept;
+diff --git a/src/native_kernels.inc b/src/native_kernels.inc
+index 3323f98e13..786ad635e4 100644
+--- a/src/native_kernels.inc
++++ b/src/native_kernels.inc
+@@ -222,11 +222,6 @@ void Engine::nk_copy(uint32_t dst,uint32_t src,uint32_t n) noexcept {
+         for(;n>=4;n-=4,dst+=4,src+=4)direct_store<uint32_t>(dst,direct_load<uint32_t>(src));
+     for(;n;n--,dst++,src++)direct_store<uint8_t>(dst,direct_load<uint8_t>(src));
+ }
+-void Engine::nk_put(uint32_t dst,const uint8_t* src,uint32_t n) noexcept {
+-    while(n&&(dst&7u)){direct_store<uint8_t>(dst,*src);dst++;src++;n--;}
+-    for(;n>=8;n-=8,dst+=8,src+=8){uint64_t v;std::memcpy(&v,src,8);direct_store<uint64_t>(dst,v);}
+-    for(;n;n--,dst++,src++)direct_store<uint8_t>(dst,*src);
+-}
+ void Engine::nk_fill(uint32_t dst,uint8_t value,uint32_t n) noexcept {
+     while(n&&(dst&7u)){direct_store<uint8_t>(dst,value);dst++;n--;}
+     const uint64_t word=uint64_t(value)*0x0101010101010101ull;
+@@ -324,9 +319,10 @@ bool Engine::run_native_kernel(uint16_t id) {
+             if(!span)break;
+             nk_inflate_out.resize(r1);
+             const auto res=nw_inflate::inflate_zlib(direct_ram.base+r2,span,nk_inflate_out.data(),r1);
+-            if(res.status!=nw_inflate::Status::ok||!nk_writable(r0,uint32_t(res.out_used)))break;
+-            nk_put(r0,nk_inflate_out.data(),uint32_t(res.out_used));
+-            direct_store<uint32_t>(sum,nw_inflate::adler32(nk_inflate_out.data(),res.out_used));
++            if(res.status!=nw_inflate::Status::ok || res.out_used>r1 || !external_memory ||
++               !nk_writable(r0,uint32_t(res.out_used)) || !nk_writable(sum,4))break;
++            if(!external_memory->commit_inflate(r0,nk_inflate_out.data(),uint32_t(res.out_used),sum,
++                                               nw_inflate::adler32(nk_inflate_out.data(),res.out_used)))break;
+             result=uint32_t(res.out_used);done=true;
+             break;
+         }
+diff --git a/src/native_output.h b/src/native_output.h
+new file mode 100644
+index 0000000000..e261789ee4
+--- /dev/null
++++ b/src/native_output.h
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#if defined(__APPLE__)
++#include <mach/mach.h>
++#endif
++
++namespace official_cpu::native_output {
++
++inline bool writable(const uint8_t* data, uint32_t size) noexcept {
++#if defined(__APPLE__)
++    const auto end = reinterpret_cast<uintptr_t>(data) + size;
++    for (auto pos = reinterpret_cast<uintptr_t>(data); pos < end;) {
++        vm_address_t start = pos;
++        vm_size_t bytes = 0;
++        vm_region_basic_info_data_64_t info{};
++        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++        mach_port_t object = MACH_PORT_NULL;
++        const auto result = vm_region_64(mach_task_self(), &start, &bytes,
++            VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object);
++        if (MACH_PORT_VALID(object)) mach_port_deallocate(mach_task_self(), object);
++        if (result != KERN_SUCCESS || start > pos || start + bytes <= pos ||
++            !(info.protection & VM_PROT_WRITE)) return false;
++        pos = start + bytes;
++    }
++    return true;
++#else
++    return false;
++#endif
++}
++
++template<class State, class Valid, class Prepare, class Note>
++bool commit(State& mem, std::mutex& monitor, uint32_t dst, const uint8_t* source,
++            uint32_t size, uint32_t sum, uint32_t adler,
++            Valid valid, Prepare prepare, Note note) {
++    constexpr uint64_t limit = uint64_t{1} << 32;
++    const uint64_t end = uint64_t(dst) + size;
++    if (end > limit || (sum & 3) || uint64_t(sum) + 4 > limit ||
++        (size && (!source || (dst < uint64_t(sum) + 4 && sum < end)))) return false;
++    std::scoped_lock hold(mem.generation_mutex, mem.protect_mutex, monitor);
++    if (mem.use_page_table || !mem.memory || !mem.host_page_size ||
++        sum < mem.host_page_size || !valid(mem, sum, 4) ||
++        (size && (dst < mem.host_page_size || !valid(mem, dst, size)))) return false;
++    auto* const base = mem.memory.get();
++    if (size) prepare(mem, dst, size);
++    prepare(mem, sum, 4);
++    if ((size && !writable(base + dst, size)) || !writable(base + sum, 4)) return false;
++
++    uint32_t n = 0;
++    while (n < size && ((dst + n) & 7u)) {
++        __atomic_store_n(base + dst + n, source[n], __ATOMIC_RELAXED);
++        ++n;
++    }
++    while (size - n >= 8) {
++        uint64_t value;
++        std::memcpy(&value, source + n, sizeof(value));
++        __atomic_store_n(reinterpret_cast<uint64_t*>(base + dst + n), value, __ATOMIC_RELAXED);
++        n += 8;
++    }
++    while (n < size) {
++        __atomic_store_n(base + dst + n, source[n], __ATOMIC_RELAXED);
++        ++n;
++    }
++    __atomic_store_n(reinterpret_cast<uint32_t*>(base + sum), adler, __ATOMIC_RELAXED);
++    if (size) note(dst, size);
++    note(sum, 4);
++    return true;
++}
++}
+diff --git a/src/nw_inflate.h b/src/nw_inflate.h
+index e4ff780637..933d6b6913 100644
+--- a/src/nw_inflate.h
++++ b/src/nw_inflate.h
+@@ -25,13 +25,15 @@ constexpr uint8_t clen_order[19]={16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+ struct Table {
+     static constexpr unsigned root = 9;
+     uint32_t entries[(1u << root) + 2048]{};
+-    bool build(const uint8_t* lengths, unsigned count) {
++    bool build(const uint8_t* lengths, unsigned count, bool code_lengths = false) {
+         unsigned bl_count[16]{};
+         for(unsigned i=0;i<count;i++)bl_count[lengths[i]]++;
++        const unsigned nonzero=count-bl_count[0];
+         bl_count[0]=0;
+         unsigned next[16]{};unsigned code=0;
+         for(unsigned bits=1;bits<16;bits++){code=(code+bl_count[bits-1])<<1;next[bits]=code;}
+         int left=1;for(unsigned bits=1;bits<16;bits++){left<<=1;left-=int(bl_count[bits]);if(left<0)return false;}
++        if(left && (code_lengths || nonzero!=bl_count[1]))return false;
+         std::memset(entries,0,sizeof(entries));
+         unsigned used=1u<<root;
+         uint8_t sub_bits[1u<<root]{};
+@@ -104,7 +106,8 @@ public:
+         while(left&&count>=8){if(written>=out_cap)return Status::output_full;out[written++]=uint8_t(take(8));left--;}
+         if(in_len-pos<left)return Status::need_input;
+         if(out_cap-written<left)return Status::output_full;
+-        std::memcpy(out+written,in+pos,left);pos+=left;written+=left;
++        if(left)std::memcpy(out+written,in+pos,left);
++        pos+=left;written+=left;
+         return Status::ok;
+     }
+     Status huffman() {
+@@ -143,8 +146,8 @@ public:
+         for(unsigned i=144;i<256;i++)l[i]=9;
+         for(unsigned i=256;i<280;i++)l[i]=7;
+         for(unsigned i=280;i<288;i++)l[i]=8;
+-        uint8_t d[30];for(auto& x:d)x=5;
+-        if(!lit.build(l,288)||!dist.build(d,30))return Status::bad_data;
++        uint8_t d[32];for(auto& x:d)x=5;
++        if(!lit.build(l,288)||!dist.build(d,32))return Status::bad_data;
+         return huffman();
+     }
+     Status dynamic() {
+@@ -154,7 +157,7 @@ public:
+         uint8_t cl[19]{};
+         for(unsigned i=0;i<hclen;i++){if(!need(3))return Status::need_input;cl[clen_order[i]]=uint8_t(take(3));}
+         Table clt;
+-        if(!clt.build(cl,19))return Status::bad_data;
++        if(!clt.build(cl,19,true))return Status::bad_data;
+         uint8_t lens[320]{};
+         for(unsigned n=0;n<hlit+hdist;) {
+             const int s=symbol(clt);
+diff --git a/src/vita3k_cpu.cpp b/src/vita3k_cpu.cpp
+index 2f55170066..bac5c4ba2f 100644
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -6,6 +6,7 @@
+ #endif
+ #include <cpu/disasm/functions.h>
+ #include <mem/ptr.h>
++#include "native_output.h"
+ #include <algorithm>
+ #include <bit>
+ #include <cstdio>
+@@ -356,6 +357,28 @@ private:
+         }
+     }
+ #endif
++    bool commit_inflate(uint32_t dst, const uint8_t* source, uint32_t size,
++                        uint32_t sum, uint32_t adler) override {
++#if OPENVITA_CPU_OPT_INLINE_RAM && OPENVITA_CPU_OPT_GLOBAL_MONITOR && OPENVITA_CPU_OPT_STRICT_MONITOR && defined(__APPLE__)
++        auto& monitor = global_monitor();
++        auto note = [&](uint32_t address, uint32_t bytes) noexcept {
++            if (!official_cpu::StoreMonitor::active.load(std::memory_order_relaxed)) return;
++            const uint32_t last = (address + bytes - 1) >> 5;
++            for (uint32_t g = address >> 5; g <= last; ++g) {
++                const auto slot = GlobalMonitor::slot(g << 5);
++                if (official_cpu::StoreMonitor::armed[slot].load(std::memory_order_relaxed))
++                    strict_bump(monitor, slot);
++            }
++        };
++        const bool done = official_cpu::native_output::commit(mem, monitor.lock, dst, source, size,
++            sum, adler, is_valid_addr_len, prepare_native_write_locked, note);
++        run_after_access_violation();
++        return done;
++#else
++        return false;
++#endif
++    }
++
+     bool log_code=false,log_mem=false;
+ #if OPENVITA_CPU_DIAGNOSTIC_MEMORY_OVERLAP
+     mutable official_cpu::memory_overlap::Owner memory_overlap;

@@ -1,0 +1,27 @@
+diff --git a/vita3k/modules/ScePgf/pgf_bitmap.h b/vita3k/modules/ScePgf/pgf_bitmap.h
+index 5e2c41add1..c9679fb3d1 100644
+--- a/vita3k/modules/ScePgf/pgf_bitmap.h
++++ b/vita3k/modules/ScePgf/pgf_bitmap.h
+@@ -135,10 +135,9 @@ class Face {
+             const size_t end = next < starts.size() ? starts[next].first : data.size();
+             const size_t span = end - start;
+             const unsigned declared = le16(p + start) & 0x3fff;
+-            if (declared < 8 || span < 8 ||
+-                (declared > span && (next == starts.size() || declared - span > 3)))
+-                return false;
+-            const auto usable = static_cast<uint16_t>(std::min<size_t>(declared, span));
++            const bool irregular = declared < 8 || span < 8 ||
++                (declared > span && (next == starts.size() || declared - span > 3));
++            const auto usable = irregular ? uint16_t(0) : static_cast<uint16_t>(std::min<size_t>(declared, span));
+             for (; i < next; ++i)
+                 record_limits[starts[i].second] = usable;
+         }
+@@ -188,6 +187,8 @@ private:
+         const uint8_t *record = data.data() + records +
+             size_t(table_entry(data.data() + pointers, ptr_bits, index)) * 4;
+         const size_t limit = size_t(record_limits[index]) * 8;
++        if (limit < 64)
++            return false;
+         size_t pos = 14;
+         auto get = [&](unsigned count) {
+             const uint32_t val = bits(record, pos, count);

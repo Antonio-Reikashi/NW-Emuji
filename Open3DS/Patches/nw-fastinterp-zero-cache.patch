@@ -1,0 +1,12 @@
+diff --git a/src/core/arm/fastinterp/fastinterp_cache.h b/src/core/arm/fastinterp/fastinterp_cache.h
+index de26f9056d..b62ffaca04 100644
+--- a/src/core/arm/fastinterp/fastinterp_cache.h
++++ b/src/core/arm/fastinterp/fastinterp_cache.h
+@@ -33,6 +33,7 @@ constexpr u32 INVALID_TAG = 0xFFFFFFFF;
+ class BlockCache {
+ public:
+     BlockCache() {
++        std::memset(blocks_.data(), 0, sizeof(blocks_));
+         Clear();
+     }
+ 

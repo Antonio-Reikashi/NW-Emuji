@@ -1,0 +1,8 @@
+{
+  "source": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+  "revision": "74d8a6cb930c68ef617b202c3ff3c59d919e086b",
+  "tag": "v1.4.345",
+  "license": "Apache-2.0 OR MIT",
+  "files": "the headers the driver includes, unmodified",
+  "usedBy": "OpenPS2/MetalDriver"
+}

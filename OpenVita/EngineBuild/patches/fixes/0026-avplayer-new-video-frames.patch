@@ -1,0 +1,53 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 9f26514923..92498b98fb 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -209,7 +209,7 @@ enum SceAvPlayerState {
+ 
+ static inline uint64_t current_time() {
+     return std::chrono::duration_cast<std::chrono::microseconds>(
+-        std::chrono::high_resolution_clock::now().time_since_epoch())
++        std::chrono::steady_clock::now().time_since_epoch())
+         .count();
+ }
+ 
+@@ -483,26 +483,22 @@ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo
+     }
+ 
+     auto &player = player_info->player;
+-    if (player_info->paused && REJECT_DATA_ON_PAUSE)
++    if (player_info->paused)
+         return false;
+     const auto now = current_time();
+     const auto interval = player.get_framerate_microseconds();
+-    Ptr<uint8_t> buffer;
+-    if (!player_info->paused && (!player.last_video_size.width || now >= player_info->last_frame_time + interval)) {
+-        const auto data = player.receive_video();
+-        if (data.empty())
+-            return false;
+-        buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, static_cast<uint32_t>(data.size()));
+-        if (!buffer)
+-            return false;
+-        std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
+-        nwvita::official::record_video_decoded(emuenv);
+-        player_info->last_frame_time = CATCHUP_VIDEO_PLAYBACK && interval ? player_info->last_frame_time + interval : now;
+-    } else {
+-        buffer = player_info->video_buffer[player_info->video_buffer_ring_index];
+-        if (!buffer || !player.last_video_size.width)
+-            return false;
+-    }
++    const bool first = !player.last_video_size.width;
++    if (!first && now - player_info->last_frame_time < interval)
++        return false;
++    const auto data = player.receive_video();
++    if (data.empty())
++        return false;
++    const auto buffer = get_buffer(player_info, MediaType::VIDEO, emuenv.mem, static_cast<uint32_t>(data.size()));
++    if (!buffer)
++        return false;
++    std::memcpy(buffer.get(emuenv.mem), data.data(), data.size());
++    nwvita::official::record_video_decoded(emuenv);
++    player_info->last_frame_time = CATCHUP_VIDEO_PLAYBACK && interval && !first ? player_info->last_frame_time + interval : now;
+     const auto size = player.last_video_size;
+     frame_info->timestamp = player_info->player.last_video_timestamp;
+     frame_info->stream_details.video.width = size.width;

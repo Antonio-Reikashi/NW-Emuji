@@ -1,0 +1,467 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 169ca21661..fbe6de8182 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -110,8 +110,17 @@
+ #if OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS && !defined(__aarch64__)
+ #error Host flags need an AArch64 host
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_PRECISE
++#define OPENVITA_CPU_OPT_DIRECT_PRECISE (OPENVITA_CPU_OPT_DIRECT_ARM && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_OPT_DIRECT_TRACE)
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE && (OPENVITA_CPU_DIRECT_SELFCHECK || OPENVITA_CPU_OPT_DIRECT_TRACE || !OPENVITA_CPU_OPT_DIRECT_ARM)
++#error Precise restart maps records of one direct block; the self-check needs the access log
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_NOLOG
+-#define OPENVITA_CPU_OPT_DIRECT_NOLOG (OPENVITA_CPU_OPT_DIRECT_ARM && !OPENVITA_CPU_DIRECT_SELFCHECK)
++#define OPENVITA_CPU_OPT_DIRECT_NOLOG (OPENVITA_CPU_OPT_DIRECT_ARM && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_OPT_DIRECT_PRECISE)
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_NOLOG && OPENVITA_CPU_OPT_DIRECT_PRECISE
++#error Precise restart keeps no access log
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG && OPENVITA_CPU_DIRECT_SELFCHECK
+ #error The direct self-check compares against the access log
+@@ -553,6 +562,9 @@ private:
+         mutable std::vector<std::shared_ptr<const PrivateExecutable>> direct_islands;
+         mutable std::vector<uint64_t> direct_consts;
+         mutable std::unique_ptr<DirectTrace> direct_trace;
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        mutable std::vector<uint8_t> direct_inst;
++#endif
+ #if OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
+         mutable uint64_t direct_entries = 0;
+         mutable uint32_t direct_island_records = 0;
+@@ -584,7 +596,12 @@ private:
+ #if OPENVITA_CPU_OPT_CODE_PAGE_INDEX
+     CodePageIndex private_code_pages;
+ #endif
+-    Program compile_program(const Dynarmic::A32::LocationDescriptor& location);
++#if OPENVITA_CPU_OPT_DIRECT_ARM
++    Program compile_program(const Dynarmic::A32::LocationDescriptor& location, unsigned max_instructions = 64,
++                            const std::vector<Program::GuestCode>* recorded = nullptr);
++#else
++    Program compile_program(const Dynarmic::A32::LocationDescriptor& location, unsigned max_instructions = 64);
++#endif
+     std::shared_ptr<const PrivateExecutable> translate_private(bool single_step);
+     void invalidate_private(uint32_t address, size_t length);
+     [[gnu::noinline]] void invalidate_private_slow(uint32_t address, size_t length);
+@@ -631,6 +648,9 @@ private:
+         const ThreadedTerminal* last_link = nullptr;
+ #endif
+         bool single_step = false;
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        bool restarted = false;
++#endif
+     };
+     void run_direct(DirectChain* chain, const void* const** table_out = nullptr);
+     const PrivateExecutable* trace_head = nullptr;
+@@ -643,6 +663,9 @@ private:
+     void trace_finish();
+     size_t direct_log_used = 0;
+     void direct_recover(const Program& p, size_t accesses, std::exception_ptr error);
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    bool direct_restart(const PrivateExecutable* input, const DirectOp* record);
++#endif
+ #if OPENVITA_CPU_DIRECT_SELFCHECK
+     void direct_selfcheck(const PrivateExecutable& input, size_t accesses);
+ #endif
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 8b549837cd..0902030798 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -646,16 +646,39 @@ struct TerminalCheck : boost::static_visitor<bool> {
+ };
+ struct Callbacks : A32::TranslateCallbacks {
+     Engine& engine;
+-    unsigned count = 0;
++    unsigned count = 0, limit = 64;
++#if OPENVITA_CPU_OPT_DIRECT_ARM
++    const std::vector<Program::GuestCode>* recorded = nullptr;
++    bool thumb = false;
++#endif
+     std::vector<std::pair<size_t,uint32_t>> starts;
+     struct CodeInfo { bool thumb; uint32_t pc, instruction; };
+     std::vector<CodeInfo> instructions;
+     explicit Callbacks(Engine& engine) : engine(engine) {}
+     std::optional<uint32_t> MemoryReadCode(uint32_t address) override {
++#if !OPENVITA_CPU_OPT_DIRECT_ARM
+         return engine.read_code(address);
++#else
++        if(!recorded)return engine.read_code(address);
++        const auto half=[&](uint32_t a)->std::optional<uint16_t> {
++            for(const auto& g:*recorded) {
++                if(g.size==2&&g.pc==a)return uint16_t(g.word);
++                if(g.size==4&&g.pc==a)return uint16_t(thumb?g.word>>16:g.word);
++                if(g.size==4&&g.pc+2==a)return uint16_t(thumb?g.word:g.word>>16);
++            }
++            return std::nullopt;
++        };
++        const auto lo=half(address),hi=half(address+2);
++        if(!lo&&!hi)return engine.read_code(address);
++        uint32_t v=0;
++        if(!lo||!hi){const auto m=engine.read_code(address);if(!m)return m;v=*m;}
++        if(lo)v=(v&0xffff0000u)|*lo;
++        if(hi)v=(v&0x0000ffffu)|(uint32_t(*hi)<<16);
++        return v;
++#endif
+     }
+     bool PreCodeReadHook(bool, uint32_t, A32::IREmitter& ir) override {
+-        if (count++ < 64) return true;
++        if (count++ < limit) return true;
+         ir.SetTerm(IR::Term::LinkBlock{ir.current_location}); return false;
+     }
+     void PreCodeTranslationHook(bool, uint32_t pc, A32::IREmitter& ir) override {starts.emplace_back(ir.block.size(),pc);}
+@@ -1209,8 +1232,16 @@ std::shared_ptr<const Program> Engine::translate(bool single_step) {
+     ++translations;return p;
+ }
+ #if OPENVITA_CPU_OPT_PRIVATE_REGISTER_BOUNDS
+-Program Engine::compile_program(const A32::LocationDescriptor& location) {
++#if OPENVITA_CPU_OPT_DIRECT_ARM
++Program Engine::compile_program(const A32::LocationDescriptor& location, unsigned max_instructions,
++                                const std::vector<Program::GuestCode>* recorded) {
++    Callbacks cb(*this);
++    cb.limit=max_instructions;cb.recorded=recorded;cb.thumb=location.TFlag();
++#else
++Program Engine::compile_program(const A32::LocationDescriptor& location, unsigned max_instructions) {
+     Callbacks cb(*this);
++    cb.limit=max_instructions;
++#endif
+     auto block=A32::Translate(location,&cb,{A32::ArchVersion::v7,false,true});
+     std::unordered_map<const IR::Inst*,uint32_t> origins;
+     size_t original_index=0,start_index=0;
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 37ef5a886c..f1386bccbc 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -162,6 +162,13 @@ struct DirectBuilder {
+     bool thumb=true;
+     unsigned ext_lo=64,ext_hi=0;
+     const std::vector<uint32_t>* gathered=nullptr;
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    std::vector<uint8_t> inst;
++    bool mark(size_t k) {
++        if(ops.size()>inst.size()+1||k>=0xff)return false;
++        inst.resize(ops.size(),uint8_t(k));return true;
++    }
++#endif
+     void emit(unsigned h,unsigned d=0,unsigned n=0,unsigned m=0,unsigned x=0,uint32_t imm=0) {
+         DirectOp o;o.h=table[h];o.d=uint8_t(d);o.n=uint8_t(n);o.m=uint8_t(m);o.x=uint8_t(x);o.imm=imm;ops.push_back(o);
+     }
+@@ -935,14 +942,24 @@ void Engine::build_direct(const PrivateExecutable& input) {
+     for(const auto& op:p.ops)if(op.opcode==O::A32CallSupervisor||op.opcode==O::A32SetFpscr||op.opcode==O::A32GetFpscr) {
+         reject(std::string("ir-")+IR::GetNameOf(op.opcode));return;
+     }
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    DirectBuilder b{table,loc,{},{},0,0,0,false,false,true,64,0,nullptr,{}};
++#else
+     DirectBuilder b{table,loc,{},{},0,0,0,false,false,true,64,0,nullptr};
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_GATHER
+     if(!p.gathered_pcs.empty())b.gathered=&p.gathered_pcs;
+ #endif
+     b.thumb=loc.TFlag();
+     b.fp_scalar_ok=loc.FPSCR().Len()==1&&loc.FPSCR().Stride()==1;
+     const uintptr_t frame=reinterpret_cast<uintptr_t>(scratch.data());
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    size_t k=0;
++    for(const auto& g:p.guest_code) {
++        const size_t index=k++;
++#else
+     for(const auto& g:p.guest_code) {
++#endif
+         b.pc=g.pc;b.size=g.size;b.in_it=it.IsInITBlock();
+         const A32::LocationDescriptor at=loc.SetPC(g.pc).SetIT(it);
+         it=it.Advance();
+@@ -961,7 +978,11 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #if OPENVITA_CPU_OPT_DIRECT_LIFT
+         if(!ok){b.ops.resize(before);ok=b.lift(e->fn,args);}
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        if(ok){if(!b.mark(index)){reject("restart-map");return;}continue;}
++#else
+         if(ok)continue;
++#endif
+         b.ops.resize(before);
+         IR::Block block{at};
+         A32::TranslatorVisitor visitor{block,at,{A32::ArchVersion::v7,false,true}};
+@@ -1005,6 +1026,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+             }
+         } catch(const std::exception&) {island=false;}
+         if(!island){reject(e->fn);return;}
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        if(!b.mark(index)){reject("restart-map");return;}
++#endif
+     }
+     if(b.accesses>direct_log.size()){reject("log-capacity");return;}
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG
+@@ -1055,7 +1079,13 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #else
+     b.emit(TH_D_END);
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    input.direct_snapshot=false;
++    b.inst.resize(b.ops.size(),0xff);
++    input.direct_inst=std::move(b.inst);
++#else
+     input.direct_snapshot=b.accesses!=0;
++#endif
+     input.direct_ext_lo=uint8_t(b.ext_hi>b.ext_lo?b.ext_lo:0);input.direct_ext_hi=uint8_t(b.ext_hi>b.ext_lo?b.ext_hi:0);
+     input.direct=std::move(b.ops);input.direct_consts=std::move(b.consts);
+     input.direct_frame=reinterpret_cast<uintptr_t>(scratch.data());
+@@ -1164,6 +1194,26 @@ struct DirectReplay {
+ };
+ }
+ 
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++bool Engine::direct_restart(const PrivateExecutable* input,const DirectOp* record) {
++    if(!input||!record)return false;
++    const DirectOp* const first=input->direct.data();
++    if(record<first||size_t(record-first)>=input->direct_inst.size())return false;
++    const unsigned k=input->direct_inst[size_t(record-first)];
++    const Program& p=input->payload;
++    if(k>=p.guest_code.size())return false;
++#if OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
++    ++direct_counters.faults_replayed;
++#endif
++    const A32::LocationDescriptor loc{IR::LocationDescriptor{p.descriptor}};
++    auto it=loc.IT();
++    for(unsigned i=0;i<k;i++)it=it.Advance();
++    const A32::LocationDescriptor at=loc.SetPC(p.guest_code[k].pc).SetIT(it);
++    apply_location(at);
++    execute(compile_program(at,unsigned(p.guest_code.size()-k),&p.guest_code));
++    return true;
++}
++#endif
+ void Engine::direct_recover(const Program& p,size_t accesses,std::exception_ptr error) {
+ #if OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE || OPENVITA_CPU_DIRECT_SELFCHECK
+     ++direct_counters.faults_replayed;
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 7ec4a43060..871682e789 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -13,7 +13,11 @@
+ #else
+ #define D_BXWRITEPC(v_) do{const uint32_t bx_=(v_);DCP=(DCP&~0x20u)|((bx_&1u)<<5);DR[15]=bx_&((bx_&1u)?~1u:~3u);}while(0)
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++#define D_LOG(k_,a_,n_,v_) do{(void)(v_);}while(0)
++#else
+ #define D_LOG(k_,a_,n_,v_) do{LG->value=(v_);LG->address=(a_);LG->bytes=uint8_t(n_);LG->kind=(k_);++LG;}while(0)
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK
+ #define D_INVALIDATE(a_,n_) if(store_may_hit_code_aligned(a_,n_))invalidate(a_,n_)
+ #elif OPENVITA_CPU_OPT_INLINE_INVALIDATE
+@@ -58,7 +62,9 @@
+         goto L_D_END;
+ #endif
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY
+-#if !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
++#define D_FAST_ENTER(sl_) do{dop=(sl_)->ops;goto *dop->h;}while(0)
++#elif !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
+ #define D_FAST_ENTER(sl_) do{fe_snapshot=(sl_)->snapshot;fe_lo=(sl_)->ext_lo;fe_hi=(sl_)->ext_hi;dop=(sl_)->ops;goto d_fast_entry;}while(0)
+ #else
+ #define D_FAST_ENTER(sl_) goto d_block
+@@ -562,9 +568,20 @@
+             DN();
+         }
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        {
++            uint32_t w[16];unsigned k=0;
++            for(uint32_t l=list;l;l&=l-1){w[k++]=uint32_t(D_LOAD(uint32_t,4,ad));ad+=4;}
++            k=0;
++            for(uint32_t l=list&0x7fffu;l;l&=l-1)DR[unsigned(std::countr_zero(l))]=w[k++];
++            if(dop->x&1)DR[dop->n]=wb;
++            if(list&0x8000u)D_BXWRITEPC(w[k]);
++        }
++#else
+         for(uint32_t l=list&0x7fffu;l;l&=l-1){DR[unsigned(std::countr_zero(l))]=uint32_t(D_LOAD(uint32_t,4,ad));ad+=4;}
+         if(dop->x&1)DR[dop->n]=wb;
+         if(list&0x8000u){const uint32_t v=uint32_t(D_LOAD(uint32_t,4,ad));D_BXWRITEPC(v);}
++#endif
+         DN();
+     }
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG
+@@ -607,9 +624,15 @@
+     }
+ #if OPENVITA_CPU_OPT_DIRECT_VBULK
+ #define D_VSPAN(va_,bytes_) ((((va_)&0xfffu)+(bytes_))<=0x1000u&&D_PAGE((va_),4))
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++#define D_VLOOP_LD_WORDS(va_,m_) {uint32_t w_[32];for(unsigned k=0;k<(m_);k++){w_[k]=uint32_t(D_LOAD(uint32_t,4,va_));va_+=4;} \
++        for(unsigned k=0;k<(m_);k++)DE[dop->d+k]=w_[k];}
++#else
++#define D_VLOOP_LD_WORDS(va_,m_) for(unsigned k=0;k<(m_);k++){DE[dop->d+k]=uint32_t(D_LOAD(uint32_t,4,va_));va_+=4;}
++#endif
+ #define D_VLOOP_LD(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
+         if(m_>1&&D_VSPAN(va,4u*m_)){for(unsigned k=0;k<m_;k++){const uint64_t v_=D_LD(uint32_t,va);D_LOG('r',va,4,v_);DE[dop->d+k]=uint32_t(v_);va+=4;}} \
+-        else for(unsigned k=0;k<m_;k++){DE[dop->d+k]=uint32_t(D_LOAD(uint32_t,4,va));va+=4;}}
++        else D_VLOOP_LD_WORDS(va,m_)}
+ #define D_VLOOP_ST(ad0) {uint32_t va=(ad0);const unsigned m_=dop->m; \
+         if(m_>1&&D_VSPAN(va,4u*m_)&&!store_may_hit_code(va,4u*m_)){for(unsigned k=0;k<m_;k++){const uint64_t v_=uint64_t(uint32_t(DE[dop->d+k]));D_ST(uint32_t,va,v_);D_LOG('w',va,4,v_);va+=4;}} \
+         else for(unsigned k=0;k<m_;k++){D_STORE(uint32_t,4,va,DE[dop->d+k]);va+=4;}}
+@@ -618,8 +641,13 @@
+ #define D_VLOOP_ST(ad0) {uint32_t va=(ad0);for(unsigned k=0;k<dop->m;k++){D_STORE(uint32_t,4,va,DE[dop->d+k]);va+=4;}}
+ #endif
+     L_D_VLDW_O:D_VLOOP_LD(DR[dop->n]+dop->imm) DN();
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    L_D_VLDW_IAW:{const uint32_t ad=DR[dop->n];D_VLOOP_LD(ad) DR[dop->n]=ad+dop->imm;} DN();
++    L_D_VLDW_DBW:{const uint32_t ad=DR[dop->n]-dop->imm;D_VLOOP_LD(ad) DR[dop->n]=ad;} DN();
++#else
+     L_D_VLDW_IAW:{const uint32_t ad=DR[dop->n];DR[dop->n]=ad+dop->imm;D_VLOOP_LD(ad)} DN();
+     L_D_VLDW_DBW:{const uint32_t ad=DR[dop->n]-dop->imm;DR[dop->n]=ad;D_VLOOP_LD(ad)} DN();
++#endif
+     L_D_VLDW_A:D_VLOOP_LD(dop->imm) DN();
+ #if OPENVITA_CPU_OPT_DIRECT_NOLOG
+ #pragma push_macro("D_LOG")
+@@ -632,10 +660,18 @@
+ #pragma pop_macro("D_LOG")
+ #endif
+     L_D_VSTW_O:D_VLOOP_ST(DR[dop->n]+dop->imm) DN();
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++    L_D_VSTW_IAW:{const uint32_t ad=DR[dop->n];D_VLOOP_ST(ad) DR[dop->n]=ad+dop->imm;} DN();
++    L_D_VSTW_DBW:{const uint32_t ad=DR[dop->n]-dop->imm;D_VLOOP_ST(ad) DR[dop->n]=ad;} DN();
++#else
+     L_D_VSTW_IAW:{const uint32_t ad=DR[dop->n];DR[dop->n]=ad+dop->imm;D_VLOOP_ST(ad)} DN();
+     L_D_VSTW_DBW:{const uint32_t ad=DR[dop->n]-dop->imm;DR[dop->n]=ad;D_VLOOP_ST(ad)} DN();
++#endif
+ #undef D_VLOOP_LD
+ #undef D_VLOOP_ST
++#ifdef D_VLOOP_LD_WORDS
++#undef D_VLOOP_LD_WORDS
++#endif
+ #ifdef D_VSPAN
+ #undef D_VSPAN
+ #endif
+@@ -656,6 +692,9 @@
+             if((dop->x>>5)==1)DR[dop->n]+=8*regs;else if((dop->x>>5)==2)DR[dop->n]+=DR[dop->m];
+             DN();
+         }
++#endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        uint8_t* const dest=bytes;uint8_t tmp[32];bytes=tmp;
+ #endif
+         for(unsigned k=0;k<total;k++,ad+=eb) {
+             switch(esz) {
+@@ -665,6 +704,9 @@
+             default:{const uint64_t v=D_LOAD(uint64_t,8,ad);std::memcpy(bytes+8*k,&v,8);break;}
+             }
+         }
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        std::memcpy(dest,tmp,8*regs);
++#endif
+         if((dop->x>>5)==1)DR[dop->n]+=8*regs;else if((dop->x>>5)==2)DR[dop->n]+=DR[dop->m];
+         DN();
+     }
+@@ -700,7 +742,13 @@
+ 
+     L_D_VLD1G:{
+         const unsigned regs=(dop->x>>2)&7;uint32_t ad=DR[dop->n];
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        uint64_t w[4];
++        for(unsigned r=0;r<regs;r++,ad+=8)w[r]=D_LOAD(uint64_t,8,ad);
++        for(unsigned r=0;r<regs;r++){DE[2*(dop->d+r)]=uint32_t(w[r]);DE[2*(dop->d+r)+1]=uint32_t(w[r]>>32);}
++#else
+         for(unsigned r=0;r<regs;r++,ad+=8){const uint64_t v=D_LOAD(uint64_t,8,ad);DE[2*(dop->d+r)]=uint32_t(v);DE[2*(dop->d+r)+1]=uint32_t(v>>32);}
++#endif
+         if((dop->x>>5)==1)DR[dop->n]+=8*regs;else if((dop->x>>5)==2)DR[dop->n]+=DR[dop->m];
+         DN();
+     }
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 41eb8faff1..5532aa4394 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -832,6 +832,9 @@ size_t Engine::run_threaded(size_t budget,bool single_step,const void* const** t
+ #if OPENVITA_CPU_OPT_BLOCK_LINK
+                 ch.previous=previous;
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++                run_direct(&ch);
++#else
+                 bool recovered=false;
+                 try{run_direct(&ch);}
+                 catch(...){
+@@ -839,6 +842,7 @@ size_t Engine::run_threaded(size_t budget,bool single_step,const void* const** t
+                     if(trace_head)trace_finish();
+ #endif
+                     recovered=true;direct_recover(ch.input->payload,direct_log_used,std::current_exception());}
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+                 if(trace_head)trace_finish();
+ #endif
+@@ -849,7 +853,11 @@ size_t Engine::run_threaded(size_t budget,bool single_step,const void* const** t
+ #if OPENVITA_CPU_OPT_TERMINAL_LINK
+                 last_link=ch.last_link;
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++                if(ch.restarted)goto block_done;
++#else
+                 if(recovered)goto block_done;
++#endif
+                 goto next_block;
+             }
+         }
+@@ -1297,7 +1305,12 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     const PrivateExecutable* input=chain->input;
+     const Program* pp=&input->payload;
+     const DirectOp* dop=nullptr;
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++#define D_LOG_START() do{}while(0)
++#else
+     DirectAccess* LG=direct_log.data();
++#define D_LOG_START() LG=direct_log.data()
++#endif
+ #if OPENVITA_CPU_OPT_HOST_FPCR
+ #define d_hfp host_fp_on()
+ #endif
+@@ -1310,7 +1323,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+     const DirectOp* d_seam=nullptr;
+ #endif
+-#if OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
++#if OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE && !OPENVITA_CPU_OPT_DIRECT_PRECISE
+     bool fe_snapshot=false;uint8_t fe_lo=0,fe_hi=0;
+ #endif
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY
+@@ -1366,7 +1379,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     d_enter: __attribute__((unused));
+ #if OPENVITA_CPU_DIRECT_SELFCHECK
+         direct_snap=state;
+-#else
++#elif !OPENVITA_CPU_OPT_DIRECT_PRECISE
+         if(input->direct_snapshot) {
+             direct_snap_lo=input->direct_ext_lo;direct_snap_hi=input->direct_ext_hi;
+             std::memcpy(direct_snap.r.data(),state.r.data(),sizeof(state.r));
+@@ -1380,7 +1393,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+         direct_counters.direct_records+=input->direct.size()+input->direct_island_records;
+         if((++direct_profile_ticks&((uint64_t(1)<<20)-1))==0)dump_direct_profile();
+ #endif
+-        LG=direct_log.data();
++        D_LOG_START();
+         goto *dop->h;
+ #if OPENVITA_CPU_OPT_DIRECT_RAMCACHE
+ #define D_PAGE(a_,n_) ({const uint32_t pa_=(a_);!(pa_&((n_)-1u))&&uint64_t(uint32_t(pa_-drc_min))<drc_range&& \
+@@ -1408,7 +1421,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #undef D_TRAPS
+ #undef D_COND_OK
+ #undef D_REFRESH
+-#if OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE
++#if OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE && !OPENVITA_CPU_OPT_DIRECT_PRECISE
+     d_fast_entry:
+         if(fe_snapshot) {
+             direct_snap_lo=fe_lo;direct_snap_hi=fe_hi;
+@@ -1420,9 +1433,14 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+         goto *dop->h;
+ #endif
+     } catch(...) {
++#if OPENVITA_CPU_OPT_DIRECT_PRECISE
++        if(direct_restart(input,dop)){chain->last_link=nullptr;chain->restarted=true;return;}
++#else
+         direct_log_used=size_t(LG-direct_log.data());
++#endif
+         throw;
+     }
++#undef D_LOG_START
+ #if OPENVITA_CPU_OPT_HOST_FPCR
+ #undef d_hfp
+ #endif

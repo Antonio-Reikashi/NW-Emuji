@@ -1,0 +1,12 @@
+diff --git a/vita3k/modules/firmware_hle.h b/vita3k/modules/firmware_hle.h
+index c54eee85c7..d0142b745e 100644
+--- a/vita3k/modules/firmware_hle.h
++++ b/vita3k/modules/firmware_hle.h
+@@ -9,6 +9,7 @@ namespace firmware_hle {
+ inline bool has_service(std::string_view path) {
+     return path == "vs0:sys/external/libsystemgesture.suprx"
+         || path == "vs0:sys/external/libfiber.suprx"
++        || path == "vs0:sys/external/libpgf.suprx"
+         || path == "vs0:sys/external/libpvf.suprx"
+         || path == "vs0:sys/external/libsceavplayer.suprx";
+ }

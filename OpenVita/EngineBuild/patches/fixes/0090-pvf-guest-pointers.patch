@@ -1,0 +1,466 @@
+diff --git a/vita3k/modules/ScePvf/ScePvfHLE.cpp b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+index 22f2705e7c..1591ea04df 100644
+--- a/vita3k/modules/ScePvf/ScePvfHLE.cpp
++++ b/vita3k/modules/ScePvf/ScePvfHLE.cpp
+@@ -35,6 +35,8 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
++#include <string>
+ #include <vector>
+ 
+ TRACY_MODULE_NAME(ScePvf);
+@@ -221,6 +223,40 @@ static void set_error(uint32_t *error, uint32_t value) {
+         *error = value;
+ }
+ 
++template <class T>
++static bool guest_valid(const MemState &mem, Ptr<T> ptr) {
++    return ptr && ptr.address() % alignof(T) == 0 && is_valid_addr_len(mem, ptr.address(), sizeof(T));
++}
++
++using ErrorOut = Ptr<uint32_t>;
++
++static uint32_t *error_slot(EmuEnvState &emuenv, ErrorOut error) {
++    return guest_valid(emuenv.mem, error) ? error.get(emuenv.mem) : nullptr;
++}
++
++static std::optional<std::string> guest_path(const MemState &mem, Ptr<const char> text) {
++    std::string path;
++    for (uint32_t i = 0; text && i < 1024; ++i) {
++        const uint64_t address = uint64_t(text.address()) + i;
++        if (address > UINT32_MAX || !is_valid_addr_len(mem, Address(address), 1))
++            return std::nullopt;
++        const char c = *Ptr<const char>(Address(address)).get(mem);
++        if (!c)
++            return path;
++        path += c;
++    }
++    return std::nullopt;
++}
++
++static int system_font_at(const std::string &path) {
++    for (int i = 0; i < system_font_count; ++i) {
++        if (path == std::string("sa0:/data/font/pvf/") + system_fonts[i].file_name
++            || path == std::string("sa0:data/font/pvf/") + system_fonts[i].file_name)
++            return i;
++    }
++    return -1;
++}
++
+ static void fill_style(ScePvfFontStyleInfo &style, const SystemFont &font) {
+     style = {};
+     style.weight = font.bold ? 700.0f : 400.0f;
+@@ -360,23 +396,23 @@ static bool draw(EmuEnvState &emuenv, const PvfState &state, const Font &font, i
+     return hle_font::draw_glyph(font.face, glyph, size_of(state, font), target, image.xPos64 / 64.0f, image.yPos64 / 64.0f, clip_x, clip_y, clip_w, clip_h);
+ }
+ 
+-EXPORT(Address, scePvfNewLib, const ScePvfInitRec *initParam, uint32_t *errorCode) {
++EXPORT(Address, scePvfNewLib, Ptr<const ScePvfInitRec> initParam, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfNewLib, initParam, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    if (!initParam) {
+-        set_error(errorCode, SCE_PVF_ERROR_ARG);
++    if (!guest_valid(emuenv.mem, initParam)) {
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_ARG);
+         return 0;
+     }
+     const Address handle = alloc(emuenv.mem, 0x40, "ScePvfLib");
+     if (!handle) {
+-        set_error(errorCode, SCE_PVF_ERROR_NOMEMORY);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_NOMEMORY);
+         return 0;
+     }
+     Library lib;
+-    lib.max_fonts = initParam->maxNumFonts;
++    lib.max_fonts = initParam.get(emuenv.mem)->maxNumFonts;
+     state->libs[handle] = lib;
+-    set_error(errorCode, 0);
++    set_error(error_slot(emuenv, errorCode), 0);
+     return handle;
+ }
+ 
+@@ -438,28 +474,31 @@ EXPORT(int, scePvfSetAltCharacterCode, Address libID, uint16_t charCode) {
+     return 0;
+ }
+ 
+-EXPORT(int, scePvfGetNumFontList, Address libID, uint32_t *errorCode) {
++EXPORT(int, scePvfGetNumFontList, Address libID, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfGetNumFontList, libID, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     if (!state->libs.contains(libID)) {
+-        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_LIBID);
+         return 0;
+     }
+-    set_error(errorCode, 0);
++    set_error(error_slot(emuenv, errorCode), 0);
+     return system_font_count;
+ }
+ 
+-EXPORT(int, scePvfGetFontList, Address libID, ScePvfFontStyleInfo *fontStyleInfo, int arraySize) {
++EXPORT(int, scePvfGetFontList, Address libID, Ptr<ScePvfFontStyleInfo> fontStyleInfo, int arraySize) {
+     TRACY_FUNC(scePvfGetFontList, libID, fontStyleInfo, arraySize);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     if (!state->libs.contains(libID))
+         return RET_ERROR(SCE_PVF_ERROR_LIBID);
+-    if (!fontStyleInfo || arraySize < 0)
++    if (!fontStyleInfo || arraySize < 0 || fontStyleInfo.address() % alignof(ScePvfFontStyleInfo))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
+-    for (int i = 0; i < std::min(arraySize, system_font_count); ++i)
+-        fill_style(fontStyleInfo[i], system_fonts[i]);
++    const int count = std::min(arraySize, system_font_count);
++    if (count && !is_valid_addr_len(emuenv.mem, fontStyleInfo.address(), count * sizeof(ScePvfFontStyleInfo)))
++        return RET_ERROR(SCE_PVF_ERROR_ARG);
++    for (int i = 0; i < count; ++i)
++        fill_style(fontStyleInfo.get(emuenv.mem)[i], system_fonts[i]);
+     return 0;
+ }
+ 
+@@ -486,62 +525,62 @@ static int best_system_font(const ScePvfFontStyleInfo &request) {
+     return best;
+ }
+ 
+-EXPORT(int, scePvfFindOptimumFont, Address libID, const ScePvfFontStyleInfo *fontStyleInfo, uint32_t *errorCode) {
++EXPORT(int, scePvfFindOptimumFont, Address libID, Ptr<const ScePvfFontStyleInfo> fontStyleInfo, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfFindOptimumFont, libID, fontStyleInfo, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     if (!state->libs.contains(libID)) {
+-        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_LIBID);
+         return -1;
+     }
+-    if (!fontStyleInfo) {
+-        set_error(errorCode, SCE_PVF_ERROR_ARG);
++    if (!guest_valid(emuenv.mem, fontStyleInfo)) {
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_ARG);
+         return -1;
+     }
+-    set_error(errorCode, 0);
+-    return best_system_font(*fontStyleInfo);
++    set_error(error_slot(emuenv, errorCode), 0);
++    return best_system_font(*fontStyleInfo.get(emuenv.mem));
+ }
+ 
+-EXPORT(int, scePvfFindFont, Address libID, const ScePvfFontStyleInfo *fontStyleInfo, uint32_t *errorCode) {
++EXPORT(int, scePvfFindFont, Address libID, Ptr<const ScePvfFontStyleInfo> fontStyleInfo, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfFindFont, libID, fontStyleInfo, errorCode);
+     return CALL_EXPORT(scePvfFindOptimumFont, libID, fontStyleInfo, errorCode);
+ }
+ 
+-EXPORT(int, scePvfGetFontInfoByIndexNumber, Address libID, ScePvfFontStyleInfo *fontStyleInfo, int fontIndex) {
++EXPORT(int, scePvfGetFontInfoByIndexNumber, Address libID, Ptr<ScePvfFontStyleInfo> fontStyleInfo, int fontIndex) {
+     TRACY_FUNC(scePvfGetFontInfoByIndexNumber, libID, fontStyleInfo, fontIndex);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     if (!state->libs.contains(libID))
+         return RET_ERROR(SCE_PVF_ERROR_LIBID);
+-    if (!fontStyleInfo || fontIndex < 0 || fontIndex >= system_font_count)
++    if (!guest_valid(emuenv.mem, fontStyleInfo) || fontIndex < 0 || fontIndex >= system_font_count)
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
+-    fill_style(*fontStyleInfo, system_fonts[fontIndex]);
++    fill_style(*fontStyleInfo.get(emuenv.mem), system_fonts[fontIndex]);
+     return 0;
+ }
+ 
+-EXPORT(Address, scePvfOpen, Address libID, int fontIndex, uint32_t mode, uint32_t *errorCode) {
++EXPORT(Address, scePvfOpen, Address libID, int fontIndex, uint32_t mode, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfOpen, libID, fontIndex, mode, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    return open_system_font(emuenv, *state, libID, fontIndex, errorCode);
++    return open_system_font(emuenv, *state, libID, fontIndex, error_slot(emuenv, errorCode));
+ }
+ 
+-static Address open_user_file(EmuEnvState &emuenv, Address lib, const char *filename, unsigned index, uint32_t *error) {
+-    if (!filename) {
++static Address open_user_file(EmuEnvState &emuenv, Address lib, Ptr<const char> filename, unsigned index, uint32_t *error) {
++    const auto path = guest_path(emuenv.mem, filename);
++    if (!path) {
+         set_error(error, SCE_PVF_ERROR_ARG);
+         return 0;
+     }
+-    const SceUID fd = open_file(emuenv.io, filename, SCE_O_RDONLY, emuenv.vita_fs_path, __func__);
++    const int system = index == 0 ? system_font_at(*path) : -1;
++    const auto open_substitute = [&] {
++        auto *state = emuenv.kernel.obj_store.get<PvfState>();
++        const std::lock_guard<std::mutex> lock(state->mutex);
++        return open_system_font(emuenv, *state, lib, system, error);
++    };
++    const SceUID fd = open_file(emuenv.io, path->c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, __func__);
+     if (fd < 0) {
+-        if (fd == int(SCE_ERROR_ERRNO_ENOENT) && index == 0) {
+-            for (int i = 0; i < system_font_count; ++i) {
+-                if (std::string("sa0:/data/font/pvf/") + system_fonts[i].file_name == filename || std::string("sa0:data/font/pvf/") + system_fonts[i].file_name == filename) {
+-                    auto *state = emuenv.kernel.obj_store.get<PvfState>();
+-                    const std::lock_guard<std::mutex> lock(state->mutex);
+-                    return open_system_font(emuenv, *state, lib, i, error);
+-                }
+-            }
+-        }
++        if (fd == int(SCE_ERROR_ERRNO_ENOENT) && system >= 0)
++            return open_substitute();
+         set_error(error, fd == int(SCE_ERROR_ERRNO_ENOENT) ? SCE_PVF_ERROR_NOFILE : SCE_PVF_ERROR_FILEOPEN);
+         return 0;
+     }
+@@ -553,15 +592,20 @@ static Address open_user_file(EmuEnvState &emuenv, Address lib, const char *file
+             data->clear();
+     }
+     close_file(emuenv.io, fd, __func__);
+-    return open_user_data(emuenv, lib, std::move(data), filename, index, error);
++    uint32_t status = 0;
++    const Address handle = open_user_data(emuenv, lib, std::move(data), path->c_str(), index, &status);
++    if (!handle && status == SCE_PVF_ERROR_FILEOPEN && system >= 0)
++        return open_substitute();
++    set_error(error, status);
++    return handle;
+ }
+ 
+-EXPORT(Address, scePvfOpenUserFile, Address libID, const char *filename, uint32_t mode, uint32_t *errorCode) {
+-    return open_user_file(emuenv, libID, filename, 0, errorCode);
++EXPORT(Address, scePvfOpenUserFile, Address libID, Ptr<const char> filename, uint32_t mode, ErrorOut errorCode) {
++    return open_user_file(emuenv, libID, filename, 0, error_slot(emuenv, errorCode));
+ }
+ 
+-EXPORT(Address, scePvfOpenUserFileWithSubfontIndex, Address libID, const char *filename, uint32_t mode, uint32_t subFontIndex, uint32_t *errorCode) {
+-    return open_user_file(emuenv, libID, filename, subFontIndex, errorCode);
++EXPORT(Address, scePvfOpenUserFileWithSubfontIndex, Address libID, Ptr<const char> filename, uint32_t mode, uint32_t subFontIndex, ErrorOut errorCode) {
++    return open_user_file(emuenv, libID, filename, subFontIndex, error_slot(emuenv, errorCode));
+ }
+ 
+ static Address open_memory(EmuEnvState &emuenv, Address lib, Ptr<const uint8_t> addr, uint32_t size,
+@@ -574,26 +618,26 @@ static Address open_memory(EmuEnvState &emuenv, Address lib, Ptr<const uint8_t>
+     return open_user_data(emuenv, lib, std::make_shared<std::vector<uint8_t>>(src, src + size), "", index, error);
+ }
+ 
+-EXPORT(Address, scePvfOpenUserMemory, Address libID, Ptr<const uint8_t> addr, uint32_t size, uint32_t *errorCode) {
+-    return open_memory(emuenv, libID, addr, size, 0, errorCode);
++EXPORT(Address, scePvfOpenUserMemory, Address libID, Ptr<const uint8_t> addr, uint32_t size, ErrorOut errorCode) {
++    return open_memory(emuenv, libID, addr, size, 0, error_slot(emuenv, errorCode));
+ }
+ 
+-EXPORT(Address, scePvfOpenUserMemoryWithSubfontIndex, Address libID, Ptr<const uint8_t> addr, uint32_t size, uint32_t subFontIndex, uint32_t *errorCode) {
+-    return open_memory(emuenv, libID, addr, size, subFontIndex, errorCode);
++EXPORT(Address, scePvfOpenUserMemoryWithSubfontIndex, Address libID, Ptr<const uint8_t> addr, uint32_t size, uint32_t subFontIndex, ErrorOut errorCode) {
++    return open_memory(emuenv, libID, addr, size, subFontIndex, error_slot(emuenv, errorCode));
+ }
+ 
+-EXPORT(Address, scePvfOpenDefaultJapaneseFontOnSharedMemory, Address libID, uint32_t *errorCode) {
++EXPORT(Address, scePvfOpenDefaultJapaneseFontOnSharedMemory, Address libID, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfOpenDefaultJapaneseFontOnSharedMemory, libID, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    return open_system_font(emuenv, *state, libID, 2, errorCode);
++    return open_system_font(emuenv, *state, libID, 2, error_slot(emuenv, errorCode));
+ }
+ 
+-EXPORT(Address, scePvfOpenDefaultLatinFontOnSharedMemory, Address libID, uint32_t *errorCode) {
++EXPORT(Address, scePvfOpenDefaultLatinFontOnSharedMemory, Address libID, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfOpenDefaultLatinFontOnSharedMemory, libID, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+-    return open_system_font(emuenv, *state, libID, 0, errorCode);
++    return open_system_font(emuenv, *state, libID, 0, error_slot(emuenv, errorCode));
+ }
+ 
+ EXPORT(int, scePvfClose, Address fontID) {
+@@ -666,13 +710,14 @@ EXPORT(uint32_t, scePvfIsElement, Address fontID, uint16_t charCode) {
+     return font && font->face.glyph(charCode, 0) != 0 ? 1 : 0;
+ }
+ 
+-EXPORT(int, scePvfGetFontInfo, Address fontID, ScePvfFontInfo *fontInfo) {
+-    TRACY_FUNC(scePvfGetFontInfo, fontID, fontInfo);
++EXPORT(int, scePvfGetFontInfo, Address fontID, Ptr<ScePvfFontInfo> info) {
++    TRACY_FUNC(scePvfGetFontInfo, fontID, info);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const Font *font = find_font(*state, fontID);
+-    if (!font || !fontInfo)
++    if (!font || !guest_valid(emuenv.mem, info))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
++    ScePvfFontInfo *const fontInfo = info.get(emuenv.mem);
+     const auto m = hle_font::font_metrics(font->face, size_of(*state, *font));
+     *fontInfo = {};
+     auto &f = fontInfo->maxFGlyphMetrics;
+@@ -702,13 +747,14 @@ EXPORT(int, scePvfGetFontInfo, Address fontID, ScePvfFontInfo *fontInfo) {
+     return 0;
+ }
+ 
+-EXPORT(int, scePvfGetCharInfo, Address fontID, uint16_t charCode, ScePvfCharInfo *charInfo) {
+-    TRACY_FUNC(scePvfGetCharInfo, fontID, charCode, charInfo);
++EXPORT(int, scePvfGetCharInfo, Address fontID, uint16_t charCode, Ptr<ScePvfCharInfo> info) {
++    TRACY_FUNC(scePvfGetCharInfo, fontID, charCode, info);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const Font *font = find_font(*state, fontID);
+-    if (!font || !charInfo)
++    if (!font || !guest_valid(emuenv.mem, info))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
++    ScePvfCharInfo *const charInfo = info.get(emuenv.mem);
+     const int glyph = glyph_for(*state, *font, charCode);
+     if (!glyph)
+         return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
+@@ -716,13 +762,14 @@ EXPORT(int, scePvfGetCharInfo, Address fontID, uint16_t charCode, ScePvfCharInfo
+     return 0;
+ }
+ 
+-EXPORT(int, scePvfGetCharImageRect, Address fontID, uint16_t charCode, ScePvfIrect *rect) {
+-    TRACY_FUNC(scePvfGetCharImageRect, fontID, charCode, rect);
++EXPORT(int, scePvfGetCharImageRect, Address fontID, uint16_t charCode, Ptr<ScePvfIrect> out) {
++    TRACY_FUNC(scePvfGetCharImageRect, fontID, charCode, out);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const Font *font = find_font(*state, fontID);
+-    if (!font || !rect)
++    if (!font || !guest_valid(emuenv.mem, out))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
++    ScePvfIrect *const rect = out.get(emuenv.mem);
+     const int glyph = glyph_for(*state, *font, charCode);
+     if (!glyph)
+         return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
+@@ -733,13 +780,14 @@ EXPORT(int, scePvfGetCharImageRect, Address fontID, uint16_t charCode, ScePvfIre
+     return 0;
+ }
+ 
+-EXPORT(int, scePvfGetKerningInfo, Address fontID, uint16_t leftCharCode, uint16_t rightCharCode, ScePvfKerningInfo *pKerningInfo) {
+-    TRACY_FUNC(scePvfGetKerningInfo, fontID, leftCharCode, rightCharCode, pKerningInfo);
++EXPORT(int, scePvfGetKerningInfo, Address fontID, uint16_t leftCharCode, uint16_t rightCharCode, Ptr<ScePvfKerningInfo> out) {
++    TRACY_FUNC(scePvfGetKerningInfo, fontID, leftCharCode, rightCharCode, out);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const Font *font = find_font(*state, fontID);
+-    if (!font || !pKerningInfo)
++    if (!font || !guest_valid(emuenv.mem, out))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
++    ScePvfKerningInfo *const pKerningInfo = out.get(emuenv.mem);
+     const float x = hle_font::kerning(font->face, leftCharCode, rightCharCode, size_of(*state, *font));
+     *pKerningInfo = {};
+     pKerningInfo->xOffset = x;
+@@ -747,81 +795,83 @@ EXPORT(int, scePvfGetKerningInfo, Address fontID, uint16_t leftCharCode, uint16_
+     return 0;
+ }
+ 
+-EXPORT(int, scePvfGetCharGlyphImage, Address fontID, uint16_t charCode, const ScePvfUserImageBufferRec *imageBuffer) {
+-    TRACY_FUNC(scePvfGetCharGlyphImage, fontID, charCode, imageBuffer);
++EXPORT(int, scePvfGetCharGlyphImage, Address fontID, uint16_t charCode, Ptr<const ScePvfUserImageBufferRec> image) {
++    TRACY_FUNC(scePvfGetCharGlyphImage, fontID, charCode, image);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const Font *font = find_font(*state, fontID);
+-    if (!font || !imageBuffer)
++    if (!font || !guest_valid(emuenv.mem, image))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const ScePvfUserImageBufferRec *const imageBuffer = image.get(emuenv.mem);
+     const int glyph = glyph_for(*state, *font, charCode);
+     if (!glyph)
+         return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
+     return draw(emuenv, *state, *font, glyph, *imageBuffer, 0, 0, imageBuffer->rect.width, imageBuffer->rect.height) ? 0 : RET_ERROR(SCE_PVF_ERROR_ARG);
+ }
+ 
+-EXPORT(int, scePvfGetCharGlyphImage_Clip, Address fontID, uint16_t charCode, const ScePvfUserImageBufferRec *imageBuffer, int32_t clipX, int32_t clipY, uint32_t clipWidth, uint32_t clipHeight) {
+-    TRACY_FUNC(scePvfGetCharGlyphImage_Clip, fontID, charCode, imageBuffer, clipX, clipY, clipWidth, clipHeight);
++EXPORT(int, scePvfGetCharGlyphImage_Clip, Address fontID, uint16_t charCode, Ptr<const ScePvfUserImageBufferRec> image, int32_t clipX, int32_t clipY, uint32_t clipWidth, uint32_t clipHeight) {
++    TRACY_FUNC(scePvfGetCharGlyphImage_Clip, fontID, charCode, image, clipX, clipY, clipWidth, clipHeight);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const Font *font = find_font(*state, fontID);
+-    if (!font || !imageBuffer)
++    if (!font || !guest_valid(emuenv.mem, image))
+         return RET_ERROR(SCE_PVF_ERROR_ARG);
++    const ScePvfUserImageBufferRec *const imageBuffer = image.get(emuenv.mem);
+     const int glyph = glyph_for(*state, *font, charCode);
+     if (!glyph)
+         return RET_ERROR(SCE_PVF_ERROR_NOGLYPH);
+     return draw(emuenv, *state, *font, glyph, *imageBuffer, clipX, clipY, clipWidth, clipHeight) ? 0 : RET_ERROR(SCE_PVF_ERROR_ARG);
+ }
+ 
+-EXPORT(float, scePvfPixelToPointH, Address libID, float pixel, uint32_t *errorCode) {
++EXPORT(float, scePvfPixelToPointH, Address libID, float pixel, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfPixelToPointH, libID, pixel, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const auto it = state->libs.find(libID);
+     if (it == state->libs.end()) {
+-        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_LIBID);
+         return 0.0f;
+     }
+-    set_error(errorCode, 0);
++    set_error(error_slot(emuenv, errorCode), 0);
+     return pixel * 72.0f / it->second.h_res;
+ }
+ 
+-EXPORT(float, scePvfPixelToPointV, Address libID, float pixel, uint32_t *errorCode) {
++EXPORT(float, scePvfPixelToPointV, Address libID, float pixel, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfPixelToPointV, libID, pixel, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const auto it = state->libs.find(libID);
+     if (it == state->libs.end()) {
+-        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_LIBID);
+         return 0.0f;
+     }
+-    set_error(errorCode, 0);
++    set_error(error_slot(emuenv, errorCode), 0);
+     return pixel * 72.0f / it->second.v_res;
+ }
+ 
+-EXPORT(float, scePvfPointToPixelH, Address libID, float point, uint32_t *errorCode) {
++EXPORT(float, scePvfPointToPixelH, Address libID, float point, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfPointToPixelH, libID, point, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const auto it = state->libs.find(libID);
+     if (it == state->libs.end()) {
+-        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_LIBID);
+         return 0.0f;
+     }
+-    set_error(errorCode, 0);
++    set_error(error_slot(emuenv, errorCode), 0);
+     return point * it->second.h_res / 72.0f;
+ }
+ 
+-EXPORT(float, scePvfPointToPixelV, Address libID, float point, uint32_t *errorCode) {
++EXPORT(float, scePvfPointToPixelV, Address libID, float point, ErrorOut errorCode) {
+     TRACY_FUNC(scePvfPointToPixelV, libID, point, errorCode);
+     auto *state = emuenv.kernel.obj_store.get<PvfState>();
+     const std::lock_guard<std::mutex> lock(state->mutex);
+     const auto it = state->libs.find(libID);
+     if (it == state->libs.end()) {
+-        set_error(errorCode, SCE_PVF_ERROR_LIBID);
++        set_error(error_slot(emuenv, errorCode), SCE_PVF_ERROR_LIBID);
+         return 0.0f;
+     }
+-    set_error(errorCode, 0);
++    set_error(error_slot(emuenv, errorCode), 0);
+     return point * it->second.v_res / 72.0f;
+ }
+ 
+diff --git a/vita3k/modules/firmware_hle.h b/vita3k/modules/firmware_hle.h
+index a2623ce70f..bcbfff451e 100644
+--- a/vita3k/modules/firmware_hle.h
++++ b/vita3k/modules/firmware_hle.h
+@@ -7,12 +7,15 @@
+ 
+ namespace firmware_hle {
+ inline bool has_service(std::string_view path) {
++#ifdef __APPLE__
++    if (path == "vs0:sys/external/libpvf.suprx")
++        return true;
++#endif
+     return path == "vs0:sys/external/libsystemgesture.suprx"
+         || path == "vs0:sys/external/libfiber.suprx"
+         || path == "vs0:sys/external/libsas.suprx"
+         || path == "vs0:sys/external/libpgf.suprx"
+         || path == "vs0:sys/external/adhoc_matching.suprx"
+-        || path == "vs0:sys/external/libpvf.suprx"
+         || path == "vs0:sys/external/libsceavplayer.suprx";
+ }
+ 

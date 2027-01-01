@@ -1,0 +1,147 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index ec6b8780f6..7270ceb2fa 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -108,6 +108,9 @@
+     OPENVITA_CPU_OPT_DIRECT_PRECISE && OPENVITA_CPU_OPT_DIRECT_HOSTFLAGS && OPENVITA_CPU_OPT_RUN_BATCH && !OPENVITA_CPU_OPT_DIRECT_TRACE && \
+     !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE)
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_NZCV
++#define OPENVITA_CPU_OPT_DIRECT_NZCV OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_RUNS
+ #define OPENVITA_CPU_OPT_DIRECT_RUNS (OPENVITA_CPU_OPT_DIRECT_VBULK && OPENVITA_CPU_OPT_DIRECT_PRECISE && \
+     OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK && OPENVITA_CPU_OPT_STRICT_MONITOR && OPENVITA_CPU_OPT_HOST_FPCR)
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index ddc300434b..cb94fd329d 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -3,10 +3,22 @@
+ #define DR state.r
+ #define DE state.ext
+ #define DCP state.cpsr
+-#define DCIN ((state.cpsr>>29)&1u)
++#if OPENVITA_CPU_OPT_DIRECT_NZCV
++#define D_NZCV d_nzcv
++#define D_PUT_NZCV() do{DCP=(DCP&0x0fffffffu)|d_nzcv;}while(0)
++#define D_GET_NZCV() do{d_nzcv=DCP&0xf0000000u;}while(0)
++#define D_SETNZ(r_) d_nzcv=(d_nzcv&0x30000000u)|((r_)&0x80000000u)|(uint32_t((r_)==0)<<30)
++#define D_SETNZC(r_,c_) d_nzcv=(d_nzcv&0x10000000u)|((r_)&0x80000000u)|(uint32_t((r_)==0)<<30)|(uint32_t(c_)<<29)
++#define D_SETNZCV(f_) d_nzcv=(f_)
++#else
++#define D_NZCV DCP
++#define D_PUT_NZCV() ((void)0)
++#define D_GET_NZCV() ((void)0)
+ #define D_SETNZ(r_) DCP=(DCP&0x3fffffffu)|((r_)&0x80000000u)|(uint32_t((r_)==0)<<30)
+ #define D_SETNZC(r_,c_) DCP=(DCP&0x1fffffffu)|((r_)&0x80000000u)|(uint32_t((r_)==0)<<30)|(uint32_t(c_)<<29)
+ #define D_SETNZCV(f_) DCP=(DCP&0x0fffffffu)|(f_)
++#endif
++#define DCIN ((D_NZCV>>29)&1u)
+ #if defined(OPENVITA_CPU_FIX_BX_UPPER) && OPENVITA_CPU_FIX_BX_UPPER
+ #define D_BXWRITEPC(v_) do{const uint32_t bx_=(v_);DCP=(DCP&~A32::LocationDescriptor::CPSR_MODE_MASK)|(input->direct_end_mode&~0x20u)|((bx_&1u)<<5); \
+         DR[15]=bx_&((bx_&1u)?~1u:~3u);}while(0)
+@@ -81,14 +93,14 @@
+         goto L_D_END;}while(0)
+ #define D_END_WITH(nzcv_) do{++dop;D_TAKE_SIDE((D_IF_MASK(dop)>>((nzcv_)>>28))&1u);}while(0)
+     L_D_END_IF:
+-        D_TAKE_SIDE((D_IF_MASK(dop)>>(DCP>>28))&1u);
++        D_TAKE_SIDE((D_IF_MASK(dop)>>(D_NZCV>>28))&1u);
+ #define D_COMPARE_IF(Y_,SUBF) {uint32_t r_;const uint32_t f_=d_awc_fixed<SUBF>(DR[dop->n],Y_,r_);(void)r_;D_SETNZCV(f_);D_END_WITH(f_);}
+     L_D_CMP_I_IF:D_COMPARE_IF(dop->imm,true)
+     L_D_CMP_R_IF:D_COMPARE_IF(DR[dop->m],true)
+     L_D_CMN_I_IF:D_COMPARE_IF(dop->imm,false)
+ #undef D_COMPARE_IF
+-    L_D_TST_I_IF:{const uint32_t r=DR[dop->n]&dop->imm;const uint32_t c_=dop->x==2?DCIN:dop->x;D_SETNZC(r,c_);D_END_WITH(DCP);}
+-    L_D_TST_R_IF:{const uint32_t r=DR[dop->n]&DR[dop->m];D_SETNZ(r);D_END_WITH(DCP);}
++    L_D_TST_I_IF:{const uint32_t r=DR[dop->n]&dop->imm;const uint32_t c_=dop->x==2?DCIN:dop->x;D_SETNZC(r,c_);D_END_WITH(D_NZCV);}
++    L_D_TST_R_IF:{const uint32_t r=DR[dop->n]&DR[dop->m];D_SETNZ(r);D_END_WITH(D_NZCV);}
+ #undef D_END_WITH
+ #undef D_IF_MASK
+     L_D_END_BIT:
+@@ -128,7 +140,7 @@
+     d_end_common:
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+-        D_FLUSH_STEPS();chain->input=input;pp=&input->payload;
++        D_FLUSH_STEPS();D_PUT_NZCV();chain->input=input;pp=&input->payload;
+         d_edges=reinterpret_cast<DirectEdge*>(const_cast<DirectOp*>(dop+1+4*size_t(dop->imm)));
+         d_edge=nullptr;
+ #endif
+@@ -398,7 +410,7 @@
+     L_D_END_LINK:{
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+         D_TAKE_EDGE(D_EDGES(),DR[15]=fe_->pc);
+-        D_FLUSH_STEPS();chain->input=input;d_edge=const_cast<DirectEdge*>(D_EDGES());
++        D_FLUSH_STEPS();D_PUT_NZCV();chain->input=input;d_edge=const_cast<DirectEdge*>(D_EDGES());
+ #endif
+         DirectLinkSlot* sl=reinterpret_cast<DirectLinkSlot*>(const_cast<DirectOp*>(dop+1));
+ #if OPENVITA_CPU_DIRECT_SELFCHECK
+@@ -537,7 +549,9 @@
+ #endif
+     L_D_ISLAND:{
+         const Program& isl=input->direct_islands[dop->imm]->payload;
++        D_PUT_NZCV();
+         for(size_t i=0;i<isl.ops.size();i++)execute_one_certified(isl,i);
++        D_GET_NZCV();
+         DN();
+     }
+     L_D_ISLAND_RET:
+@@ -995,7 +1009,7 @@
+ #undef D_VFP_W
+ #undef D_FPS
+ #undef D_HFP_OFF
+-    L_D_VMRS_APSR:DCP=(DCP&0x0fffffffu)|(state.fpscr&0xf0000000u);DN();
++    L_D_VMRS_APSR:D_SETNZCV(state.fpscr&0xf0000000u);DN();
+     L_D_VMOV_RS:DR[dop->d]=DE[dop->n];DN();
+     L_D_VMOV_SR:DE[dop->d]=DR[dop->n];DN();
+ 
+@@ -1331,6 +1345,7 @@
+ #undef DE
+ #undef DCP
+ #undef DCIN
++#undef D_NZCV
+ #undef D_SETNZ
+ #undef D_SETNZC
+ #undef D_SETNZCV
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index b581f22697..e9b73fe66b 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1417,6 +1417,9 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #endif
+ #define D_FIND_EPOCH() (link_epoch=d_traps?0:find_link_epoch(d_aux,d_frame))
+     D_FIND_EPOCH();
++#if OPENVITA_CPU_OPT_DIRECT_NZCV
++    uint32_t d_nzcv=state.cpsr&0xf0000000u;
++#endif
+ #else
+ #define D_FIND_EPOCH() ((void)0)
+ #endif
+@@ -1426,7 +1429,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #define D_SCRATCH_OPS d_scratch
+ #define D_TRAPS d_traps
+ #define D_COND_OK(c_) ((c_)==14u||th_condition((c_),DCP))
+-#define D_REFRESH() do{d_aux=(state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u);d_traps=state.fpscr&0x00009f00u;D_FIND_EPOCH();}while(0)
++#define D_REFRESH() do{d_aux=(state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u);d_traps=state.fpscr&0x00009f00u;D_FIND_EPOCH();D_GET_NZCV();}while(0)
+ #else
+ #define D_MEMO_AUX ((state.fpscr&A32::LocationDescriptor::FPSCR_MODE_MASK)|(chain->single_step?4u:0u))
+ #define D_FRAME reinterpret_cast<uintptr_t>(scratch.data())
+@@ -1501,6 +1504,8 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #undef D_EDGE
+ #undef D_ROOM
+ #undef D_FILL_EDGE
++#undef D_PUT_NZCV
++#undef D_GET_NZCV
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+ #undef D_TAKE_EDGE
+ #undef D_EDGES
+@@ -1519,6 +1524,9 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+     } catch(...) {
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+         D_FLUSH_STEPS();chain->input=input;
++#if OPENVITA_CPU_OPT_DIRECT_NZCV
++        state.cpsr=(state.cpsr&0x0fffffffu)|d_nzcv;
++#endif
+ #undef D_FLUSH_STEPS
+ #endif
+ #undef D_FIND_EPOCH

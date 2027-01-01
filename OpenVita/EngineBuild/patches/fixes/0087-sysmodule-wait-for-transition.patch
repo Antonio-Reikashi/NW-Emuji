@@ -1,0 +1,148 @@
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index 42f7ebbb14..c0b7eb00f2 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -39,6 +39,7 @@
+ #include <map>
+ #include <mutex>
+ #include <optional>
++#include <thread>
+ #include <vector>
+ 
+ struct ThreadState;
+@@ -77,6 +78,11 @@ struct CodecEngineBlock {
+ 
+ using LoadedSysmodules = std::map<SceSysmoduleModuleId, std::vector<SceUID>>;
+ using LoadedInternalSysmodules = std::vector<SceSysmoduleInternalModuleId>;
++struct SysmoduleTransitionEntry {
++    const std::vector<const char *> *paths;
++    SceUID owner;
++    std::thread::id host;
++};
+ 
+ struct CorenumAllocator {
+     BitmapAllocator alloc;
+@@ -127,7 +133,9 @@ struct KernelState {
+     void *jni_activity;
+ 
+     SceKernelModuleInfoPtrs loaded_modules;
+-    std::map<uint32_t, const std::vector<const char *> *> sysmodule_transitions;
++    std::map<uint32_t, SysmoduleTransitionEntry> sysmodule_transitions;
++    std::map<SceUID, SceUID> sysmodule_blocked_on;
++    std::condition_variable sysmodule_transition_ended;
+     LoadedSysmodules loaded_sysmodules;
+     LoadedInternalSysmodules loaded_internal_sysmodules;
+ 
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 72fd2496e8..6f64bfc21f 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -380,6 +380,25 @@ int unload_module(EmuEnvState &emuenv, SceUID module_id) {
+     return unload_self(emuenv.kernel, emuenv.mem, *module);
+ }
+ 
++static SceUID current_guest_thread() {
++    const CPUState *cpu = get_current_cpu_state();
++    return cpu ? cpu->thread_id : 0;
++}
++
++static uint32_t run_module_callback(KernelState &kernel, const ThreadStateRef &thread, SceSize args, Ptr<const void> argp) {
++    const SceUID caller = current_guest_thread();
++    if (caller) {
++        const std::lock_guard lock(kernel.mutex);
++        kernel.sysmodule_blocked_on[caller] = thread->id;
++    }
++    const uint32_t ret = thread->start_and_wait(args, argp.cast<void>());
++    if (caller) {
++        const std::lock_guard lock(kernel.mutex);
++        kernel.sysmodule_blocked_on.erase(caller);
++    }
++    return ret;
++}
++
+ uint32_t start_module(EmuEnvState &emuenv, const SceKernelModuleInfo &module, SceSize args, Ptr<const void> argp) {
+     const auto module_start = module.start_entry;
+     if (module_start) {
+@@ -394,7 +413,7 @@ uint32_t start_module(EmuEnvState &emuenv, const SceKernelModuleInfo &module, Sc
+         if (!module_thread)
+             return SCE_KERNEL_START_FAILED;
+ 
+-        const uint32_t ret = module_thread->start_and_wait(args, argp.cast<void>());
++        const uint32_t ret = run_module_callback(emuenv.kernel, module_thread, args, argp);
+         module_thread->remove();
+ 
+         LOG_INFO("Module {} (at \"{}\") module_start returned {}", module_name, module.path, log_hex(ret));
+@@ -420,7 +439,7 @@ uint32_t stop_module(EmuEnvState &emuenv, const SceKernelModuleInfo &module, Sce
+         if (!module_thread)
+             return SCE_KERNEL_STOP_FAIL;
+ 
+-        const uint32_t ret = module_thread->start_and_wait(args, argp.cast<void>());
++        const uint32_t ret = run_module_callback(emuenv.kernel, module_thread, args, argp);
+         module_thread->remove();
+ 
+         LOG_INFO("Module {} (at \"{}\") module_stop returned {}", module_name, module.path, log_hex(ret));
+@@ -437,19 +456,48 @@ class SysmoduleTransition {
+     const uint32_t id;
+     bool acquired = false;
+ 
++    const SysmoduleTransitionEntry *conflict(const std::vector<const char *> &paths) const {
++        for (const auto &[active_id, active] : kernel.sysmodule_transitions) {
++            if (active_id == id)
++                return &active;
++            for (const char *name : paths) {
++                if (std::ranges::any_of(*active.paths, [name](const char *other) { return strcmp(other, name) == 0; }))
++                    return &active;
++            }
++        }
++        return nullptr;
++    }
++
++    bool waits_for_caller(const SysmoduleTransitionEntry &active, SceUID self) const {
++        if (!self)
++            return !active.owner && active.host == std::this_thread::get_id();
++        SceUID thread = active.owner;
++        for (size_t step = 0; thread && step <= kernel.sysmodule_blocked_on.size(); ++step) {
++            if (thread == self)
++                return true;
++            const auto next = kernel.sysmodule_blocked_on.find(thread);
++            if (next == kernel.sysmodule_blocked_on.end())
++                return false;
++            thread = next->second;
++        }
++        return false;
++    }
++
+ public:
+     SysmoduleTransition(KernelState &kernel, uint32_t id, const std::vector<const char *> &paths)
+         : kernel(kernel), id(id) {
+-        const std::lock_guard lock(kernel.mutex);
+-        for (const auto &[active_id, active_paths] : kernel.sysmodule_transitions) {
+-            if (active_id == id)
++        const SceUID self = current_guest_thread();
++        std::unique_lock lock(kernel.mutex);
++        while (const auto *active = conflict(paths)) {
++            if (waits_for_caller(*active, self))
+                 return;
+-            for (const char *name : paths) {
+-                if (std::ranges::any_of(*active_paths, [name](const char *active) { return strcmp(active, name) == 0; }))
+-                    return;
+-            }
++            if (self)
++                kernel.sysmodule_blocked_on[self] = active->owner;
++            kernel.sysmodule_transition_ended.wait(lock);
++            if (self)
++                kernel.sysmodule_blocked_on.erase(self);
+         }
+-        kernel.sysmodule_transitions.emplace(id, &paths);
++        kernel.sysmodule_transitions.emplace(id, SysmoduleTransitionEntry{ &paths, self, std::this_thread::get_id() });
+         acquired = true;
+     }
+ 
+@@ -460,6 +508,7 @@ public:
+         if (acquired) {
+             const std::lock_guard lock(kernel.mutex);
+             kernel.sysmodule_transitions.erase(id);
++            kernel.sysmodule_transition_ended.notify_all();
+         }
+     }
+ };

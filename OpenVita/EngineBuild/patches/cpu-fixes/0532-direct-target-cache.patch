@@ -1,0 +1,101 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 3536ee8..39b40f7 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -114,6 +114,9 @@
+ #ifndef OPENVITA_CPU_OPT_DIRECT_NZCV
+ #define OPENVITA_CPU_OPT_DIRECT_NZCV OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
++#define OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_RUNS
+ #define OPENVITA_CPU_OPT_DIRECT_RUNS (OPENVITA_CPU_OPT_DIRECT_VBULK && OPENVITA_CPU_OPT_DIRECT_PRECISE && \
+     OPENVITA_CPU_OPT_DIRECT_ALIGNED_STORE_CHECK && OPENVITA_CPU_OPT_STRICT_MONITOR && OPENVITA_CPU_OPT_HOST_FPCR)
+@@ -653,6 +656,10 @@ private:
+         e=LinkEpoch{++link_epoch_last,private_generation,frame,aux};
+         return e.id;
+     }
++    struct TargetSlot { uint64_t epoch = 0; const void* ops = nullptr; const void* next = nullptr; uint64_t stop_key = 0, location = ~uint64_t(0); };
++    static constexpr unsigned target_slots = 512;
++    std::unique_ptr<TargetSlot[]> target_cache;
++    static bool target_cache_default() noexcept;
+     struct PrivateLookup { uint64_t key = 0, generation = 0; const PrivateOwner* owner = nullptr; };
+     std::array<PrivateLookup, 2048> private_lookup{};
+     std::vector<PrivateOwner> private_retired;
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 3f838e1..101a221 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -1441,6 +1441,12 @@ void Engine::maybe_dump_scene_sample() noexcept {
+     }
+ }
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
++bool Engine::target_cache_default() noexcept {
++    static const bool enabled=std::getenv("NWVITA_CPU_TARGET_CACHE_OFF")==nullptr;
++    return enabled;
++}
++#endif
+ #include "threaded_ir.inc"
+ #include "native_kernels.inc"
+ #if OPENVITA_CPU_OPT_BLOCK_LINK
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index 1c462f0..f8beaaf 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -120,9 +120,28 @@
+         const uint32_t t=DR[dop->m];D_BXWRITEPC(t);DR[14]=dop->imm;++dop;
+         goto L_D_END_INDIRECT;
+     }
++#if OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
++#define D_TARGET_SLOT(l_) ((uint32_t(l_)>>1^uint32_t(l_)>>10^uint32_t((l_)>>32)>>5)&(target_slots-1u))
++#define D_TARGET_FILL() do{if(d_tc_fill&&!chain->last_link) { \
++            TargetSlot& ts_=d_tc[D_TARGET_SLOT(d_edge->location)];ts_.location=d_edge->location;ts_.stop_key=d_edge->stop_key; \
++            ts_.ops=d_edge->ops;ts_.next=d_edge->next;ts_.epoch=link_epoch;d_tc_fill=false;}}while(0)
++#else
++#define D_TARGET_FILL() ((void)0)
++#endif
+     L_D_END_INDIRECT:{
+         const DirectEdge* const e=D_EDGES();
+-        if((uint64_t(DR[15])|(uint64_t(DCP&A32::LocationDescriptor::CPSR_MODE_MASK)<<32))==e->location)D_TAKE_EDGE(e,(void)0);
++        const uint64_t loc=uint64_t(DR[15])|(uint64_t(DCP&A32::LocationDescriptor::CPSR_MODE_MASK)<<32);
++        if(loc==e->location)D_TAKE_EDGE(e,(void)0);
++#if OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
++        if(d_tc&&e->steps) {
++            const TargetSlot* const ts=&d_tc[D_TARGET_SLOT(loc)];
++            const uint64_t steps_=d_steps+e->steps;
++            if(ts->location==loc&&ts->epoch==link_epoch&&uint32_t(steps_)<d_budget&&!stop_requested.load(std::memory_order_relaxed)&&ts->stop_key!=d_stop_key) {
++                d_steps=steps_;input=static_cast<const PrivateExecutable*>(ts->next);dop=static_cast<const DirectOp*>(ts->ops);goto *dop->h;
++            }
++            d_tc_fill=true;
++        }
++#endif
+         goto L_D_END;
+     }
+ #define D_FILL_EDGE(cond_) do{if(d_edge&&d_edge->steps&&(cond_)==14u) { \
+@@ -130,7 +149,7 @@
+         if(link_epoch) { \
+             if(!chain->last_link){d_edge->location=uint64_t(DR[15])|(uint64_t(DCP&A32::LocationDescriptor::CPSR_MODE_MASK)<<32); \
+                 d_edge->stop_key=(uint64_t(DR[15])<<1)|((DCP>>5)&1u);} \
+-            d_edge->ops=next->direct.data();d_edge->next=next;d_edge->epoch=link_epoch;}}}while(0)
++            d_edge->ops=next->direct.data();d_edge->next=next;d_edge->epoch=link_epoch;D_TARGET_FILL();}}}while(0)
+ #else
+ #define D_FILL_EDGE(cond_) ((void)0)
+ #endif
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index 07a0944..b807f0b 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1414,6 +1414,11 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #define D_EDGE(e_) ((void)0)
+ #define D_ROOM() ((void)0)
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
++    if(!target_cache&&target_cache_default())target_cache.reset(new TargetSlot[target_slots]);
++    TargetSlot* const d_tc=target_cache.get();
++    bool d_tc_fill=false;
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_RAMCACHE
+     uint8_t* const drc_base=direct_ram.base;
+     const uint32_t* drc_words=nullptr;uint32_t drc_min=0;uint64_t drc_range=0;

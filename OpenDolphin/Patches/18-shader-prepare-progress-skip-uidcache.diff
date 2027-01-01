@@ -1,0 +1,345 @@
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index 9ef14c58c8..4859b9df0a 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -63,6 +63,11 @@
+ extern std::atomic<unsigned long long> g_nw_idle_ext_fires;
+ extern bool g_nw_idle_ext_enabled;
+ #endif
++extern std::atomic<int> g_nw_prepare_active;
++extern std::atomic<unsigned> g_nw_prepare_done, g_nw_prepare_total;
++extern std::atomic<bool> g_nw_prepare_skip;
++extern std::atomic<int> g_nw_prepare_cap_s;
++extern std::atomic<unsigned long long> g_nw_stall_count, g_nw_stall_us, g_nw_stall_max_us;
+ namespace
+ {
+ class HostThread
+@@ -113,7 +118,7 @@ std::mutex s_init_mutex;
+ bool s_initialized = false;
+ bool s_dual_core = true;
+ int s_shader_mode = 2;
+-bool s_wait_for_shaders = false;
++bool s_wait_for_shaders = true;
+ bool s_smooth_presentation = true;
+ void* s_layer = nullptr;
+ 
+@@ -479,6 +484,12 @@ int nwd_boot(const char* path, void* metal_layer, const char* savestate)
+ #if NW_CI_IDLE_EXT
+     g_nw_idle_ext_fires.store(0, std::memory_order_relaxed);
+ #endif
++    g_nw_prepare_skip.store(false, std::memory_order_relaxed);
++    g_nw_prepare_done.store(0, std::memory_order_relaxed);
++    g_nw_prepare_total.store(0, std::memory_order_relaxed);
++    g_nw_stall_count.store(0, std::memory_order_relaxed);
++    g_nw_stall_us.store(0, std::memory_order_relaxed);
++    g_nw_stall_max_us.store(0, std::memory_order_relaxed);
+     ApplyFixedConfig();
+     ApplyWiiConfig(facts);
+     Config::SetCurrent(Config::MAIN_CPU_THREAD, s_dual_core);
+@@ -653,6 +664,9 @@ void nwd_set_option(int option, int value)
+     s_wait_for_shaders = value != 0;
+     Config::SetCurrent(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING, s_wait_for_shaders);
+     break;
++  case NWD_OPT_PREPARE_CAP_SECONDS:
++    g_nw_prepare_cap_s.store(std::max(value, 0), std::memory_order_relaxed);
++    break;
+   case NWD_OPT_SMOOTH_PRESENTATION:
+     s_smooth_presentation = value != 0;
+     Config::SetCurrent(Config::MAIN_SMOOTH_EARLY_PRESENTATION, s_smooth_presentation);
+@@ -695,6 +709,37 @@ void nwd_set_option(int option, int value)
+   }
+ }
+ 
++void nwd_get_prepare_progress(nwd_prepare_progress* progress)
++{
++  if (!progress)
++    return;
++  progress->preparing = 0;
++  progress->prepared = 0;
++  progress->total = 0;
++  if (!s_initialized)
++    return;
++  auto& system = Core::System::GetInstance();
++  const bool booting = Core::GetState(system) == Core::State::Starting && s_wait_for_shaders;
++  progress->preparing = (g_nw_prepare_active.load(std::memory_order_acquire) || booting) ? 1 : 0;
++  progress->prepared = g_nw_prepare_done.load(std::memory_order_relaxed);
++  progress->total = g_nw_prepare_total.load(std::memory_order_relaxed);
++}
++
++void nwd_skip_prepare(void)
++{
++  if (g_nw_prepare_active.load(std::memory_order_acquire))
++    g_nw_prepare_skip.store(true, std::memory_order_relaxed);
++}
++
++void nwd_get_shader_stats(nwd_shader_stats* stats)
++{
++  if (!stats)
++    return;
++  stats->stalls = g_nw_stall_count.load(std::memory_order_relaxed);
++  stats->stall_ms_total = g_nw_stall_us.load(std::memory_order_relaxed) / 1000.0;
++  stats->stall_ms_max = g_nw_stall_max_us.load(std::memory_order_relaxed) / 1000.0;
++}
++
+ void nwd_get_stats(nwd_stats* stats)
+ {
+   if (!stats)
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index a5847e19ea..116947679c 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -48,6 +48,7 @@ typedef enum nwd_option : int32_t
+   NWD_OPT_WII_SCREENSAVER = 16,
+   NWD_OPT_WII_SPEAKER = 17,
+   NWD_OPT_WII_GC_PADS = 18,
++  NWD_OPT_PREPARE_CAP_SECONDS = 19,
+ } nwd_option;
+ 
+ typedef struct nwd_disc_info
+@@ -96,6 +97,23 @@ NWD_API int nwd_screenshot(const char* png_path, int timeout_ms);
+ 
+ NWD_API void nwd_set_option(int option, int value);
+ 
++typedef struct nwd_prepare_progress
++{
++  int32_t preparing;
++  uint32_t prepared;
++  uint32_t total;
++} nwd_prepare_progress;
++NWD_API void nwd_get_prepare_progress(nwd_prepare_progress* progress);
++NWD_API void nwd_skip_prepare(void);
++
++typedef struct nwd_shader_stats
++{
++  uint64_t stalls;
++  double stall_ms_total;
++  double stall_ms_max;
++} nwd_shader_stats;
++NWD_API void nwd_get_shader_stats(nwd_shader_stats* stats);
++
+ typedef enum nwd_disc_type : int32_t
+ {
+   NWD_DISC_UNKNOWN = 0,
+diff --git a/Source/Core/VideoCommon/AsyncShaderCompiler.cpp b/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
+index 83eaa2e23e..a2d2d39035 100644
+--- a/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
++++ b/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include "VideoCommon/AsyncShaderCompiler.h"
+ 
++#include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <thread>
+ 
+ #include "Common/Assert.h"
+@@ -12,6 +15,24 @@
+ #include "Core/Core.h"
+ #include "Core/System.h"
+ 
++std::atomic<int> g_nw_prepare_active{0};
++std::atomic<unsigned> g_nw_prepare_done{0}, g_nw_prepare_total{0};
++std::atomic<bool> g_nw_prepare_skip{false};
++std::atomic<long long> g_nw_prepare_deadline_ms{0};
++
++bool NWPrepareShouldStop()
++{
++  if (!g_nw_prepare_active.load(std::memory_order_acquire))
++    return false;
++  if (g_nw_prepare_skip.load(std::memory_order_relaxed))
++    return true;
++  const long long deadline = g_nw_prepare_deadline_ms.load(std::memory_order_relaxed);
++  const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now().time_since_epoch())
++                            .count();
++  return deadline > 0 && now >= deadline;
++}
++
+ namespace VideoCommon
+ {
+ AsyncShaderCompiler::AsyncShaderCompiler()
+@@ -87,6 +108,25 @@ bool AsyncShaderCompiler::WaitUntilCompletion(
+   if (!HasPendingWork())
+     return true;
+ 
++  size_t total_items;
++  {
++    // Safe to hold both locks here, since nowhere else does.
++    std::lock_guard pending_guard(m_pending_work_lock);
++    std::lock_guard completed_guard(m_completed_work_lock);
++    total_items = m_completed_work.size() + m_pending_work.size() + m_busy_workers.load() + 1;
++  }
++  const auto nw_publish = [&] {
++    size_t remaining;
++    {
++      std::lock_guard pending_guard(m_pending_work_lock);
++      remaining = m_pending_work.size() + m_busy_workers.load();
++    }
++    g_nw_prepare_total.store(static_cast<unsigned>(total_items), std::memory_order_relaxed);
++    g_nw_prepare_done.store(static_cast<unsigned>(total_items - std::min(remaining + 1, total_items)),
++                            std::memory_order_relaxed);
++  };
++  nw_publish();
++
+   // Wait a second before opening a progress dialog.
+   // This way, if the operation completes quickly, we don't annoy the user.
+   constexpr u32 CHECK_INTERVAL_MS = 1000 / 30;
+@@ -96,15 +136,9 @@ bool AsyncShaderCompiler::WaitUntilCompletion(
+     std::this_thread::sleep_for(std::chrono::milliseconds(CHECK_INTERVAL));
+     if (!HasPendingWork())
+       return true;
+-  }
+-
+-  // Grab the number of pending items. We use this to work out how many are left.
+-  size_t total_items;
+-  {
+-    // Safe to hold both locks here, since nowhere else does.
+-    std::lock_guard pending_guard(m_pending_work_lock);
+-    std::lock_guard completed_guard(m_completed_work_lock);
+-    total_items = m_completed_work.size() + m_pending_work.size() + m_busy_workers.load() + 1;
++    nw_publish();
++    if (NWPrepareShouldStop())
++      return true;
+   }
+ 
+   // Update progress while the compiles complete.
+@@ -119,6 +153,9 @@ bool AsyncShaderCompiler::WaitUntilCompletion(
+     }
+ 
+     progress_callback(total_items - remaining_items, total_items);
++    nw_publish();
++    if (NWPrepareShouldStop())
++      return true;
+     std::this_thread::sleep_for(CHECK_INTERVAL);
+   }
+   return false;
+diff --git a/Source/Core/VideoCommon/ShaderCache.cpp b/Source/Core/VideoCommon/ShaderCache.cpp
+index 60c828e9e5..10f3523346 100644
+--- a/Source/Core/VideoCommon/ShaderCache.cpp
++++ b/Source/Core/VideoCommon/ShaderCache.cpp
+@@ -5,7 +5,37 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ std::atomic<unsigned long long> g_nw_sync_pipelines{0}, g_nw_sync_pipeline_us{0};
++std::atomic<unsigned long long> g_nw_stall_count{0}, g_nw_stall_us{0}, g_nw_stall_max_us{0};
++extern std::atomic<int> g_nw_prepare_active;
++extern std::atomic<unsigned> g_nw_prepare_done, g_nw_prepare_total;
++extern std::atomic<bool> g_nw_prepare_skip;
++extern std::atomic<long long> g_nw_prepare_deadline_ms;
++std::atomic<int> g_nw_prepare_cap_s{30};
++bool NWPrepareShouldStop();
++static void NWStall(const char* kind, std::chrono::steady_clock::time_point start)
++{
++  const unsigned long long us = std::chrono::duration_cast<std::chrono::microseconds>(
++                                    std::chrono::steady_clock::now() - start)
++                                    .count();
++  g_nw_stall_count.fetch_add(1, std::memory_order_relaxed);
++  g_nw_stall_us.fetch_add(us, std::memory_order_relaxed);
++  unsigned long long prev = g_nw_stall_max_us.load(std::memory_order_relaxed);
++  while (us > prev && !g_nw_stall_max_us.compare_exchange_weak(prev, us, std::memory_order_relaxed))
++  {
++  }
++  static const bool log = [] {
++    const char* e = getenv("NW_STALL_LOG");
++    return e && e[0] == '1';
++  }();
++  if (log)
++  {
++    fprintf(stdout, "NWSTALL kind=%s ms=%.2f\n", kind, us / 1000.0);
++    fflush(stdout);
++  }
++}
+ 
+ #include <utility>
+ 
+@@ -76,7 +106,28 @@ void ShaderCache::InitializeShaderCache()
+   // Compile all known UIDs.
+   CompileMissingPipelines();
+   if (g_ActiveConfig.bWaitForShadersBeforeStarting)
++  {
++    const auto start = std::chrono::steady_clock::now();
++    const long long cap_ms = static_cast<long long>(g_nw_prepare_cap_s.load(std::memory_order_relaxed)) * 1000;
++    g_nw_prepare_done.store(0, std::memory_order_relaxed);
++    g_nw_prepare_total.store(0, std::memory_order_relaxed);
++    g_nw_prepare_deadline_ms.store(
++        cap_ms > 0 ? std::chrono::duration_cast<std::chrono::milliseconds>(start.time_since_epoch()).count() + cap_ms : 0,
++        std::memory_order_relaxed);
++    g_nw_prepare_active.store(1, std::memory_order_release);
+     WaitForAsyncCompiler();
++    const bool stopped = NWPrepareShouldStop();
++    const bool skipped = g_nw_prepare_skip.load(std::memory_order_relaxed);
++    g_nw_prepare_active.store(0, std::memory_order_release);
++    if (!stopped)
++      g_nw_prepare_done.store(g_nw_prepare_total.load(std::memory_order_relaxed), std::memory_order_relaxed);
++    fprintf(stdout, "NWPREPARE uids=%zu uber=%zu prepared=%u total=%u ms=%.1f skipped=%d capped=%d\n",
++            m_gx_pipeline_cache.size(), m_gx_uber_pipeline_cache.size(), g_nw_prepare_done.load(),
++            g_nw_prepare_total.load(),
++            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
++            skipped ? 1 : 0, stopped && !skipped ? 1 : 0);
++    fflush(stdout);
++  }
+ 
+   // Switch to the runtime shader compiler thread configuration.
+   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderCompilerThreads());
+@@ -140,6 +191,7 @@ const AbstractPipeline* ShaderCache::GetPipelineForUid(const GXPipelineUid& uid)
+   g_nw_sync_pipeline_us.fetch_add(
+       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - nw_start).count(),
+       std::memory_order_relaxed);
++  NWStall("specialized", nw_start);
+   if (g_ActiveConfig.bShaderCache && !exists_in_cache)
+     AppendGXPipelineUID(uid);
+   return InsertGXPipeline(uid, std::move(pipeline));
+@@ -169,9 +221,11 @@ const AbstractPipeline* ShaderCache::GetUberPipelineForUid(const GXUberPipelineU
+     return it->second.first.get();
+ 
+   std::unique_ptr<AbstractPipeline> pipeline;
++  const auto nw_start = std::chrono::steady_clock::now();
+   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
+   if (pipeline_config)
+     pipeline = g_gfx->CreatePipeline(*pipeline_config);
++  NWStall("uber", nw_start);
+   return InsertGXUberPipeline(uid, std::move(pipeline));
+ }
+ 
+@@ -180,6 +234,9 @@ void ShaderCache::WaitForAsyncCompiler()
+   bool running = true;
+ 
+   constexpr auto update_ui_progress = [](size_t completed, size_t total) {
++#ifdef IPHONEOS
++    return;
++#endif
+     const float center_x = ImGui::GetIO().DisplaySize.x * 0.5f;
+     const float center_y = ImGui::GetIO().DisplaySize.y * 0.5f;
+     const float scale = ImGui::GetIO().DisplayFramebufferScale.x;
+@@ -208,6 +265,8 @@ void ShaderCache::WaitForAsyncCompiler()
+     running = m_async_shader_compiler->WaitUntilCompletion(update_ui_progress);
+ 
+     m_async_shader_compiler->RetrieveWorkItems();
++    if (NWPrepareShouldStop())
++      break;
+   }
+ 
+   // An extra Present to clear the screen
+@@ -825,6 +884,8 @@ void ShaderCache::LoadPipelineUIDCache()
+           static_cast<size_t>(file_size - CACHE_HEADER_SIZE) / sizeof(SerializedGXPipelineUid);
+       const size_t expected_size = uid_count * sizeof(SerializedGXPipelineUid) + CACHE_HEADER_SIZE;
+       uid_file_valid = file_size == expected_size;
++      if (!uid_file_valid && file_size > expected_size)
++        uid_file_valid = m_gx_pipeline_uid_cache_file.Resize(expected_size);
+       if (uid_file_valid)
+       {
+         for (size_t i = 0; i < uid_count; i++)
+@@ -905,7 +966,9 @@ void ShaderCache::AppendGXPipelineUID(const GXPipelineUid& config)
+   {
+     WARN_LOG_FMT(VIDEO, "Writing pipeline UID to cache failed, closing file.");
+     m_gx_pipeline_uid_cache_file.Close();
++    return;
+   }
++  m_gx_pipeline_uid_cache_file.Flush();
+ }
+ 
+ void ShaderCache::QueueVertexShaderCompile(const VertexShaderUid& uid, u32 priority)

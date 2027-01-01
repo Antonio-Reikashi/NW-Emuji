@@ -1,0 +1,242 @@
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index 806b67bb88..0398e95063 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -7,7 +7,6 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+-#include <vector>
+ 
+ namespace sas {
+ struct PcmVoice {
+@@ -15,6 +14,11 @@ struct PcmVoice {
+     int samples{}, loop_start{-1}, cursor{};
+ };
+ 
++struct AdpcmSource {
++    uint32_t address{}, bytes{};
++    bool looping{};
++};
++
+ struct PcmReader {
+     PcmVoice &voice;
+     const uint8_t *source;
+@@ -31,15 +35,15 @@ struct PcmReader {
+ 
+ struct MixingVoice {
+     PcmVoice configured_pcm, playing_pcm;
++    AdpcmSource configured_adpcm, playing_adpcm;
+     bool key_on = false;
+-    std::vector<uint8_t> data;
+     AdpcmVoice decoder;
+     SimpleEnvelope envelope;
+     int pitch = 4096;
+     int left = 4096, right = 4096;
+     int send_left{}, send_right{};
+     std::array<int, 4> previous{4096, 4096, 0, 0};
+-    bool looping = false, started = false;
++    bool started = false;
+     bool paused = false;
+     bool paused_at_last_render = false;
+     Resampler resampler;
+@@ -52,10 +56,25 @@ struct MixingVoice {
+         paused_at_last_render = false;
+         envelope.key_on();
+         playing_pcm = configured_pcm;
+-        started = playing_pcm.samples > 0 || decoder.start(data.data(), data.size(), looping);
++        playing_adpcm = configured_adpcm;
++        started = playing_pcm.samples > 0 || decoder.start(playing_adpcm.bytes, playing_adpcm.looping);
+         resampler = {};
+     }
+-    int tick(const uint8_t *pcm = nullptr) {
++    uint32_t source_bytes() const {
++        return playing_pcm.samples ? uint32_t(playing_pcm.samples) * sizeof(int16_t) : playing_adpcm.bytes;
++    }
++    uint32_t source_address() const {
++        return playing_pcm.samples ? playing_pcm.address : playing_adpcm.address;
++    }
++    bool fetch(const uint8_t *source) {
++        if (playing_pcm.samples) {
++            PcmReader reader{playing_pcm, source};
++            return resampler.advance(reader);
++        }
++        AdpcmReader reader{decoder, source};
++        return resampler.advance(reader);
++    }
++    int tick(const uint8_t *source = nullptr) {
+         if (!started)
+             return 0;
+         const int gain = envelope.advance();
+@@ -64,9 +83,10 @@ struct MixingVoice {
+             return 0;
+         }
+         int sample = 0;
+-        PcmReader reader{playing_pcm, pcm};
+-        const bool available = playing_pcm.samples ? resampler.next(reader, pitch, sample)
+-                                                   : resampler.next(decoder, pitch, sample);
++        PcmReader pcm{playing_pcm, source};
++        AdpcmReader adpcm{decoder, source};
++        const bool available = playing_pcm.samples ? resampler.next(pcm, pitch, sample)
++                                                   : resampler.next(adpcm, pitch, sample);
+         if (!available) {
+             started = false;
+             return 0;
+@@ -84,7 +104,7 @@ struct Mixer {
+     std::array<MixingVoice,32> voices{};
+     std::array<uint32_t, 4> peaks{};
+ 
+-    using PcmBuffers = std::array<const uint8_t *, 32>;
++    using SourceBuffers = std::array<const uint8_t *, 32>;
+     size_t output_bytes() const {
+         if (output_mode == 0)
+             return size_t(grain) * 2 * sizeof(int16_t);
+@@ -95,7 +115,7 @@ struct Mixer {
+     }
+ 
+     template<size_t Channels>
+-    void render_channels(uint8_t *dst, const PcmBuffers &pcm, const std::array<int, 2> *input_gain = nullptr) {
++    void render_channels(uint8_t *dst, const SourceBuffers &sources, const std::array<int, 2> *input_gain = nullptr) {
+         const int ramp = std::min(grain, 256);
+         std::array<std::array<int, Channels>, 32> steps{};
+         for (size_t id = 0; id < voices.size(); ++id) {
+@@ -116,7 +136,7 @@ struct Mixer {
+                 auto &voice = voices[id];
+                 if (voice.paused && (voice.paused_at_last_render || i >= ramp))
+                     continue;
+-                int sample = voice.tick(pcm[id]);
++                int sample = voice.tick(sources[id]);
+                 if (!sample)
+                     continue;
+                 constexpr int fade_samples = 32;
+@@ -169,19 +189,20 @@ struct Mixer {
+         for (size_t id = 0; id < voices.size(); ++id) {
+             auto &voice = voices[id];
+             voice.previous = voice.levels();
+-            if (voice.started && (!voice.paused || !voice.paused_at_last_render) && voice.playing_pcm.samples) {
+-                PcmReader reader{voice.playing_pcm, pcm[id]};
+-                voice.started = voice.resampler.advance(reader) && voice.resampler.drained == 0;
++            if (voice.started && (!voice.paused || !voice.paused_at_last_render)) {
++                const bool fetched = voice.fetch(sources[id]);
++                if (voice.playing_pcm.samples)
++                    voice.started = fetched && voice.resampler.drained == 0;
+             }
+             voice.paused_at_last_render = voice.paused;
+         }
+     }
+ 
+-    void render(uint8_t *dst, const PcmBuffers &pcm = {}) {
++    void render(uint8_t *dst, const SourceBuffers &sources = {}) {
+         if (output_mode == 1)
+-            render_channels<4>(dst, pcm);
++            render_channels<4>(dst, sources);
+         else
+-            render_channels<2>(dst, pcm);
++            render_channels<2>(dst, sources);
+     }
+ };
+ }
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index 1d15cb42f6..7fb7894503 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -100,16 +100,17 @@ int render_sas(EmuEnvState &env, Ptr<uint8_t> output, const std::array<int, 2> *
+         }
+         if (!output || !is_valid_addr_len(env.mem, output.address(), uint32_t(m.output_bytes())))
+             return sas::invalid_address;
+-        sas::Mixer::PcmBuffers buffers{};
++        sas::Mixer::SourceBuffers buffers{};
+         for (size_t id = 0; id < m.voices.size(); ++id) {
+-            const auto &voice = m.voices[id];
+-            const auto &pcm = voice.playing_pcm;
+-            if (voice.started && pcm.address && pcm.samples) {
+-                const uint32_t bytes = uint32_t(pcm.samples) * sizeof(int16_t);
+-                if (!is_valid_addr_len(env.mem, pcm.address, bytes))
+-                    return sas::invalid_address;
+-                buffers[id] = Ptr<const uint8_t>(pcm.address).get(env.mem);
++            auto &voice = m.voices[id];
++            if (!voice.started)
++                continue;
++            const uint32_t address = voice.source_address();
++            if (!address || !is_valid_addr_len(env.mem, address, voice.source_bytes())) {
++                voice.started = false;
++                continue;
+             }
++            buffers[id] = Ptr<const uint8_t>(address).get(env.mem);
+         }
+         if (input_gain)
+             m.render_channels<2>(output.get(env.mem), buffers, input_gain);
+@@ -140,16 +141,8 @@ EXPORT(int, sceSasSetVoice, int id, Ptr<const uint8_t> data, int bytes, int loop
+         if (bytes <= 0 || bytes % 16) return sas_bad_size;
+         if (loop != 0 && loop != 1) return sas_bad_loop;
+         if (data && !is_valid_addr_len(emuenv.mem, data.address(), bytes)) return sas::invalid_address;
+-        if (bytes > 16 * 1024 * 1024) return sas_bad_size;
+-        std::vector<uint8_t> source;
+-        if (data) source.assign(data.get(emuenv.mem), data.get(emuenv.mem) + bytes);
+-        if (!v.playing_pcm.samples) {
+-            v.started = false;
+-            v.decoder = {};
+-        }
+         v.configured_pcm = {};
+-        v.data = std::move(source);
+-        v.looping = loop != 0;
++        v.configured_adpcm = {data.address(), data ? uint32_t(bytes) : 0u, loop != 0};
+         return 0;
+     });
+ }
+@@ -160,6 +153,7 @@ EXPORT(int, sceSasSetVoicePCM, int id, Ptr<const uint8_t> data, int samples, int
+         if (data && !is_valid_addr_len(emuenv.mem, data.address(), uint32_t(samples) * 2u))
+             return sas::invalid_address;
+         v.configured_pcm = {data.address(), samples, loop_start, 0};
++        v.configured_adpcm = {};
+         return 0;
+     });
+ }
+diff --git a/vita3k/modules/SceSas/sas_voice.h b/vita3k/modules/SceSas/sas_voice.h
+index 85a5e42dec..ca1e14fa76 100644
+--- a/vita3k/modules/SceSas/sas_voice.h
++++ b/vita3k/modules/SceSas/sas_voice.h
+@@ -7,25 +7,23 @@
+ 
+ namespace sas {
+ class AdpcmVoice {
+-    const uint8_t *source{};
+     size_t block_count{}, block{}, loop_start{};
+     unsigned index{};
+     int previous{}, older{};
+     bool looping{}, have_loop_start{};
+ 
+ public:
+-    bool start(const uint8_t *data, size_t size, bool loop) {
++    bool start(size_t size, bool loop) {
+         *this = {};
+-        if (!data || !size || size % 16)
++        if (!size || size % 16)
+             return false;
+-        source = data;
+         block_count = size / 16;
+         looping = loop;
+         return true;
+     }
+-    bool next(int16_t &sample) {
++    bool next(const uint8_t *source, int16_t &sample) {
+         sample = 0;
+-        if (block >= block_count)
++        if (!source || block >= block_count)
+             return false;
+         const uint8_t *bytes = source + block * 16;
+         const unsigned filter = bytes[0] >> 4;
+@@ -57,4 +55,13 @@ public:
+         return true;
+     }
+ };
++
++struct AdpcmReader {
++    AdpcmVoice &decoder;
++    const uint8_t *source;
++
++    bool next(int16_t &sample) {
++        return decoder.next(source, sample);
++    }
++};
+ }

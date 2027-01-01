@@ -1,0 +1,157 @@
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 675bb4c593..2ff4dfd062 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -309,33 +309,39 @@ void PipelineCache::LoadDriverPipelineDiskCache(
+     load_cache(true);
+ }
+ 
+-void PipelineCache::SaveDriverPipelineDiskCache() {
+-    // Save Vulkan pipeline cache
+-    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache) {
+-        return;
+-    }
+-
+-    const auto cache_dir = GetPipelineCacheDir();
+-    const u32 vendor_id = instance.GetVendorID();
+-    const u32 device_id = instance.GetDeviceID();
+-    const u64 program_id = GetProgramID();
+-    // Include both device info and program id in cache path to handle both GPU changes and
+-    // different games
+-    const auto cache_file_path =
+-        fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
++bool PipelineCache::FlushDiskCache() {
++    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache)
++        return false;
++    pipeline_workers.WaitForRequests();
++    shader_workers.WaitForRequests();
++    bool flushed = true;
++    for (const auto& cache : disk_caches)
++        flushed = cache->FlushPendingWrites() && flushed;
++    return SaveDriverPipelineDiskCache() && flushed;
++}
+ 
+-    FileUtil::IOFile cache_file{cache_file_path, "wb"};
++bool PipelineCache::SaveDriverPipelineDiskCache() {
++    if (!Settings::values.use_disk_shader_cache || !driver_pipeline_cache || !EnsureDirectories())
++        return false;
++    const auto cache_file_path = fmt::format("{}{:016X}-{:X}{:X}.bin", GetPipelineCacheDir(),
++        GetProgramID(), instance.GetVendorID(), instance.GetDeviceID());
++    const auto temporary_path = cache_file_path + ".tmp";
++    const auto cache_data = instance.GetDevice().getPipelineCacheData(*driver_pipeline_cache);
++    FileUtil::IOFile cache_file{temporary_path, "wb"};
+     if (!cache_file.IsOpen()) {
+-        LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
+-        return;
++        LOG_ERROR(Render_Vulkan, "Unable to open temporary pipeline cache for writing");
++        return false;
+     }
+-
+-    const vk::Device device = instance.GetDevice();
+-    const auto cache_data = device.getPipelineCacheData(*driver_pipeline_cache);
+-    if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
+-        LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
+-        return;
++    if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size() ||
++        !cache_file.Flush()) {
++        LOG_ERROR(Render_Vulkan, "Error during pipeline cache checkpoint write");
++        return false;
+     }
++    if (!cache_file.Close() || !FileUtil::Rename(temporary_path, cache_file_path)) {
++        LOG_ERROR(Render_Vulkan, "Unable to commit pipeline cache checkpoint");
++        return false;
++    }
++    return true;
+ }
+ 
+ void PipelineCache::LoadDiskCache(const std::atomic_bool& stop_loading,
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index 0efcdc5f2b..994d56fd36 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -45,6 +45,7 @@ public:
+     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
+                            RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue);
+     ~PipelineCache();
++    bool FlushDiskCache();
+ 
+     /// Acquires and binds a free descriptor set from the appropriate heap.
+     vk::DescriptorSet Acquire(DescriptorHeapType type) {
+@@ -117,7 +118,7 @@ private:
+                                      const VideoCore::DiskResourceLoadCallback& callback = {});
+ 
+     /// Stores the generated pipeline cache
+-    void SaveDriverPipelineDiskCache();
++    bool SaveDriverPipelineDiskCache();
+ 
+     /// Loads the shader disk cache
+     void LoadDiskCache(const std::atomic_bool& stop_loading = std::atomic_bool{false},
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 16c5f44739..f71697dbb9 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -147,6 +147,10 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
+ 
+ RasterizerVulkan::~RasterizerVulkan() = default;
+ 
++bool RasterizerVulkan::FlushDiskCache() {
++    return pipeline_cache.FlushDiskCache();
++}
++
+ void RasterizerVulkan::TickFrame() {
+     scheduler.WaitWorker();
+     res_cache.TickFrame();
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 3c7ebb5d98..8c7c7dd914 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -45,6 +45,7 @@ public:
+     ~RasterizerVulkan() override;
+ 
+     void TickFrame();
++    bool FlushDiskCache();
+     void LoadDefaultDiskResources(const std::atomic_bool& stop_loading,
+                                   const VideoCore::DiskResourceLoadCallback& callback) override;
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index db0b1eb280..9b4670ec9b 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -269,6 +269,14 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
+     return it.value().get();
+ }
+ 
++bool ShaderDiskCache::FlushPendingWrites() {
++    bool result = vs_cache.FlushPendingWrites();
++    result = fs_cache.FlushPendingWrites() && result;
++    result = gs_cache.FlushPendingWrites() && result;
++    result = pl_cache.FlushPendingWrites() && result;
++    return result;
++}
++
+ void ShaderDiskCache::WaitLoadCachedPipelines() {
+     for (GraphicsPipeline* const pipeline : loaded_cached_pipelines) {
+         pipeline->WaitDone();
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+index 568e9bca79..b4d5a03731 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.h
+@@ -42,6 +42,7 @@ public:
+ 
+     /// Waits until the pipelines queued while loading the cache are built
+     void WaitLoadCachedPipelines();
++    bool FlushPendingWrites();
+ 
+     u64 GetProgramID() const {
+         return title_id;
+@@ -262,6 +263,10 @@ private:
+         ~CacheFile() {
+             append_worker.WaitForRequests();
+         }
++        bool FlushPendingWrites() {
++            append_worker.WaitForRequests();
++            return !file.IsOpen() || file.Flush();
++        }
+ 
+         void SetFilePath(const std::string& path) {
+             filepath = path;

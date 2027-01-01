@@ -1,0 +1,26 @@
+diff --git a/vita3k/config/include/config/config.h b/vita3k/config/include/config/config.h
+index 9e9c012c87..6c0a3eb733 100644
+--- a/vita3k/config/include/config/config.h
++++ b/vita3k/config/include/config/config.h
+@@ -170,7 +170,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
+     code(bool, "ngs-enable", true, ngs_enable)                                                          \
+     code(int, "sys-button", static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS), sys_button)          \
+     code(int, "sys-lang", static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US), sys_lang)                 \
+-    code(int, "dialog-lang", static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US), dialog_lang)           \
++    code(int, "dialog-lang", -1, dialog_lang)                                                           \
+     code(int, "frame-interpolation", 0, frame_interpolation)                                            \
+     code(int, "sys-date-format", (int)SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY, sys_date_format)           \
+     code(int, "sys-time-format", (int)SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR, sys_time_format)             \
+diff --git a/vita3k/config/include/config/state.h b/vita3k/config/include/config/state.h
+index f4fce17876..e9b194f669 100644
+--- a/vita3k/config/include/config/state.h
++++ b/vita3k/config/include/config/state.h
+@@ -106,7 +106,7 @@ struct Config {
+         bool psn_signed_in = false;
+         int sys_button = static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS);
+         int sys_lang = static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US);
+-        int dialog_lang = static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US);
++        int dialog_lang = -1;
+         int locale_lang() const { return dialog_lang < 0 ? sys_lang : dialog_lang; }
+         int sys_date_format = static_cast<int>(SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY);
+         int sys_time_format = static_cast<int>(SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR);

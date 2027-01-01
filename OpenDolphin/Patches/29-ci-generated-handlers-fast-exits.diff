@@ -1,0 +1,2466 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 257494ba93..9000f267f1 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -519,6 +519,7 @@ add_library(core
+   PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+   PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc
++  PowerPC/CachedInterpreter/CachedInterpreter_NWRegSpec.inc
+   PowerPC/CachedInterpreter/CachedInterpreter.cpp
+   PowerPC/CachedInterpreter/CachedInterpreter.h
+   PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index f50378c271..caf54441c9 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -377,6 +377,10 @@ void CachedInterpreter::NWWriteBranchEnd(TCallback fused, const void* end_operan
+ 
+ void CachedInterpreter::WriteEndBlock(int num_exits, u32 exit0, u32 exit1)
+ {
++#if NW_CI_FAST_EXIT
++  if (NWWriteFastExit(num_exits, exit0, exit1))
++    return;
++#endif
+ #if NW_CI_BLOCKLINK
+   if (num_exits > 0 && !IsProfilingEnabled())
+   {
+@@ -564,6 +568,7 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   m_nw_pending_pair.valid = false;
+   m_nw_branch_end = {};
+   m_nw_fpu_check = {};
++  m_nw_last_cmp = {};
+ 
+   auto& interpreter = m_system.GetInterpreter();
+   auto& power_pc = m_system.GetPowerPC();
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index bca6369463..a5e4dbc750 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -104,8 +104,24 @@ private:
+   static void NWBranchEndLinked(PowerPC::PowerPCState& ppc_state, const u8* self);
+   template <auto F>
+   static void NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, const u8* self);
++  struct NWFastBranch
++  {
++    u8 kind;
++    u8 field, bit, lk, bo, bi;
++    u32 current_pc;
++    u32 target;
++  };
+   template <auto F>
+-  void NWWriteBranch(const OperandsOf<F>& operands);
++  void NWWriteBranch(const OperandsOf<F>& operands, const NWFastBranch& fast = {});
++  bool NWWriteFastExit(int num_exits, u32 exit0, u32 exit1);
++  struct
++  {
++    u8* start;
++    u8* end;
++    u32 address;
++    u8 kind, crf, a, b;
++    u32 imm;
++  } m_nw_last_cmp{};
+   bool NWCanFuseBranchEnd() const;
+   void NWWriteBranchEnd(TCallback fused, const void* end_operands, std::size_t end_size);
+   template <class O>
+@@ -131,6 +147,7 @@ private:
+     std::size_t operands_size;
+     TCallback linked;
+     TCallback dispatch;
++    NWFastBranch fast;
+   } m_nw_branch_end{};
+ 
+   // Finds a free memory region and sets the code emitter to point at that region.
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+index 0c84c9bccf..5e75e3e8b7 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+@@ -57,6 +57,8 @@ struct FpOp
+   u32 pad;
+ };
+ 
++namespace fpdyn
++{
+ inline void NWFPRFSingle(PowerPCState& ps, float fvalue)
+ {
+ #if NW_CI_FP_CONFIG
+@@ -141,7 +143,75 @@ inline void NWClearFR(PowerPCState& ps)
+   ps.fpscr.FR = 0;
+ }
+ 
++inline float NWForceSingle(const UReg_FPSCR& fpscr, double value)
++{
++  return ForceSingle(fpscr, value);
++}
++inline double NWForceDouble(const UReg_FPSCR& fpscr, double value)
++{
++  return ForceDouble(fpscr, value);
++}
++
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc"
++}
++
++#if NW_CI_FP_CONFIG
++namespace fpfast
++{
++inline void NWFPRFSingle(PowerPCState&, float)
++{
++}
++inline void NWFPRFDouble(PowerPCState&, double)
++{
++}
++inline void NWSetFPException(PowerPCState&, u32)
++{
++}
++inline void NWClearFIFR(PowerPCState&)
++{
++}
++inline void NWClearFI(PowerPCState&)
++{
++}
++inline void NWSetFI(PowerPCState&, u32)
++{
++}
++inline void NWSetFR(PowerPCState&, u32)
++{
++}
++inline void NWClearFR(PowerPCState&)
++{
++}
++
++inline float NWForceSingle(const UReg_FPSCR& fpscr, double value)
++{
++  if (!fpscr.NI) [[likely]]
++    return static_cast<float>(value);
++
++  constexpr u64 smallest_normal_single = 0x3810000000000000;
++  const u64 value_without_sign =
++      std::bit_cast<u64>(value) & (Common::DOUBLE_EXP | Common::DOUBLE_FRAC);
++
++  if (value_without_sign < smallest_normal_single)
++  {
++    const u64 flushed_double = std::bit_cast<u64>(value) & Common::DOUBLE_SIGN;
++    const u32 flushed_single = static_cast<u32>(flushed_double >> 32);
++    return std::bit_cast<float>(flushed_single);
++  }
++  return Common::FlushToZero(static_cast<float>(value));
++}
++inline double NWForceDouble(const UReg_FPSCR& fpscr, double d)
++{
++  if (fpscr.NI) [[unlikely]]
++    d = Common::FlushToZero(d);
++  return d;
++}
++
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc"
++}
++#endif
++
++using namespace fpdyn;
+ 
+ }
+ 
+@@ -157,14 +227,33 @@ bool CachedInterpreter::NWWriteFP(const PPCAnalyst::CodeOp& op)
+ #else
+ #define NW_FP_CB(F) AnyCallbackCast(CallbackCast(F))
+ #endif
+-#define NW_FP_REG(name) m[&Interpreter::name] = NW_FP_CB(NWFp_##name);
++#define NW_FP_REG(name) m[&Interpreter::name] = NW_FP_CB(fpdyn::NWFp_##name);
++    NW_FP_OPS(NW_FP_REG)
++#undef NW_FP_REG
++    return m;
++  }();
++  const std::unordered_map<OpFn, AnyCallback>* map = &s_map;
++#if NW_CI_FP_CONFIG
++  static const std::unordered_map<OpFn, AnyCallback> s_map_fast = [] {
++    std::unordered_map<OpFn, AnyCallback> m;
++#define NW_FP_REG(name) m[&Interpreter::name] = NW_FP_CB(fpfast::NWFp_##name);
+     NW_FP_OPS(NW_FP_REG)
+ #undef NW_FP_REG
+-#undef NW_FP_CB
+     return m;
+   }();
+-  const auto it = s_map.find(Interpreter::GetInterpreterOp(op.inst));
+-  if (it == s_map.end())
++  static const bool fast_enabled = [] {
++    const char* e = getenv("NW_FPFAST");
++    return !(e && e[0] == '0');
++  }();
++  if (fast_enabled && !g_nw_fprf && !g_nw_fp_exceptions && !g_nw_fp_div_exceptions &&
++      Common::FPU::IsSoftwareNonIEEE())
++  {
++    map = &s_map_fast;
++  }
++#endif
++#undef NW_FP_CB
++  const auto it = map->find(Interpreter::GetInterpreterOp(op.inst));
++  if (it == map->end())
+     return false;
+   const UGeckoInstruction inst = op.inst;
+   const FpOp operands{u8(inst.FD), u8(inst.FA), u8(inst.FB), u8(inst.FC), 0};
+@@ -245,10 +334,16 @@ int NWFPSelfTest(u64 iterations, u64 seed)
+     const char* name;
+     void (*ref)(Interpreter&, UGeckoInstruction);
+     s32 (*mine)(PowerPCState&, const FpOp&);
+-    u64 runs = 0, mismatches = 0;
++    s32 (*fast)(PowerPCState&, const FpOp&);
++    u64 runs = 0, mismatches = 0, fast_runs = 0, fast_mismatches = 0;
+   };
+   std::vector<Entry> ops;
+-#define NW_FP_ENTRY(name) ops.push_back({#name, &Interpreter::name, &NWFp_##name});
++#if NW_CI_FP_CONFIG
++#define NW_FP_ENTRY(name)                                                                          \
++  ops.push_back({#name, &Interpreter::name, &NWFp_##name, &fpfast::NWFp_##name});
++#else
++#define NW_FP_ENTRY(name) ops.push_back({#name, &Interpreter::name, &NWFp_##name, nullptr});
++#endif
+   NW_FP_OPS(NW_FP_ENTRY)
+ #undef NW_FP_ENTRY
+ 
+@@ -303,11 +398,54 @@ int NWFPSelfTest(u64 iterations, u64 seed)
+       }
+     }
+   }
++#if NW_CI_FP_CONFIG
++  if (Common::FPU::IsSoftwareNonIEEE())
++  {
++    const bool saved_cfg[3] = {g_nw_fprf, g_nw_fp_exceptions, g_nw_fp_div_exceptions};
++    g_nw_fprf = g_nw_fp_exceptions = g_nw_fp_div_exceptions = false;
++    for (u64 it = 0; it < iterations; it++)
++    {
++      Entry& e = ops[it % ops.size()];
++      for (int i = 0; i < 32; i++)
++        ps.ps[i].SetBoth(pick(), pick());
++      ps.fpscr.Hex = u32(rng()) & ~FPSCR_ANY_X;
++      ps.fpscr.Hex |= u32(rng()) & (rng() % 4 == 0 ? FPSCR_ANY_X : 0);
++      ps.fpscr.RN = Common::FPU::RoundMode(rng() % 4);
++      ps.fpscr.NI = u32(rng() % 2);
++      ps.fpscr.VX = (ps.fpscr.Hex & FPSCR_VX_ANY) != 0;
++      ps.fpscr.FEX = ((ps.fpscr.Hex >> 22) & (ps.fpscr.Hex & FPSCR_ANY_E)) != 0;
++      ps.cr.Set(u32(rng()));
++      ps.Exceptions = 0;
++      Common::FPU::SetSIMDMode(Common::FPU::RoundMode(ps.fpscr.RN), ps.fpscr.NI);
++      const FpOp o{u8(rng() % 32), u8(rng() % 32), u8(rng() % 32), u8(rng() % 32), 0};
++      const Snap before = snap();
++      e.mine(ps, o);
++      const Snap ref = snap();
++      restore(before);
++      e.fast(ps, o);
++      if (mutate)
++        ps.fpscr.Hex ^= 1u << 17;
++      const Snap got = snap();
++      e.fast_runs++;
++      if (ref.ps != got.ps || ref.fpscr != got.fpscr || ref.cr != got.cr || ref.exc != got.exc)
++      {
++        e.fast_mismatches++;
++        if (total_mismatch++ < 20)
++          fprintf(stdout, "NWFPTEST FAST MISMATCH %s fpscr_in=%08x ref_fpscr=%08x got_fpscr=%08x\n",
++                  e.name, before.fpscr, ref.fpscr, got.fpscr);
++      }
++    }
++    g_nw_fprf = saved_cfg[0];
++    g_nw_fp_exceptions = saved_cfg[1];
++    g_nw_fp_div_exceptions = saved_cfg[2];
++  }
++#endif
+   ps.msr.Hex = saved_msr;
+   Common::FPU::SetSIMDMode(Common::FPU::ROUND_NEAR, false);
+   for (const Entry& e : ops)
+-    fprintf(stdout, "NWFPTEST %-12s runs=%llu mismatches=%llu\n", e.name,
+-            (unsigned long long)e.runs, (unsigned long long)e.mismatches);
++    fprintf(stdout, "NWFPTEST %-12s runs=%llu mismatches=%llu fast_runs=%llu fast_mismatches=%llu\n",
++            e.name, (unsigned long long)e.runs, (unsigned long long)e.mismatches,
++            (unsigned long long)e.fast_runs, (unsigned long long)e.fast_mismatches);
+   fprintf(stdout, "NWFPTEST TOTAL ops=%zu iterations=%llu mismatches=%llu seed=%llu\n", ops.size(),
+           (unsigned long long)iterations, (unsigned long long)total_mismatch,
+           (unsigned long long)seed);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+index d84ecaefac..8529938760 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+@@ -7,7 +7,7 @@ s32 NWFp_faddsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || sum.HasNoInvalidExceptions())
+   {
+-    const float result = ForceSingle(ppc_state.fpscr, sum.value);
++    const float result = NWForceSingle(ppc_state.fpscr, sum.value);
+     ppc_state.ps[o.d].Fill(result);
+     NWFPRFSingle(ppc_state, result);
+   }
+@@ -26,7 +26,7 @@ s32 NWFp_fsubsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || difference.HasNoInvalidExceptions())
+   {
+-    const float result = ForceSingle(ppc_state.fpscr, difference.value);
++    const float result = NWForceSingle(ppc_state.fpscr, difference.value);
+     ppc_state.ps[o.d].Fill(result);
+     NWFPRFSingle(ppc_state, result);
+   }
+@@ -46,7 +46,7 @@ s32 NWFp_fmulsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const float result = ForceSingle(ppc_state.fpscr, product.value);
++    const float result = NWForceSingle(ppc_state.fpscr, product.value);
+ 
+     ppc_state.ps[o.d].Fill(result);
+     NWClearFI(ppc_state);
+@@ -70,7 +70,7 @@ s32 NWFp_fmaddsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const float result = ForceSingle(ppc_state.fpscr, product.value);
++    const float result = NWForceSingle(ppc_state.fpscr, product.value);
+ 
+     ppc_state.ps[o.d].Fill(result);
+     ppc_state.fpscr.FI = product.value != result;
+@@ -94,7 +94,7 @@ s32 NWFp_fmsubsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const float result = ForceSingle(ppc_state.fpscr, product.value);
++    const float result = NWForceSingle(ppc_state.fpscr, product.value);
+     ppc_state.ps[o.d].Fill(result);
+     NWFPRFSingle(ppc_state, result);
+   }
+@@ -115,7 +115,7 @@ s32 NWFp_fnmaddsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const float tmp = ForceSingle(ppc_state.fpscr, product.value);
++    const float tmp = NWForceSingle(ppc_state.fpscr, product.value);
+     const float result = std::isnan(tmp) ? tmp : -tmp;
+ 
+     ppc_state.ps[o.d].Fill(result);
+@@ -138,7 +138,7 @@ s32 NWFp_fnmsubsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const float tmp = ForceSingle(ppc_state.fpscr, product.value);
++    const float tmp = NWForceSingle(ppc_state.fpscr, product.value);
+     const float result = std::isnan(tmp) ? tmp : -tmp;
+ 
+     ppc_state.ps[o.d].Fill(result);
+@@ -159,7 +159,7 @@ s32 NWFp_faddx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || sum.HasNoInvalidExceptions())
+   {
+-    const double result = ForceDouble(ppc_state.fpscr, sum.value);
++    const double result = NWForceDouble(ppc_state.fpscr, sum.value);
+     ppc_state.ps[o.d].SetPS0(result);
+     NWFPRFDouble(ppc_state, result);
+   }
+@@ -178,7 +178,7 @@ s32 NWFp_fsubx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || difference.HasNoInvalidExceptions())
+   {
+-    const double result = ForceDouble(ppc_state.fpscr, difference.value);
++    const double result = NWForceDouble(ppc_state.fpscr, difference.value);
+     ppc_state.ps[o.d].SetPS0(result);
+     NWFPRFDouble(ppc_state, result);
+   }
+@@ -197,7 +197,7 @@ s32 NWFp_fmulx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const double result = ForceDouble(ppc_state.fpscr, product.value);
++    const double result = NWForceDouble(ppc_state.fpscr, product.value);
+ 
+     ppc_state.ps[o.d].SetPS0(result);
+     NWClearFI(ppc_state);
+@@ -221,7 +221,7 @@ s32 NWFp_fmaddx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const double result = ForceDouble(ppc_state.fpscr, product.value);
++    const double result = NWForceDouble(ppc_state.fpscr, product.value);
+     ppc_state.ps[o.d].SetPS0(result);
+     NWFPRFDouble(ppc_state, result);
+   }
+@@ -242,7 +242,7 @@ s32 NWFp_fmsubx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const double result = ForceDouble(ppc_state.fpscr, product.value);
++    const double result = NWForceDouble(ppc_state.fpscr, product.value);
+     ppc_state.ps[o.d].SetPS0(result);
+     NWFPRFDouble(ppc_state, result);
+   }
+@@ -263,7 +263,7 @@ s32 NWFp_fnmaddx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const double tmp = ForceDouble(ppc_state.fpscr, product.value);
++    const double tmp = NWForceDouble(ppc_state.fpscr, product.value);
+     const double result = std::isnan(tmp) ? tmp : -tmp;
+ 
+     ppc_state.ps[o.d].SetPS0(result);
+@@ -286,7 +286,7 @@ s32 NWFp_fnmsubx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ppc_state.fpscr.VE == 0 || product.HasNoInvalidExceptions())
+   {
+-    const double tmp = ForceDouble(ppc_state.fpscr, product.value);
++    const double tmp = NWForceDouble(ppc_state.fpscr, product.value);
+     const double result = std::isnan(tmp) ? tmp : -tmp;
+ 
+     ppc_state.ps[o.d].SetPS0(result);
+@@ -331,7 +331,7 @@ s32 NWFp_fabsx(PowerPCState& ppc_state, const FpOp& o)
+ s32 NWFp_frspx(PowerPCState& ppc_state, const FpOp& o)
+ {
+   const double b = ppc_state.ps[o.b].PS0AsDouble();
+-  const float rounded = ForceSingle(ppc_state.fpscr, b);
++  const float rounded = NWForceSingle(ppc_state.fpscr, b);
+ 
+   if (std::isnan(b))
+   {
+@@ -458,7 +458,7 @@ s32 NWFp_fdivsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (not_divide_by_zero && not_invalid)
+   {
+-    const float result = ForceSingle(ppc_state.fpscr, quotient.value);
++    const float result = NWForceSingle(ppc_state.fpscr, quotient.value);
+     ppc_state.ps[o.d].Fill(result);
+     NWFPRFSingle(ppc_state, result);
+   }
+@@ -479,7 +479,7 @@ s32 NWFp_fdivx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (not_divide_by_zero && not_invalid)
+   {
+-    const double result = ForceDouble(ppc_state.fpscr, quotient.value);
++    const double result = NWForceDouble(ppc_state.fpscr, quotient.value);
+     ppc_state.ps[o.d].SetPS0(result);
+     NWFPRFDouble(ppc_state, result);
+   }
+@@ -509,9 +509,9 @@ s32 NWFp_ps_add(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+ 
+   const float ps0 =
+-      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
+   const float ps1 =
+-      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+@@ -527,9 +527,9 @@ s32 NWFp_ps_sub(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+ 
+   const float ps0 =
+-      ForceSingle(ppc_state.fpscr, NI_sub(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_sub(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
+   const float ps1 =
+-      ForceSingle(ppc_state.fpscr, NI_sub(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_sub(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+@@ -547,8 +547,8 @@ s32 NWFp_ps_mul(PowerPCState& ppc_state, const FpOp& o)
+   const double c0 = Force25Bit(c.PS0AsDouble());
+   const double c1 = Force25Bit(c.PS1AsDouble());
+ 
+-  const float ps0 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c0).value);
+-  const float ps1 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c1).value);
++  const float ps0 = NWForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c0).value);
++  const float ps1 = NWForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c1).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+@@ -564,10 +564,10 @@ s32 NWFp_ps_madd(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float ps0 = ForceSingle(
++  const float ps0 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
+-  const float ps1 = ForceSingle(
++  const float ps1 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+@@ -585,10 +585,10 @@ s32 NWFp_ps_msub(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float ps0 = ForceSingle(
++  const float ps0 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_msub<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
+-  const float ps1 = ForceSingle(
++  const float ps1 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_msub<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+@@ -606,10 +606,10 @@ s32 NWFp_ps_nmadd(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float tmp0 = ForceSingle(
++  const float tmp0 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
+-  const float tmp1 = ForceSingle(
++  const float tmp1 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+@@ -630,10 +630,10 @@ s32 NWFp_ps_nmsub(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float tmp0 = ForceSingle(
++  const float tmp0 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_msub<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
+-  const float tmp1 = ForceSingle(
++  const float tmp1 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_msub<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+@@ -654,10 +654,10 @@ s32 NWFp_ps_madds0(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float ps0 = ForceSingle(
++  const float ps0 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS0AsDouble(), b.PS0AsDouble()).value);
+-  const float ps1 = ForceSingle(
++  const float ps1 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS0AsDouble(), b.PS1AsDouble()).value);
+ 
+@@ -675,10 +675,10 @@ s32 NWFp_ps_madds1(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float ps0 = ForceSingle(
++  const float ps0 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS0AsDouble(), c.PS1AsDouble(), b.PS0AsDouble()).value);
+-  const float ps1 = ForceSingle(
++  const float ps1 = NWForceSingle(
+       ppc_state.fpscr,
+       NI_madd<true>(ppc_state, a.PS1AsDouble(), c.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+@@ -696,8 +696,8 @@ s32 NWFp_ps_muls0(PowerPCState& ppc_state, const FpOp& o)
+   const auto& c = ppc_state.ps[o.c];
+ 
+   const double c0 = Force25Bit(c.PS0AsDouble());
+-  const float ps0 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c0).value);
+-  const float ps1 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c0).value);
++  const float ps0 = NWForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c0).value);
++  const float ps1 = NWForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c0).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+@@ -713,8 +713,8 @@ s32 NWFp_ps_muls1(PowerPCState& ppc_state, const FpOp& o)
+   const auto& c = ppc_state.ps[o.c];
+ 
+   const double c1 = Force25Bit(c.PS1AsDouble());
+-  const float ps0 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c1).value);
+-  const float ps1 = ForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c1).value);
++  const float ps0 = NWForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS0AsDouble(), c1).value);
++  const float ps1 = NWForceSingle(ppc_state.fpscr, NI_mul(ppc_state, a.PS1AsDouble(), c1).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+@@ -731,8 +731,8 @@ s32 NWFp_ps_sum0(PowerPCState& ppc_state, const FpOp& o)
+   const auto& c = ppc_state.ps[o.c];
+ 
+   const float ps0 =
+-      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS1AsDouble()).value);
+-  const float ps1 = ForceSingle(ppc_state.fpscr, c.PS1AsDouble());
++      NWForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS1AsDouble()).value);
++  const float ps1 = NWForceSingle(ppc_state.fpscr, c.PS1AsDouble());
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+@@ -748,9 +748,9 @@ s32 NWFp_ps_sum1(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+   const auto& c = ppc_state.ps[o.c];
+ 
+-  const float ps0 = ForceSingle(ppc_state.fpscr, c.PS0AsDouble());
++  const float ps0 = NWForceSingle(ppc_state.fpscr, c.PS0AsDouble());
+   const float ps1 =
+-      ForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS1AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_add(ppc_state, a.PS0AsDouble(), b.PS1AsDouble()).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps1);
+@@ -905,8 +905,8 @@ s32 NWFp_ps_rsqrte(PowerPCState& ppc_state, const FpOp& o)
+   if (Common::IsSNAN(ps0) || Common::IsSNAN(ps1))
+     NWSetFPException(ppc_state, FPSCR_VXSNAN);
+ 
+-  const float dst_ps0 = ForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps0));
+-  const float dst_ps1 = ForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps1));
++  const float dst_ps0 = NWForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps0));
++  const float dst_ps1 = NWForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps1));
+ 
+   ppc_state.ps[o.d].SetBoth(dst_ps0, dst_ps1);
+   NWFPRFSingle(ppc_state, dst_ps0);
+@@ -922,9 +922,9 @@ s32 NWFp_ps_div(PowerPCState& ppc_state, const FpOp& o)
+   const auto& b = ppc_state.ps[o.b];
+ 
+   const float ps0 =
+-      ForceSingle(ppc_state.fpscr, NI_div(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_div(ppc_state, a.PS0AsDouble(), b.PS0AsDouble()).value);
+   const float ps1 =
+-      ForceSingle(ppc_state.fpscr, NI_div(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
++      NWForceSingle(ppc_state.fpscr, NI_div(ppc_state, a.PS1AsDouble(), b.PS1AsDouble()).value);
+ 
+   ppc_state.ps[o.d].SetBoth(ps0, ps1);
+   NWFPRFSingle(ppc_state, ps0);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWRegSpec.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWRegSpec.inc
+new file mode 100644
+index 0000000000..c291d345e7
+--- /dev/null
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWRegSpec.inc
+@@ -0,0 +1,21 @@
++#define NW_RS_LI(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31)
++#define NW_RS_ADDI(X) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 9) X(0, 10) X(0, 11) X(0, 26) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(1, 1) X(3, 1) X(3, 3) X(3, 4) X(3, 5) X(3, 6) X(3, 13) X(3, 25) X(3, 26) X(3, 27) X(3, 28) X(3, 29) X(3, 30) X(3, 31) X(4, 1) X(4, 3) X(4, 4) X(4, 5) X(4, 6) X(4, 8) X(4, 9) X(4, 10) X(4, 28) X(4, 29) X(4, 30) X(4, 31) X(5, 1) X(5, 3) X(5, 4) X(5, 5) X(5, 6) X(5, 13) X(5, 29) X(5, 31) X(6, 1) X(6, 3) X(6, 5) X(6, 6) X(6, 13) X(7, 1) X(7, 3) X(7, 4) X(7, 7) X(7, 8) X(7, 13) X(8, 1) X(8, 3) X(8, 7) X(8, 8) X(9, 1) X(9, 4) X(9, 8) X(9, 9) X(9, 10) X(10, 3) X(10, 4) X(10, 8) X(10, 10) X(11, 1) X(11, 11) X(11, 12) X(12, 1) X(12, 12) X(15, 3) X(16, 16) X(17, 17) X(18, 18) X(19, 19) X(20, 20) X(21, 21) X(22, 22) X(23, 23) X(24, 24) X(25, 25) X(25, 26) X(26, 26) X(26, 27) X(27, 27) X(28, 1) X(28, 3) X(28, 28) X(28, 31) X(29, 1) X(29, 3) X(29, 4) X(29, 29) X(30, 3) X(30, 4) X(30, 5) X(30, 7) X(30, 30) X(30, 31) X(31, 3) X(31, 4) X(31, 5) X(31, 31)
++#define NW_RS_ORI(X) X(0, 0) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 8) X(0, 9) X(3, 3) X(3, 4) X(3, 9) X(3, 11) X(4, 0) X(4, 4) X(4, 9) X(4, 29) X(5, 0) X(5, 4) X(5, 5) X(5, 9) X(5, 11) X(6, 5) X(6, 6) X(7, 7) X(10, 3) X(26, 26) X(29, 29)
++#define NW_RS_OR(X) X(0, 0, 3) X(0, 0, 4) X(0, 3, 0) X(0, 3, 3) X(0, 4, 0) X(0, 5, 0) X(0, 6, 0) X(0, 7, 0) X(3, 0, 0) X(3, 4, 4) X(3, 5, 5) X(3, 6, 4) X(3, 17, 17) X(3, 18, 18) X(3, 20, 20) X(3, 21, 21) X(3, 22, 22) X(3, 23, 23) X(3, 24, 24) X(3, 25, 25) X(3, 26, 26) X(3, 27, 27) X(3, 28, 28) X(3, 29, 29) X(3, 30, 30) X(3, 31, 31) X(4, 0, 0) X(4, 3, 3) X(4, 5, 4) X(4, 5, 5) X(4, 24, 24) X(4, 25, 25) X(4, 26, 26) X(4, 27, 27) X(4, 28, 28) X(4, 29, 29) X(4, 30, 30) X(4, 31, 31) X(5, 3, 3) X(5, 4, 4) X(5, 11, 11) X(5, 25, 25) X(5, 26, 26) X(5, 27, 27) X(5, 28, 28) X(5, 29, 29) X(5, 30, 30) X(5, 31, 31) X(6, 3, 3) X(6, 4, 4) X(6, 5, 5) X(6, 23, 23) X(6, 25, 25) X(6, 31, 31) X(7, 4, 4) X(7, 9, 9) X(7, 11, 11) X(8, 0, 0) X(8, 3, 3) X(9, 4, 4) X(10, 4, 4) X(11, 0, 0) X(11, 4, 4) X(12, 29, 29) X(23, 3, 3) X(24, 3, 3) X(24, 4, 4) X(25, 3, 3) X(25, 4, 4) X(26, 3, 3) X(26, 4, 4) X(26, 12, 12) X(27, 3, 3) X(27, 4, 4) X(27, 5, 5) X(28, 3, 3) X(28, 4, 4) X(28, 5, 5) X(28, 6, 6) X(28, 28, 0) X(29, 3, 3) X(29, 4, 4) X(29, 5, 5) X(29, 6, 6) X(29, 7, 7) X(29, 29, 0) X(30, 3, 3) X(30, 4, 4) X(30, 5, 5) X(30, 6, 6) X(30, 7, 7) X(30, 8, 8) X(31, 3, 3) X(31, 4, 4) X(31, 5, 5) X(31, 6, 6)
++#define NW_RS_ADD(X) X(0, 0, 0) X(0, 0, 4) X(0, 0, 14) X(0, 0, 31) X(0, 3, 0) X(0, 15, 0) X(3, 0, 3) X(3, 0, 4) X(3, 0, 5) X(3, 0, 9) X(3, 0, 24) X(3, 3, 0) X(3, 4, 0) X(3, 4, 9) X(3, 5, 0) X(3, 5, 3) X(3, 6, 0) X(3, 21, 0) X(3, 29, 0) X(3, 30, 0) X(4, 3, 0) X(4, 3, 4) X(4, 4, 0) X(4, 4, 3) X(4, 4, 5) X(4, 5, 4) X(4, 6, 6) X(4, 11, 7) X(5, 0, 5) X(5, 3, 5) X(5, 5, 0) X(5, 5, 4) X(6, 0, 5) X(6, 5, 4) X(6, 7, 6) X(7, 0, 28) X(7, 6, 7) X(7, 30, 3) X(8, 0, 9) X(8, 8, 3) X(8, 9, 0) X(8, 9, 3) X(8, 9, 6) X(8, 9, 7) X(9, 4, 0) X(9, 8, 7) X(10, 10, 4) X(10, 10, 7) X(10, 11, 0) X(11, 4, 7) X(11, 11, 7) X(11, 11, 9) X(12, 11, 6) X(12, 11, 8) X(12, 12, 7) X(18, 3, 0) X(20, 3, 0) X(22, 20, 18) X(27, 3, 0) X(30, 3, 0) X(30, 30, 4) X(31, 3, 0) X(31, 22, 30) X(31, 30, 0)
++#define NW_RS_RLWINM(X) X(0, 0) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 9) X(0, 10) X(0, 11) X(0, 12) X(0, 18) X(0, 26) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(3, 0) X(3, 3) X(3, 4) X(3, 5) X(3, 6) X(3, 26) X(3, 27) X(3, 28) X(3, 29) X(3, 30) X(3, 31) X(4, 0) X(4, 3) X(4, 4) X(4, 5) X(4, 6) X(4, 8) X(4, 9) X(4, 28) X(4, 29) X(4, 30) X(4, 31) X(5, 0) X(5, 3) X(5, 4) X(5, 5) X(5, 6) X(5, 10) X(5, 30) X(5, 31) X(6, 0) X(6, 3) X(6, 4) X(6, 5) X(6, 6) X(6, 7) X(6, 9) X(6, 31) X(7, 0) X(7, 3) X(7, 4) X(7, 5) X(7, 6) X(7, 7) X(7, 8) X(7, 30) X(8, 0) X(8, 3) X(8, 4) X(8, 8) X(8, 9) X(9, 3) X(9, 4) X(9, 5) X(9, 11) X(9, 12) X(10, 4) X(10, 5) X(10, 10) X(10, 11) X(10, 29) X(10, 30) X(11, 3) X(11, 11) X(12, 12) X(24, 0) X(25, 0) X(26, 26) X(27, 0) X(27, 27) X(28, 0) X(28, 27) X(28, 28) X(29, 3) X(29, 24) X(30, 25) X(31, 26) X(31, 31)
++#define NW_RS_CMPI(X) X(0, 0) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 9) X(0, 10) X(0, 12) X(0, 15) X(0, 21) X(0, 22) X(0, 23) X(0, 24) X(0, 25) X(0, 26) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(1, 5) X(6, 3)
++#define NW_RS_CMPLI(X) X(0, 0) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 11) X(0, 12) X(0, 18) X(0, 20) X(0, 22) X(0, 25) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31)
++#define NW_RS_CMP(X) X(0, 0, 3) X(0, 0, 4) X(0, 0, 5) X(0, 0, 6) X(0, 0, 7) X(0, 3, 0) X(0, 3, 5) X(0, 4, 0) X(0, 4, 6) X(0, 5, 0) X(0, 5, 6) X(0, 5, 30) X(0, 6, 0) X(0, 7, 0) X(0, 8, 0) X(0, 8, 3) X(0, 9, 0) X(0, 10, 14) X(0, 11, 0) X(0, 11, 5) X(0, 11, 6) X(0, 17, 23) X(0, 21, 25) X(0, 23, 0) X(0, 24, 0) X(0, 25, 0) X(0, 26, 0) X(0, 27, 0) X(0, 27, 26) X(0, 28, 27) X(0, 29, 0) X(0, 29, 30) X(0, 29, 31) X(0, 30, 0) X(1, 9, 14) X(1, 16, 23) X(1, 20, 25) X(5, 8, 31) X(5, 12, 15) X(5, 19, 24) X(6, 7, 31) X(6, 11, 15) X(6, 18, 24)
++#define NW_RS_CMPL(X) X(0, 0, 3) X(0, 0, 4) X(0, 0, 5) X(0, 0, 6) X(0, 0, 8) X(0, 0, 29) X(0, 0, 31) X(0, 3, 0) X(0, 3, 4) X(0, 3, 5) X(0, 4, 0) X(0, 4, 5) X(0, 4, 6) X(0, 5, 0) X(0, 5, 4) X(0, 5, 6) X(0, 6, 3) X(0, 6, 5) X(0, 7, 0) X(0, 7, 3) X(0, 7, 6) X(0, 7, 8) X(0, 7, 27) X(0, 8, 7) X(0, 9, 0) X(0, 16, 0) X(0, 18, 19) X(0, 20, 0) X(0, 22, 0) X(0, 23, 0) X(0, 25, 0) X(0, 25, 26) X(0, 26, 0) X(0, 26, 31) X(0, 27, 0) X(0, 27, 26) X(0, 27, 28) X(0, 28, 0) X(0, 28, 3) X(0, 28, 30) X(0, 29, 0) X(0, 29, 30) X(0, 30, 0) X(0, 30, 29) X(0, 30, 31) X(0, 31, 0) X(0, 31, 27) X(0, 31, 30)
++#define NW_RS_LWZ(X) X(0, 1) X(0, 2) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 10) X(0, 13) X(0, 15) X(0, 22) X(0, 24) X(0, 25) X(0, 26) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(3, 1) X(3, 2) X(3, 3) X(3, 4) X(3, 5) X(3, 7) X(3, 9) X(3, 10) X(3, 13) X(3, 15) X(3, 24) X(3, 26) X(3, 27) X(3, 28) X(3, 29) X(3, 30) X(3, 31) X(4, 1) X(4, 2) X(4, 3) X(4, 4) X(4, 5) X(4, 7) X(4, 13) X(4, 26) X(4, 29) X(4, 30) X(4, 31) X(5, 1) X(5, 2) X(5, 3) X(5, 4) X(5, 5) X(5, 6) X(5, 13) X(5, 24) X(5, 30) X(5, 31) X(6, 1) X(6, 2) X(6, 3) X(6, 4) X(6, 5) X(6, 13) X(7, 1) X(7, 3) X(7, 4) X(8, 2) X(8, 4) X(8, 7) X(8, 9) X(9, 2) X(9, 13) X(12, 1) X(12, 3) X(12, 5) X(12, 12) X(22, 11) X(23, 11) X(24, 4) X(24, 7) X(24, 8) X(24, 11) X(24, 24) X(25, 4) X(25, 8) X(25, 9) X(25, 10) X(25, 11) X(26, 4) X(26, 8) X(26, 10) X(26, 11) X(26, 26) X(26, 27) X(27, 4) X(27, 9) X(27, 11) X(28, 1) X(28, 4) X(28, 9) X(28, 10) X(28, 11) X(29, 1) X(29, 11) X(29, 28) X(30, 1) X(30, 11) X(30, 28) X(31, 1) X(31, 11) X(31, 27)
++#define NW_RS_LBZ(X) X(0, 1) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 9) X(0, 13) X(0, 21) X(0, 22) X(0, 23) X(0, 24) X(0, 25) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(3, 1) X(3, 3) X(3, 5) X(3, 6) X(3, 13) X(3, 24) X(3, 25) X(3, 27) X(3, 30) X(3, 31) X(4, 3) X(4, 4) X(4, 6) X(4, 24) X(4, 29) X(4, 30) X(4, 31) X(5, 1) X(5, 3) X(5, 4) X(5, 24) X(5, 30) X(6, 4) X(6, 24) X(7, 4) X(7, 24) X(9, 10) X(26, 24) X(27, 3) X(31, 1)
++#define NW_RS_LHZ(X) X(0, 1) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 9) X(0, 16) X(0, 17) X(0, 18) X(0, 20) X(0, 21) X(0, 22) X(0, 23) X(0, 25) X(0, 26) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(3, 3) X(3, 4) X(3, 5) X(3, 29) X(3, 30) X(3, 31) X(4, 3) X(4, 4) X(4, 5) X(4, 16) X(4, 30) X(4, 31) X(5, 3) X(5, 6) X(5, 16) X(5, 29) X(5, 30) X(5, 31) X(6, 3) X(6, 4) X(7, 6) X(8, 9) X(10, 5) X(11, 5) X(22, 26) X(24, 29) X(29, 1) X(31, 3)
++#define NW_RS_STW(X) X(0, 1) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 9) X(0, 10) X(0, 13) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(3, 1) X(3, 4) X(3, 5) X(3, 6) X(3, 7) X(3, 9) X(3, 13) X(3, 27) X(3, 31) X(4, 1) X(4, 3) X(4, 4) X(4, 5) X(4, 6) X(4, 7) X(4, 8) X(4, 31) X(5, 1) X(5, 3) X(5, 4) X(5, 6) X(5, 7) X(5, 8) X(6, 1) X(6, 3) X(6, 4) X(6, 5) X(6, 7) X(6, 8) X(7, 1) X(7, 3) X(7, 4) X(7, 6) X(7, 8) X(7, 9) X(7, 10) X(8, 1) X(8, 4) X(8, 7) X(8, 9) X(9, 1) X(9, 3) X(10, 1) X(10, 3) X(10, 4) X(10, 5) X(11, 1) X(11, 3) X(11, 5) X(11, 9) X(11, 12) X(15, 1) X(18, 1) X(18, 3) X(19, 11) X(20, 11) X(21, 11) X(22, 11) X(23, 11) X(24, 1) X(24, 11) X(25, 6) X(25, 11) X(25, 26) X(26, 1) X(26, 11) X(26, 25) X(27, 1) X(27, 9) X(27, 11) X(28, 1) X(28, 11) X(29, 1) X(29, 11) X(29, 30) X(30, 1) X(30, 3) X(30, 11) X(31, 1) X(31, 3) X(31, 11)
++#define NW_RS_STB(X) X(0, 1) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 11) X(0, 13) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(3, 1) X(3, 4) X(3, 5) X(3, 6) X(3, 7) X(3, 30) X(4, 1) X(4, 3) X(4, 5) X(4, 7) X(4, 30) X(5, 1) X(5, 3) X(5, 4) X(5, 7) X(6, 1) X(6, 3) X(6, 4) X(6, 5) X(7, 1) X(7, 4) X(7, 5) X(7, 6) X(8, 3) X(8, 7) X(9, 5) X(9, 8) X(10, 8) X(10, 9) X(12, 11) X(26, 13) X(26, 28) X(28, 29) X(30, 31)
++#define NW_RS_STH(X) X(0, 1) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 8) X(0, 9) X(0, 10) X(0, 11) X(0, 17) X(0, 21) X(0, 27) X(0, 28) X(0, 30) X(0, 31) X(3, 1) X(3, 4) X(3, 5) X(3, 26) X(3, 31) X(4, 1) X(4, 3) X(4, 5) X(4, 28) X(5, 1) X(5, 3) X(5, 4) X(5, 31) X(6, 1) X(6, 3) X(6, 5) X(7, 5) X(12, 7) X(24, 3) X(25, 3) X(26, 3) X(27, 3) X(28, 3) X(29, 3) X(29, 7) X(29, 13) X(30, 3) X(30, 5) X(31, 3) X(31, 5) X(31, 12)
++#define NW_RS_LFS(X) X(0, 1) X(0, 2) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 13) X(0, 20) X(0, 24) X(0, 25) X(0, 26) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(1, 1) X(1, 2) X(1, 3) X(1, 4) X(1, 5) X(1, 6) X(1, 20) X(1, 26) X(1, 27) X(1, 28) X(1, 29) X(1, 30) X(1, 31) X(2, 1) X(2, 2) X(2, 3) X(2, 4) X(2, 5) X(2, 9) X(2, 26) X(2, 29) X(2, 30) X(2, 31) X(3, 1) X(3, 2) X(3, 3) X(3, 4) X(3, 5) X(3, 6) X(3, 26) X(3, 29) X(3, 30) X(4, 1) X(4, 2) X(4, 3) X(4, 25) X(4, 30) X(5, 1) X(5, 2) X(5, 3) X(5, 4) X(5, 5) X(5, 29) X(6, 2) X(6, 29) X(7, 1) X(7, 4) X(7, 9) X(7, 12) X(7, 29) X(8, 1) X(8, 2) X(8, 4) X(8, 7) X(9, 4) X(10, 1) X(10, 2) X(10, 4) X(11, 1) X(12, 1) X(13, 29) X(30, 2) X(31, 2)
++#define NW_RS_LFD(X) X(0, 1) X(0, 2) X(0, 4) X(0, 30) X(1, 1) X(1, 2) X(1, 3) X(1, 4) X(2, 1) X(2, 2) X(2, 3) X(2, 4) X(2, 29) X(3, 1) X(3, 2) X(3, 4) X(3, 29) X(4, 1) X(4, 2) X(4, 4) X(5, 2) X(6, 1) X(6, 2) X(6, 5) X(7, 2) X(7, 5) X(8, 1) X(8, 5) X(10, 1) X(11, 1) X(13, 4) X(14, 1) X(15, 1) X(17, 1) X(18, 1) X(19, 1) X(20, 1) X(21, 1) X(22, 1) X(23, 1) X(24, 1) X(25, 1) X(26, 1) X(27, 1) X(28, 1) X(29, 1) X(30, 1) X(31, 1)
++#define NW_RS_STFS(X) X(0, 1) X(0, 3) X(0, 4) X(0, 5) X(0, 6) X(0, 7) X(0, 15) X(0, 26) X(0, 27) X(0, 28) X(0, 29) X(0, 30) X(0, 31) X(1, 1) X(1, 3) X(1, 4) X(1, 7) X(1, 25) X(1, 26) X(1, 29) X(1, 30) X(1, 31) X(2, 1) X(2, 3) X(2, 5) X(2, 12) X(2, 30) X(3, 1) X(3, 3) X(3, 26) X(3, 30) X(3, 31) X(4, 1) X(4, 3) X(4, 5) X(4, 30) X(5, 1) X(5, 26) X(6, 1) X(6, 26) X(7, 1) X(7, 8) X(7, 12) X(8, 1) X(8, 30) X(9, 1) X(9, 7) X(9, 9) X(9, 30) X(10, 1) X(10, 30) X(11, 1) X(12, 1) X(12, 28) X(12, 29) X(13, 1) X(25, 3) X(26, 3) X(27, 1) X(28, 1) X(29, 1) X(30, 1) X(31, 1) X(31, 4)
++#define NW_RS_STFD(X) X(0, 1) X(0, 3) X(0, 30) X(1, 1) X(1, 12) X(2, 1) X(3, 1) X(8, 1) X(10, 1) X(14, 1) X(15, 1) X(17, 1) X(18, 1) X(19, 1) X(20, 1) X(21, 1) X(22, 1) X(23, 1) X(24, 1) X(25, 1) X(26, 1) X(27, 1) X(28, 1) X(29, 1) X(30, 1) X(31, 1)
++#define NW_SI_CMPEXIT(X) X(0, 0, 0, 4, 0, 1) X(0, 0, 0, 4, 2, 0) X(0, 0, 0, 5, 0, 1) X(0, 0, 0, 5, 1, 0) X(0, 0, 0, 5, 2, 0) X(0, 0, 0, 6, 2, 0) X(0, 0, 0, 7, 2, 1) X(0, 0, 3, 0, 0, 0) X(0, 0, 3, 0, 0, 1) X(0, 0, 3, 0, 1, 1) X(0, 0, 3, 0, 2, 0) X(0, 0, 3, 0, 2, 1) X(0, 0, 3, 5, 2, 0) X(0, 0, 4, 0, 0, 0) X(0, 0, 4, 0, 2, 0) X(0, 0, 4, 0, 2, 1) X(0, 0, 4, 6, 1, 1) X(0, 0, 5, 0, 2, 0) X(0, 0, 5, 6, 2, 1) X(0, 0, 5, 30, 1, 1) X(0, 0, 6, 0, 0, 0) X(0, 0, 6, 0, 1, 1) X(0, 0, 7, 0, 0, 1) X(0, 0, 8, 3, 0, 0) X(0, 0, 9, 0, 1, 1) X(0, 0, 11, 0, 0, 1) X(0, 0, 23, 0, 0, 1) X(0, 0, 24, 0, 0, 1) X(0, 0, 25, 0, 0, 1) X(0, 0, 26, 0, 0, 1) X(0, 0, 27, 0, 0, 1) X(0, 0, 27, 26, 0, 1) X(0, 0, 27, 30, 1, 0) X(0, 0, 28, 27, 0, 1) X(0, 0, 29, 0, 0, 1) X(0, 0, 29, 0, 1, 0) X(0, 0, 29, 0, 1, 1) X(0, 0, 29, 30, 0, 1) X(0, 0, 30, 0, 0, 1) X(1, 0, 0, 5, 2, 0) X(1, 0, 3, 0, 0, 1) X(1, 0, 3, 0, 1, 0) X(1, 0, 3, 0, 2, 0) X(1, 0, 3, 0, 2, 1) X(1, 0, 4, 0, 2, 0) X(1, 0, 4, 6, 0, 0) X(1, 0, 6, 3, 2, 0) X(1, 0, 6, 5, 0, 1) X(1, 0, 7, 0, 0, 1) X(1, 0, 7, 6, 2, 0) X(1, 0, 7, 27, 2, 0) X(1, 0, 8, 7, 0, 1) X(1, 0, 18, 19, 0, 1) X(1, 0, 22, 0, 0, 1) X(1, 0, 25, 26, 0, 1) X(1, 0, 26, 0, 0, 1) X(1, 0, 27, 26, 0, 1) X(1, 0, 27, 28, 0, 1) X(1, 0, 28, 30, 0, 1) X(1, 0, 29, 0, 0, 1) X(1, 0, 30, 0, 0, 1) X(1, 0, 31, 0, 0, 1) X(1, 0, 31, 30, 0, 1) X(2, 0, 0, 0, 0, 0) X(2, 0, 0, 0, 0, 1) X(2, 0, 0, 0, 1, 0) X(2, 0, 0, 0, 2, 0) X(2, 0, 0, 0, 2, 1) X(2, 0, 3, 0, 0, 0) X(2, 0, 3, 0, 2, 0) X(2, 0, 3, 0, 2, 1) X(2, 0, 4, 0, 0, 0) X(2, 0, 4, 0, 0, 1) X(2, 0, 4, 0, 2, 0) X(2, 0, 4, 0, 2, 1) X(2, 0, 5, 0, 0, 0) X(2, 0, 5, 0, 1, 0) X(2, 0, 5, 0, 2, 0) X(2, 0, 5, 0, 2, 1) X(2, 0, 6, 0, 2, 0) X(2, 0, 6, 0, 2, 1) X(2, 0, 7, 0, 0, 0) X(2, 0, 7, 0, 2, 0) X(2, 0, 7, 0, 2, 1) X(2, 0, 8, 0, 1, 0) X(2, 0, 8, 0, 2, 0) X(2, 0, 8, 0, 2, 1) X(2, 0, 9, 0, 0, 1) X(2, 0, 9, 0, 2, 0) X(2, 0, 10, 0, 2, 0) X(2, 0, 11, 0, 0, 1) X(2, 0, 12, 0, 2, 0) X(2, 0, 15, 0, 2, 0) X(2, 0, 21, 0, 2, 0) X(2, 0, 22, 0, 2, 0) X(2, 0, 23, 0, 2, 1) X(2, 0, 24, 0, 2, 0) X(2, 0, 24, 0, 2, 1) X(2, 0, 25, 0, 0, 1) X(2, 0, 25, 0, 2, 0) X(2, 0, 25, 0, 2, 1) X(2, 0, 26, 0, 2, 0) X(2, 0, 26, 0, 2, 1) X(2, 0, 27, 0, 0, 1) X(2, 0, 27, 0, 2, 0) X(2, 0, 27, 0, 2, 1) X(2, 0, 28, 0, 0, 1) X(2, 0, 28, 0, 2, 0) X(2, 0, 28, 0, 2, 1) X(2, 0, 29, 0, 0, 0) X(2, 0, 29, 0, 0, 1) X(2, 0, 29, 0, 2, 0) X(2, 0, 29, 0, 2, 1) X(2, 0, 30, 0, 0, 0) X(2, 0, 30, 0, 0, 1) X(2, 0, 30, 0, 1, 1) X(2, 0, 30, 0, 2, 0) X(2, 0, 30, 0, 2, 1) X(2, 0, 31, 0, 0, 0) X(2, 0, 31, 0, 0, 1) X(2, 0, 31, 0, 2, 0) X(2, 0, 31, 0, 2, 1) X(2, 1, 5, 0, 2, 0) X(2, 6, 3, 0, 1, 0) X(2, 6, 3, 0, 2, 1) X(2, 6, 30, 0, 2, 1) X(2, 6, 31, 0, 2, 0) X(3, 0, 0, 0, 0, 0) X(3, 0, 0, 0, 0, 1) X(3, 0, 0, 0, 1, 0) X(3, 0, 0, 0, 1, 1) X(3, 0, 0, 0, 2, 0) X(3, 0, 0, 0, 2, 1) X(3, 0, 3, 0, 1, 1) X(3, 0, 3, 0, 2, 0) X(3, 0, 3, 0, 2, 1) X(3, 0, 4, 0, 0, 1) X(3, 0, 4, 0, 2, 0) X(3, 0, 4, 0, 2, 1) X(3, 0, 5, 0, 1, 1) X(3, 0, 5, 0, 2, 0) X(3, 0, 5, 0, 2, 1) X(3, 0, 6, 0, 1, 1) X(3, 0, 6, 0, 2, 0) X(3, 0, 6, 0, 2, 1) X(3, 0, 11, 0, 1, 1) X(3, 0, 12, 0, 2, 1) X(3, 0, 18, 0, 0, 1) X(3, 0, 20, 0, 2, 1) X(3, 0, 21, 0, 2, 1) X(3, 0, 25, 0, 2, 1) X(3, 0, 27, 0, 0, 1) X(3, 0, 27, 0, 2, 0) X(3, 0, 27, 0, 2, 1) X(3, 0, 28, 0, 0, 1) X(3, 0, 29, 0, 2, 1) X(3, 0, 30, 0, 2, 1) X(3, 0, 31, 0, 0, 1) X(3, 0, 31, 0, 2, 0) X(3, 0, 31, 0, 2, 1)
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+index 65bc45f527..c2f5b1512b 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWSpecialized.cpp
+@@ -5,6 +5,9 @@
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWBlockEnd.h"
+ 
+ #if NW_CI_SPECIALIZED || NW_CI_DIRECT
++#if NW_CI_REG_SPEC
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWRegSpec.inc"
++#endif
+ 
+ #include <algorithm>
+ #include <bit>
+@@ -40,6 +43,7 @@ struct NWMemCtx
+   const u32* dbat;
+ #if NW_CI_HOST_DBAT
+   const uintptr_t* host_dbat;
++  const uintptr_t* host_offset;
+ #endif
+   GPFifo::GPFifoManager* gpfifo;
+   bool mem2;
+@@ -58,12 +62,24 @@ struct NWMemCtx
+ #endif
+ };
+ 
+-template <typename T>
++template <typename T, bool kDR = false>
+ inline bool FastPhys(const NWMemCtx& c, const PowerPCState& ps, u32 address, u32* phys, bool* wi,
+                      u8** host_out)
+ {
+   if ((address & PowerPC::HW_PAGE_MASK) > PowerPC::HW_PAGE_SIZE - sizeof(T))
+     return false;
++#if NW_CI_HOST_DBAT && NW_CI_MEM_DR
++  if constexpr (kDR)
++  {
++    const uintptr_t e = c.host_offset[address >> PowerPC::BAT_INDEX_SHIFT];
++    if (e == 0)
++      return false;
++    *phys = address;
++    *wi = (c.host_dbat[address >> PowerPC::BAT_INDEX_SHIFT] & 1) != 0;
++    *host_out = reinterpret_cast<u8*>(e + address);
++    return true;
++  }
++#endif
+   if (ps.m_enable_dcache)
+     return false;
+ #if NW_CI_HOST_DBAT
+@@ -138,13 +154,13 @@ template <typename T>
+ }
+ #endif
+ 
+-template <typename T>
++template <typename T, bool kDR = false>
+ inline T ReadMem(const NWMemCtx& c, const PowerPCState& ps, u32 address)
+ {
+   u32 pa;
+   bool wi;
+   u8* host;
+-  if (FastPhys<T>(c, ps, address, &pa, &wi, &host)) [[likely]]
++  if (FastPhys<T, kDR>(c, ps, address, &pa, &wi, &host)) [[likely]]
+   {
+     T v;
+     std::memcpy(&v, host, sizeof(T));
+@@ -251,13 +267,14 @@ void WriteMemSlow(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 addr
+     c.mmu->Write<T>(static_cast<u32>(value), address);
+ }
+ 
+-template <typename T>
++template <typename T, bool kDR = false>
+ inline void WriteMem(const NWMemCtx& c, const PowerPCState& ps, u64 value, u32 address)
+ {
+   u32 pa;
+   bool wi;
+   u8* host;
+-  if (FastPhys<T>(c, ps, address, &pa, &wi, &host) && !(wi && (sizeof(T) < 4 || (pa & 3)))) [[likely]]
++  if (FastPhys<T, kDR>(c, ps, address, &pa, &wi, &host) &&
++      !((sizeof(T) < 4 || (pa & 3)) && wi)) [[likely]]
+   {
+     const T v = Common::FromBigEndian(static_cast<T>(value));
+     std::memcpy(host, &v, sizeof(T));
+@@ -284,34 +301,70 @@ struct RotImm
+   u32 mask;
+ };
+ 
++template <int K>
++[[gnu::always_inline]] inline u32 Reg(u8 operand)
++{
++  if constexpr (K < 0)
++    return operand;
++  else
++    return K;
++}
++
++template <int D = -1>
+ s32 Li(PowerPCState& ps, const RegImm& o)
+ {
+-  ps.gpr[o.d] = o.imm;
++  ps.gpr[Reg<D>(o.d)] = o.imm;
+   return kSlot + sizeof(o);
+ }
++template <int D = -1, int A = -1>
+ s32 AddImm(PowerPCState& ps, const RegImm& o)
+ {
+-  ps.gpr[o.d] = ps.gpr[o.a] + o.imm;
++  ps.gpr[Reg<D>(o.d)] = ps.gpr[Reg<A>(o.a)] + o.imm;
+   return kSlot + sizeof(o);
+ }
++template <int D = -1, int A = -1>
+ s32 OrImm(PowerPCState& ps, const RegImm& o)
+ {
+-  ps.gpr[o.d] = ps.gpr[o.a] | o.imm;
++  ps.gpr[Reg<D>(o.d)] = ps.gpr[Reg<A>(o.a)] | o.imm;
+   return kSlot + sizeof(o);
+ }
++template <int D = -1, int A = -1, int B = -1>
+ s32 Or(PowerPCState& ps, const RegReg& o)
+ {
+-  ps.gpr[o.d] = ps.gpr[o.a] | ps.gpr[o.b];
++  ps.gpr[Reg<D>(o.d)] = ps.gpr[Reg<A>(o.a)] | ps.gpr[Reg<B>(o.b)];
+   return kSlot + sizeof(o);
+ }
++template <int D = -1, int A = -1, int B = -1>
+ s32 Add(PowerPCState& ps, const RegReg& o)
+ {
+-  ps.gpr[o.d] = ps.gpr[o.a] + ps.gpr[o.b];
++  ps.gpr[Reg<D>(o.d)] = ps.gpr[Reg<A>(o.a)] + ps.gpr[Reg<B>(o.b)];
+   return kSlot + sizeof(o);
+ }
++template <int A = -1, int S = -1>
+ s32 Rlwinm(PowerPCState& ps, const RotImm& o)
++{
++  ps.gpr[Reg<A>(o.a)] = std::rotl(ps.gpr[Reg<S>(o.s)], o.sh) & o.mask;
++  return kSlot + sizeof(o);
++}
++s32 Rlwimi(PowerPCState& ps, const RotImm& o)
++{
++  ps.gpr[o.a] = (ps.gpr[o.a] & ~o.mask) | (std::rotl(ps.gpr[o.s], o.sh) & o.mask);
++  return kSlot + sizeof(o);
++}
++inline void UpdateCR0(PowerPCState& ps, u32 value)
++{
++  const s64 sign_extended = s64{s32(value)};
++  u64 cr_val = u64(sign_extended);
++  if (value == 0)
++    cr_val |= 1ULL << 63;
++  cr_val = (cr_val & ~(1ULL << PowerPC::CR_EMU_SO_BIT)) |
++           (u64{ps.GetXER_SO()} << PowerPC::CR_EMU_SO_BIT);
++  ps.cr.fields[0] = cr_val;
++}
++s32 RlwinmRc(PowerPCState& ps, const RotImm& o)
+ {
+   ps.gpr[o.a] = std::rotl(ps.gpr[o.s], o.sh) & o.mask;
++  UpdateCR0(ps, ps.gpr[o.a]);
+   return kSlot + sizeof(o);
+ }
+ 
+@@ -329,24 +382,28 @@ inline void IntCompare(PowerPCState& ps, u32 crf, T a, T b)
+     cr_field |= PowerPC::CR_SO;
+   ps.cr.SetField(crf, cr_field);
+ }
++template <int C = -1, int A = -1>
+ s32 Cmpi(PowerPCState& ps, const RegImm& o)
+ {
+-  IntCompare<s32>(ps, o.crf, s32(ps.gpr[o.a]), s32(o.imm));
++  IntCompare<s32>(ps, Reg<C>(o.crf), s32(ps.gpr[Reg<A>(o.a)]), s32(o.imm));
+   return kSlot + sizeof(o);
+ }
++template <int C = -1, int A = -1>
+ s32 Cmpli(PowerPCState& ps, const RegImm& o)
+ {
+-  IntCompare<u32>(ps, o.crf, ps.gpr[o.a], o.imm);
++  IntCompare<u32>(ps, Reg<C>(o.crf), ps.gpr[Reg<A>(o.a)], o.imm);
+   return kSlot + sizeof(o);
+ }
++template <int C = -1, int A = -1, int B = -1>
+ s32 Cmp(PowerPCState& ps, const RegReg& o)
+ {
+-  IntCompare<s32>(ps, o.crf, s32(ps.gpr[o.a]), s32(ps.gpr[o.b]));
++  IntCompare<s32>(ps, Reg<C>(o.crf), s32(ps.gpr[Reg<A>(o.a)]), s32(ps.gpr[Reg<B>(o.b)]));
+   return kSlot + sizeof(o);
+ }
++template <int C = -1, int A = -1, int B = -1>
+ s32 Cmpl(PowerPCState& ps, const RegReg& o)
+ {
+-  IntCompare<u32>(ps, o.crf, ps.gpr[o.a], ps.gpr[o.b]);
++  IntCompare<u32>(ps, Reg<C>(o.crf), ps.gpr[Reg<A>(o.a)], ps.gpr[Reg<B>(o.b)]);
+   return kSlot + sizeof(o);
+ }
+ 
+@@ -356,31 +413,32 @@ struct MemOp
+   u8 r, a, pad0, pad1;
+   u32 imm;
+ };
++template <int A = -1>
+ inline u32 EA(const PowerPCState& ps, const MemOp& o)
+ {
+-  return (o.a ? ps.gpr[o.a] : 0) + o.imm;
++  return (Reg<A>(o.a) ? ps.gpr[Reg<A>(o.a)] : 0) + o.imm;
+ }
+ 
+-template <bool has_a>
++template <bool has_a, int A = -1>
+ inline u32 EAT(const PowerPCState& ps, const MemOp& o)
+ {
+   if constexpr (has_a)
+-    return ps.gpr[o.a] + o.imm;
++    return ps.gpr[Reg<A>(o.a)] + o.imm;
+   else
+     return o.imm;
+ }
+-template <typename T, bool has_a = true>
++template <typename T, bool has_a = true, bool kDR = false>
+ s32 LoadIntA(PowerPCState& ps, const MemOp& o)
+ {
+-  const u32 v = ReadMem<T>(*o.ctx, ps, EAT<has_a>(ps, o));
++  const u32 v = ReadMem<T, kDR>(*o.ctx, ps, EAT<has_a>(ps, o));
+   if (!(ps.Exceptions & EXCEPTION_DSI))
+     ps.gpr[o.r] = v;
+   return kSlot + sizeof(o);
+ }
+-template <typename T, bool has_a = true>
++template <typename T, bool has_a = true, bool kDR = false, int R = -1, int A = -1>
+ s32 StoreIntA(PowerPCState& ps, const MemOp& o)
+ {
+-  WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], EAT<has_a>(ps, o));
++  WriteMem<T, kDR>(*o.ctx, ps, ps.gpr[Reg<R>(o.r)], EAT<has_a, A>(ps, o));
+   return kSlot + sizeof(o);
+ }
+ #if NW_CI_FUSE_PAIRS
+@@ -394,10 +452,12 @@ s32 LoadInt2(PowerPCState& ps, const MemOp2& o)
+   LoadIntA<u32, true>(ps, o.y);
+   return kSlot + sizeof(o);
+ }
++
++template <bool kDR = false>
+ s32 StoreInt2(PowerPCState& ps, const MemOp2& o)
+ {
+-  StoreIntA<u32, true>(ps, o.x);
+-  StoreIntA<u32, true>(ps, o.y);
++  StoreIntA<u32, true, kDR>(ps, o.x);
++  StoreIntA<u32, true, kDR>(ps, o.y);
+   return kSlot + sizeof(o);
+ }
+ struct RegImm2
+@@ -419,6 +479,63 @@ s32 AddImm2(PowerPCState& ps, const RegImm2& o)
+ }
+ #endif
+ 
++#if NW_CI_MEM_DR
++using TCb = void (*)(PowerPCState&, const u8*);
++
++template <class O, s32 (*F)(PowerPCState&, const O&)>
++[[gnu::noinline]] void NWSlowTail(PowerPCState& ps, const u8* self)
++{
++  const s32 distance = F(ps, *reinterpret_cast<const O*>(self + kSlot));
++  const u8* next = self + distance;
++  [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++}
++
++template <typename T, int R = -1>
++[[gnu::always_inline]] inline bool LoadIntDRFast(PowerPCState& ps, const MemOp& o, u32 address)
++{
++  if ((address & PowerPC::HW_PAGE_MASK) > PowerPC::HW_PAGE_SIZE - sizeof(T))
++    return false;
++  const uintptr_t e = o.ctx->host_offset[address >> PowerPC::BAT_INDEX_SHIFT];
++  if (e == 0)
++    return false;
++  T v;
++  std::memcpy(&v, reinterpret_cast<const u8*>(e + address), sizeof(T));
++  if (!(ps.Exceptions & EXCEPTION_DSI))
++    ps.gpr[Reg<R>(o.r)] = Common::FromBigEndian(v);
++  return true;
++}
++
++template <typename T, bool has_a, int R = -1, int A = -1>
++void LoadIntDR(PowerPCState& ps, const u8* self)
++{
++  const MemOp& o = *reinterpret_cast<const MemOp*>(self + kSlot);
++  if (LoadIntDRFast<T, R>(ps, o, EAT<has_a, A>(ps, o))) [[likely]]
++  {
++    const u8* next = self + kSlot + sizeof(MemOp);
++    [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++  }
++  [[clang::musttail]] return NWSlowTail<MemOp, &LoadIntA<T, has_a, false>>(ps, self);
++}
++
++#if NW_CI_FUSE_PAIRS
++s32 LoadInt2Second(PowerPCState& ps, const MemOp2& o)
++{
++  LoadIntA<u32, true>(ps, o.y);
++  return kSlot + sizeof(o);
++}
++void LoadInt2DR(PowerPCState& ps, const u8* self)
++{
++  const MemOp2& o = *reinterpret_cast<const MemOp2*>(self + kSlot);
++  if (!LoadIntDRFast<u32>(ps, o.x, ps.gpr[o.x.a] + o.x.imm)) [[unlikely]]
++    [[clang::musttail]] return NWSlowTail<MemOp2, &LoadInt2>(ps, self);
++  if (!LoadIntDRFast<u32>(ps, o.y, ps.gpr[o.y.a] + o.y.imm)) [[unlikely]]
++    [[clang::musttail]] return NWSlowTail<MemOp2, &LoadInt2Second>(ps, self);
++  const u8* next = self + kSlot + sizeof(MemOp2);
++  [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++}
++#endif
++#endif
++
+ template <typename T>
+ s32 LoadInt(PowerPCState& ps, const MemOp& o)
+ {
+@@ -433,60 +550,65 @@ s32 StoreInt(PowerPCState& ps, const MemOp& o)
+   WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], EA(ps, o));
+   return kSlot + sizeof(o);
+ }
++template <bool kDR = false>
+ s32 Stwu(PowerPCState& ps, const MemOp& o)
+ {
+   const u32 address = ps.gpr[o.a] + o.imm;
+-  WriteMem<u32>(*o.ctx, ps, ps.gpr[o.r], address);
++  WriteMem<u32, kDR>(*o.ctx, ps, ps.gpr[o.r], address);
+   if (!(ps.Exceptions & EXCEPTION_DSI))
+     ps.gpr[o.a] = address;
+   return kSlot + sizeof(o);
+ }
++template <bool kDR = false, int R = -1, int A = -1>
+ s32 Lfs(PowerPCState& ps, const MemOp& o)
+ {
+-  const u32 address = EA(ps, o);
++  const u32 address = EA<A>(ps, o);
+   if ((address & 0b11) != 0)
+   {
+     GenerateAlignmentException(ps, address);
+     return kSlot + sizeof(o);
+   }
+-  const u32 temp = ReadMem<u32>(*o.ctx, ps, address);
++  const u32 temp = ReadMem<u32, kDR>(*o.ctx, ps, address);
+   if (!(ps.Exceptions & EXCEPTION_DSI))
+-    ps.ps[o.r].Fill(ConvertToDouble(temp));
++    ps.ps[Reg<R>(o.r)].Fill(ConvertToDouble(temp));
+   return kSlot + sizeof(o);
+ }
++template <bool kDR = false, int R = -1, int A = -1>
+ s32 Lfd(PowerPCState& ps, const MemOp& o)
+ {
+-  const u32 address = EA(ps, o);
++  const u32 address = EA<A>(ps, o);
+   if ((address & 0b11) != 0)
+   {
+     GenerateAlignmentException(ps, address);
+     return kSlot + sizeof(o);
+   }
+-  const u64 temp = ReadMem<u64>(*o.ctx, ps, address);
++  const u64 temp = ReadMem<u64, kDR>(*o.ctx, ps, address);
+   if (!(ps.Exceptions & EXCEPTION_DSI))
+-    ps.ps[o.r].SetPS0(temp);
++    ps.ps[Reg<R>(o.r)].SetPS0(temp);
+   return kSlot + sizeof(o);
+ }
++template <bool kDR = false, int R = -1, int A = -1>
+ s32 Stfs(PowerPCState& ps, const MemOp& o)
+ {
+-  const u32 address = EA(ps, o);
++  const u32 address = EA<A>(ps, o);
+   if ((address & 0b11) != 0)
+   {
+     GenerateAlignmentException(ps, address);
+     return kSlot + sizeof(o);
+   }
+-  WriteMem<u32>(*o.ctx, ps, ConvertToSingle(ps.ps[o.r].PS0AsU64()), address);
++  WriteMem<u32, kDR>(*o.ctx, ps, ConvertToSingle(ps.ps[Reg<R>(o.r)].PS0AsU64()), address);
+   return kSlot + sizeof(o);
+ }
++template <bool kDR = false, int R = -1, int A = -1>
+ s32 Stfd(PowerPCState& ps, const MemOp& o)
+ {
+-  const u32 address = EA(ps, o);
++  const u32 address = EA<A>(ps, o);
+   if ((address & 0b11) != 0)
+   {
+     GenerateAlignmentException(ps, address);
+     return kSlot + sizeof(o);
+   }
+-  WriteMem<u64>(*o.ctx, ps, ps.ps[o.r].PS0AsU64(), address);
++  WriteMem<u64, kDR>(*o.ctx, ps, ps.ps[Reg<R>(o.r)].PS0AsU64(), address);
+   return kSlot + sizeof(o);
+ }
+ 
+@@ -519,11 +641,11 @@ inline u32 EAN(const PowerPCState& ps, const MemOpN& o)
+ template <int ea>
+ constexpr bool kUpdates = ea == kEAU || ea == kEAUX;
+ 
+-template <typename T, bool sign_extend, int ea>
++template <typename T, bool sign_extend, int ea, bool kDR = false>
+ s32 LoadIntN(PowerPCState& ps, const MemOpN& o)
+ {
+   const u32 address = EAN<ea>(ps, o);
+-  u32 temp = ReadMem<T>(*o.ctx, ps, address);
++  u32 temp = ReadMem<T, kDR>(*o.ctx, ps, address);
+   if constexpr (sign_extend)
+     temp = u32(s32(s16(temp)));
+   if (!(ps.Exceptions & EXCEPTION_DSI))
+@@ -534,11 +656,11 @@ s32 LoadIntN(PowerPCState& ps, const MemOpN& o)
+   }
+   return kSlot + sizeof(o);
+ }
+-template <typename T, int ea>
++template <typename T, int ea, bool kDR = false>
+ s32 StoreIntN(PowerPCState& ps, const MemOpN& o)
+ {
+   const u32 address = EAN<ea>(ps, o);
+-  WriteMem<T>(*o.ctx, ps, ps.gpr[o.r], address);
++  WriteMem<T, kDR>(*o.ctx, ps, ps.gpr[o.r], address);
+   if constexpr (kUpdates<ea>)
+   {
+     if (!(ps.Exceptions & EXCEPTION_DSI))
+@@ -546,7 +668,7 @@ s32 StoreIntN(PowerPCState& ps, const MemOpN& o)
+   }
+   return kSlot + sizeof(o);
+ }
+-template <bool dbl, int ea>
++template <bool dbl, int ea, bool kDR = false>
+ s32 LoadFloatN(PowerPCState& ps, const MemOpN& o)
+ {
+   const u32 address = EAN<ea>(ps, o);
+@@ -557,7 +679,7 @@ s32 LoadFloatN(PowerPCState& ps, const MemOpN& o)
+   }
+   if constexpr (dbl)
+   {
+-    const u64 temp = ReadMem<u64>(*o.ctx, ps, address);
++    const u64 temp = ReadMem<u64, kDR>(*o.ctx, ps, address);
+     if (!(ps.Exceptions & EXCEPTION_DSI))
+     {
+       ps.ps[o.r].SetPS0(temp);
+@@ -567,7 +689,7 @@ s32 LoadFloatN(PowerPCState& ps, const MemOpN& o)
+   }
+   else
+   {
+-    const u32 temp = ReadMem<u32>(*o.ctx, ps, address);
++    const u32 temp = ReadMem<u32, kDR>(*o.ctx, ps, address);
+     if (!(ps.Exceptions & EXCEPTION_DSI))
+     {
+       ps.ps[o.r].Fill(ConvertToDouble(temp));
+@@ -577,7 +699,7 @@ s32 LoadFloatN(PowerPCState& ps, const MemOpN& o)
+   }
+   return kSlot + sizeof(o);
+ }
+-template <bool dbl, int ea>
++template <bool dbl, int ea, bool kDR = false>
+ s32 StoreFloatN(PowerPCState& ps, const MemOpN& o)
+ {
+   const u32 address = EAN<ea>(ps, o);
+@@ -587,9 +709,9 @@ s32 StoreFloatN(PowerPCState& ps, const MemOpN& o)
+     return kSlot + sizeof(o);
+   }
+   if constexpr (dbl)
+-    WriteMem<u64>(*o.ctx, ps, ps.ps[o.r].PS0AsU64(), address);
++    WriteMem<u64, kDR>(*o.ctx, ps, ps.ps[o.r].PS0AsU64(), address);
+   else
+-    WriteMem<u32>(*o.ctx, ps, ConvertToSingle(ps.ps[o.r].PS0AsU64()), address);
++    WriteMem<u32, kDR>(*o.ctx, ps, ConvertToSingle(ps.ps[o.r].PS0AsU64()), address);
+   if constexpr (kUpdates<ea>)
+   {
+     if (!(ps.Exceptions & EXCEPTION_DSI))
+@@ -774,6 +896,25 @@ s32 Bclr(PowerPCState& ps, const BranchOp& o)
+   return kSlot + sizeof(o);
+ }
+ 
++s32 Bcctr(PowerPCState& ps, const BranchOp& o)
++{
++  ps.pc = o.current_pc;
++  ps.npc = o.current_pc + 4;
++  if (o.branch_watch->GetRecordingActive()) [[unlikely]]
++  {
++    o.generic(*o.interpreter, o.inst);
++    return kSlot + sizeof(o);
++  }
++  const u32 condition = ((o.bo >> 4) | (ps.cr.GetBit(o.bi) == ((o.bo >> 3) & 1))) & 1;
++  if (condition != 0)
++  {
++    ps.npc = CTR(ps) & (~3);
++    if (o.lk)
++      LR(ps) = ps.pc + 4;
++  }
++  return kSlot + sizeof(o);
++}
++
+ struct CmpBcOp
+ {
+   BranchOp br;
+@@ -796,19 +937,20 @@ s32 CmpBc(PowerPCState& ps, const CmpBcOp& o)
+ }
+ 
+ #if NW_CI_PSQ
+-struct NWPsqMem
++template <bool kDR>
++struct NWPsqMemT
+ {
+   const NWMemCtx& c;
+   const PowerPCState& ps;
+   template <typename T>
+   T Read(u32 address)
+   {
+-    return ReadMem<T>(c, ps, address);
++    return ReadMem<T, kDR>(c, ps, address);
+   }
+   template <typename T>
+   void Write(u64 value, u32 address)
+   {
+-    WriteMem<T>(c, ps, value, address);
++    WriteMem<T, kDR>(c, ps, value, address);
+   }
+ };
+ struct PsqOp
+@@ -818,7 +960,138 @@ struct PsqOp
+   s32 simm;
+   u32 pad3;
+ };
++using NWPsqMem = NWPsqMemT<false>;
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc"
++#if NW_CI_MEM_DR
++namespace dr
++{
++using NWPsqMem = NWPsqMemT<true>;
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWPsq.inc"
++}
++
++template <typename T>
++[[gnu::always_inline]] inline const u8* PsqHost(const PsqOp& o, u32 address)
++{
++  if ((address & PowerPC::HW_PAGE_MASK) > PowerPC::HW_PAGE_SIZE - sizeof(T))
++    return nullptr;
++  const uintptr_t e = o.ctx->host_offset[address >> PowerPC::BAT_INDEX_SHIFT];
++  if (e == 0)
++    return nullptr;
++  return reinterpret_cast<const u8*>(e + address);
++}
++template <typename T>
++[[gnu::always_inline]] inline T PsqLoad(const u8* host)
++{
++  T v;
++  std::memcpy(&v, host, sizeof(T));
++  return Common::FromBigEndian(v);
++}
++template <typename T>
++[[gnu::always_inline]] inline bool PsqDequantizeFast(const PsqOp& o, u32 addr, u32 ld_scale,
++                                                    double* out0, double* out1)
++{
++  using U = std::make_unsigned_t<T>;
++  float ps0, ps1;
++  if (o.w != 0)
++  {
++    const u8* host = PsqHost<U>(o, addr);
++    if (host == nullptr)
++      return false;
++    const U value = PsqLoad<U>(host);
++    ps0 = float(T(value)) * dr::m_dequantizeTable[ld_scale];
++    ps1 = 1.0f;
++  }
++  else
++  {
++    using Pair = std::conditional_t<sizeof(U) == 1, u16, u32>;
++    const u8* host = PsqHost<Pair>(o, addr);
++    if (host == nullptr)
++      return false;
++    const Pair val = PsqLoad<Pair>(host);
++    const U first = U(val >> (8 * sizeof(U)));
++    const U second = U(val);
++    ps0 = float(T(first)) * dr::m_dequantizeTable[ld_scale];
++    ps1 = float(T(second)) * dr::m_dequantizeTable[ld_scale];
++  }
++  *out0 = static_cast<double>(ps0);
++  *out1 = static_cast<double>(ps1);
++  return true;
++}
++
++template <bool update>
++void PsqLoadDR(PowerPCState& ps, const u8* self)
++{
++  const PsqOp& o = *reinterpret_cast<const PsqOp*>(self + kSlot);
++  if (HID2(ps).LSQE != 0) [[likely]]
++  {
++    const u32 EA = update ? ps.gpr[o.ra] + u32(o.simm) :
++                            (o.ra ? (ps.gpr[o.ra] + u32(o.simm)) : u32(o.simm));
++    const UGQR gqr(ps.spr[SPR_GQR0 + o.i]);
++    const u32 ld_scale = gqr.ld_scale;
++    double ps0 = 0.0, ps1 = 0.0;
++    bool done = false;
++    switch (gqr.ld_type)
++    {
++    case QUANTIZE_FLOAT:
++      if (o.w != 0)
++      {
++        if (const u8* host = PsqHost<u32>(o, EA))
++        {
++          ps0 = std::bit_cast<double>(ConvertToDouble(PsqLoad<u32>(host)));
++          ps1 = 1.0;
++          done = true;
++        }
++      }
++      else if (const u8* host = PsqHost<u64>(o, EA))
++      {
++        const u64 val = PsqLoad<u64>(host);
++        ps0 = std::bit_cast<double>(ConvertToDouble(u32(val >> 32)));
++        ps1 = std::bit_cast<double>(ConvertToDouble(u32(val)));
++        done = true;
++      }
++      break;
++    case QUANTIZE_U8:
++      done = PsqDequantizeFast<u8>(o, EA, ld_scale, &ps0, &ps1);
++      break;
++    case QUANTIZE_U16:
++      done = PsqDequantizeFast<u16>(o, EA, ld_scale, &ps0, &ps1);
++      break;
++    case QUANTIZE_S8:
++      done = PsqDequantizeFast<s8>(o, EA, ld_scale, &ps0, &ps1);
++      break;
++    case QUANTIZE_S16:
++      done = PsqDequantizeFast<s16>(o, EA, ld_scale, &ps0, &ps1);
++      break;
++    default:
++      break;
++    }
++    if (done) [[likely]]
++    {
++      if ((ps.Exceptions & EXCEPTION_DSI) == 0)
++      {
++        ps.ps[o.rd].SetBoth(ps0, ps1);
++        if constexpr (update)
++          ps.gpr[o.ra] = EA;
++      }
++      const u8* next = self + kSlot + sizeof(PsqOp);
++      [[clang::musttail]] return (*reinterpret_cast<const TCb*>(next))(ps, next);
++    }
++  }
++  if constexpr (update)
++    [[clang::musttail]] return NWSlowTail<PsqOp, &dr::NWPsq_psq_lu>(ps, self);
++  else
++    [[clang::musttail]] return NWSlowTail<PsqOp, &dr::NWPsq_psq_l>(ps, self);
++}
++
++TCb NWPsqFastDR(s32 (*generic)(PowerPCState&, const PsqOp&))
++{
++  if (generic == &NWPsq_psq_l)
++    return &PsqLoadDR<false>;
++  if (generic == &NWPsq_psq_lu)
++    return &PsqLoadDR<true>;
++  return nullptr;
++}
++#endif
+ #endif
+ 
+ struct DirectOps
+@@ -839,6 +1112,273 @@ s32 Direct(PowerPCState& ps, const DirectOps& o)
+   return kSlot + sizeof(o);
+ }
+ 
++enum : u32
++{
++  kRsLi = 1,
++  kRsAddi,
++  kRsOri,
++  kRsOr,
++  kRsAdd,
++  kRsRlwinm,
++  kRsCmpi,
++  kRsCmpli,
++  kRsCmp,
++  kRsCmpl,
++  kRsLwz,
++  kRsLbz,
++  kRsLhz,
++  kRsStw,
++  kRsStb,
++  kRsSth,
++  kRsLfs,
++  kRsLfd,
++  kRsStfs,
++  kRsStfd,
++};
++constexpr u32 RsKey(u32 kind, u32 r1, u32 r2, u32 r3)
++{
++  return (kind << 24) | (r1 << 16) | (r2 << 8) | r3;
++}
++constexpr u64 CmpExitKey(u32 kind, u32 crf, u32 a, u32 b, u32 pos, u32 expected)
++{
++  return (u64{kind} << 40) | (u64{crf} << 32) | (a << 24) | (b << 16) | (pos << 8) | expected;
++}
++
++enum : u8
++{
++  kFastB = 1,
++  kFastBcCond0 = 2,
++  kFastBc = 6,
++  kFastBclrAlways = 7,
++  kFastBclr = 8,
++  kFastBcctr = 9,
++};
++
++#if NW_CI_FAST_EXIT && NW_CI_THREADED && NW_CI_BLOCKLINK
++using TCb = void (*)(PowerPCState&, const u8*);
++struct FastBr
++{
++  u32 target;
++  u32 fallthrough;
++  u16 cr_offset;
++  u8 bo, bi;
++  u32 pad;
++};
++struct FastEnd
++{
++  u32 downcount;
++  u32 flags;
++  u32 num_load_stores;
++  u32 num_fp_inst;
++};
++struct FastLinked
++{
++  FastBr br;
++  FastEnd end;
++  const u8* dest[2];
++};
++struct FastDispatch
++{
++  FastBr br;
++  FastEnd end;
++  const JitBaseBlockCache* cache;
++};
++
++[[gnu::noinline]] void FastExitSlow(PowerPCState& ps, const u8* end_ptr)
++{
++  const FastEnd& e = *reinterpret_cast<const FastEnd*>(end_ptr);
++  if ((static_cast<u32>(ps.feature_flags) & FEATURE_FLAG_PERFMON) != 0) [[unlikely]]
++    PowerPC::UpdatePerformanceMonitor(e.downcount, e.num_load_stores, e.num_fp_inst, ps);
++}
++
++template <int kind, bool expected>
++[[gnu::always_inline]] inline bool FastTaken(PowerPCState& ps, const FastBr& b)
++{
++  if constexpr (kind == kFastB)
++  {
++    return true;
++  }
++  else if constexpr (kind >= kFastBcCond0 && kind < kFastBcCond0 + 4)
++  {
++    constexpr int pos = kind - kFastBcCond0;
++    u64 v;
++    std::memcpy(&v, reinterpret_cast<const u8*>(&ps) + b.cr_offset, sizeof(v));
++    bool bit;
++    if constexpr (pos == 0)
++      bit = ((v >> PowerPC::CR_EMU_LT_BIT) & 1) != 0;
++    else if constexpr (pos == 1)
++      bit = static_cast<s64>(v) > 0;
++    else if constexpr (pos == 2)
++      bit = (v & 0xFFFFFFFF) == 0;
++    else
++      bit = ((v >> PowerPC::CR_EMU_SO_BIT) & 1) != 0;
++    return bit == expected;
++  }
++  else
++  {
++    const u32 bo = b.bo;
++    if ((bo & BO_DONT_DECREMENT_FLAG) == 0)
++      CTR(ps)--;
++    const bool true_false = ((bo >> 3) & 1) != 0;
++    const bool only_counter_check = ((bo >> 4) & 1) != 0;
++    const bool only_condition_check = ((bo >> 2) & 1) != 0;
++    const u32 ctr_check = ((CTR(ps) != 0) ^ (bo >> 1)) & 1;
++    const bool counter = only_condition_check || ctr_check != 0;
++    const bool condition = only_counter_check || (ps.cr.GetBit(b.bi) == u32(true_false));
++    return counter && condition;
++  }
++}
++
++#define NW_FAST_EXIT_TAIL(npc_value, dest_value)                                                   \
++  {                                                                                                \
++    const u32 next_pc = (npc_value);                                                               \
++    ps.pc = next_pc;                                                                               \
++    ps.npc = next_pc;                                                                              \
++    const s32 downcount = ps.downcount - static_cast<s32>(o.end.downcount);                        \
++    ps.downcount = downcount;                                                                      \
++    if (downcount > 0 && static_cast<u32>(ps.feature_flags) == flags) [[likely]]                   \
++    {                                                                                              \
++      if (const u8* dest = (dest_value)) [[likely]]                                                \
++        [[clang::musttail]] return (*reinterpret_cast<const TCb*>(dest))(ps, dest);                \
++    }                                                                                              \
++    [[clang::musttail]] return FastExitSlow(ps, reinterpret_cast<const u8*>(&o.end));              \
++  }
++
++constexpr u32 kFlagsFromOperands = ~0u;
++constexpr u32 kFlagsDRIR = FEATURE_FLAG_MSR_DR | FEATURE_FLAG_MSR_IR;
++
++template <int kind, bool lk, bool expected, u32 kFlags>
++void FastExitLinked(PowerPCState& ps, const u8* self)
++{
++  const auto& o = *reinterpret_cast<const FastLinked*>(self + kSlot);
++  const u32 flags = kFlags == kFlagsFromOperands ? o.end.flags : kFlags;
++  if (FastTaken<kind, expected>(ps, o.br))
++  {
++    if constexpr (lk)
++      LR(ps) = o.br.fallthrough;
++    NW_FAST_EXIT_TAIL(o.br.target, o.dest[0])
++  }
++  NW_FAST_EXIT_TAIL(o.br.fallthrough, o.dest[1])
++}
++
++template <bool always, bool lk, u32 kFlags>
++void FastExitBclr(PowerPCState& ps, const u8* self)
++{
++  const auto& o = *reinterpret_cast<const FastDispatch*>(self + kSlot);
++  const u32 flags = kFlags == kFlagsFromOperands ? o.end.flags : kFlags;
++  bool taken = true;
++  if constexpr (!always)
++  {
++    const u32 bo = o.br.bo;
++    if ((bo & BO_DONT_DECREMENT_FLAG) == 0)
++      CTR(ps)--;
++    const u32 counter = ((bo >> 2) | ((CTR(ps) != 0) ^ (bo >> 1))) & 1;
++    const u32 condition = ((bo >> 4) | (ps.cr.GetBit(o.br.bi) == ((bo >> 3) & 1))) & 1;
++    taken = (counter & condition) != 0;
++  }
++  if (taken)
++  {
++    const u32 target = LR(ps) & (~3);
++    if constexpr (lk)
++      LR(ps) = o.br.fallthrough;
++    NW_FAST_EXIT_TAIL(target, o.cache->LookupFastEntry(target, flags))
++  }
++  NW_FAST_EXIT_TAIL(o.br.fallthrough, o.cache->LookupFastEntry(o.br.fallthrough, flags))
++}
++template <bool lk, u32 kFlags>
++void FastExitBcctr(PowerPCState& ps, const u8* self)
++{
++  const auto& o = *reinterpret_cast<const FastDispatch*>(self + kSlot);
++  const u32 flags = kFlags == kFlagsFromOperands ? o.end.flags : kFlags;
++  const u32 bo = o.br.bo;
++  const u32 condition = ((bo >> 4) | (ps.cr.GetBit(o.br.bi) == ((bo >> 3) & 1))) & 1;
++  if (condition != 0)
++  {
++    const u32 target = CTR(ps) & (~3);
++    if constexpr (lk)
++      LR(ps) = o.br.fallthrough;
++    NW_FAST_EXIT_TAIL(target, o.cache->LookupFastEntry(target, flags))
++  }
++  NW_FAST_EXIT_TAIL(o.br.fallthrough, o.cache->LookupFastEntry(o.br.fallthrough, flags))
++}
++
++template <int kind, bool lk, bool expected>
++constexpr TCb FastLinkedPick(bool drir)
++{
++  return drir ? &FastExitLinked<kind, lk, expected, kFlagsDRIR> :
++                &FastExitLinked<kind, lk, expected, kFlagsFromOperands>;
++}
++template <int kind>
++TCb FastLinkedFor(bool lk, bool expected, bool drir)
++{
++  if (lk)
++    return expected ? FastLinkedPick<kind, true, true>(drir) : FastLinkedPick<kind, true, false>(drir);
++  return expected ? FastLinkedPick<kind, false, true>(drir) : FastLinkedPick<kind, false, false>(drir);
++}
++struct CmpExitOps
++{
++  u8 crf, a, b, pad;
++  u32 imm;
++  FastLinked x;
++};
++template <int kCmp, int C, int A, int B, int kPos, bool kExpected>
++void CmpExit(PowerPCState& ps, const u8* self)
++{
++  const auto& op = *reinterpret_cast<const CmpExitOps*>(self + kSlot);
++  const u32 crf = Reg<C>(op.crf);
++  if constexpr (kCmp == 0)
++    IntCompare<s32>(ps, crf, s32(ps.gpr[Reg<A>(op.a)]), s32(ps.gpr[Reg<B>(op.b)]));
++  else if constexpr (kCmp == 1)
++    IntCompare<u32>(ps, crf, ps.gpr[Reg<A>(op.a)], ps.gpr[Reg<B>(op.b)]);
++  else if constexpr (kCmp == 2)
++    IntCompare<s32>(ps, crf, s32(ps.gpr[Reg<A>(op.a)]), s32(op.imm));
++  else
++    IntCompare<u32>(ps, crf, ps.gpr[Reg<A>(op.a)], op.imm);
++  const FastLinked& o = op.x;
++  constexpr u32 flags = kFlagsDRIR;
++  const u64 v = ps.cr.fields[crf];
++  bool bit;
++  if constexpr (kPos == 0)
++    bit = ((v >> PowerPC::CR_EMU_LT_BIT) & 1) != 0;
++  else if constexpr (kPos == 1)
++    bit = static_cast<s64>(v) > 0;
++  else if constexpr (kPos == 2)
++    bit = (v & 0xFFFFFFFF) == 0;
++  else
++    bit = ((v >> PowerPC::CR_EMU_SO_BIT) & 1) != 0;
++  if (bit == kExpected)
++    NW_FAST_EXIT_TAIL(o.br.target, o.dest[0])
++  NW_FAST_EXIT_TAIL(o.br.fallthrough, o.dest[1])
++}
++
++#undef NW_FAST_EXIT_TAIL
++
++template <int kCmp, int kPos, bool kExpected>
++constexpr TCb CmpExitGeneric()
++{
++  return &CmpExit<kCmp, -1, -1, -1, kPos, kExpected>;
++}
++template <int kCmp>
++TCb CmpExitGenericFor(int pos, bool expected)
++{
++  switch (pos)
++  {
++  case 0: return expected ? CmpExitGeneric<kCmp, 0, true>() : CmpExitGeneric<kCmp, 0, false>();
++  case 1: return expected ? CmpExitGeneric<kCmp, 1, true>() : CmpExitGeneric<kCmp, 1, false>();
++  case 2: return expected ? CmpExitGeneric<kCmp, 2, true>() : CmpExitGeneric<kCmp, 2, false>();
++  default: return expected ? CmpExitGeneric<kCmp, 3, true>() : CmpExitGeneric<kCmp, 3, false>();
++  }
++}
++
++template <bool always>
++TCb FastBclrFor(bool lk, bool drir)
++{
++  if (lk)
++    return drir ? &FastExitBclr<always, true, kFlagsDRIR> : &FastExitBclr<always, true, kFlagsFromOperands>;
++  return drir ? &FastExitBclr<always, false, kFlagsDRIR> : &FastExitBclr<always, false, kFlagsFromOperands>;
++}
++#endif
++
+ }
+ 
+ #if NW_CI_THREADED && NW_CI_BLOCKLINK
+@@ -867,7 +1407,7 @@ void CachedInterpreter::NWBranchEndDispatch(PowerPC::PowerPCState& ppc_state, co
+ #endif
+ 
+ template <auto F>
+-void CachedInterpreter::NWWriteBranch(const OperandsOf<F>& operands)
++void CachedInterpreter::NWWriteBranch(const OperandsOf<F>& operands, const NWFastBranch& fast)
+ {
+ #if NW_CI_THREADED && NW_CI_BLOCKLINK
+   static const bool enabled = [] {
+@@ -880,13 +1420,148 @@ void CachedInterpreter::NWWriteBranch(const OperandsOf<F>& operands)
+   if (enabled && !HasWriteFailed())
+   {
+     m_nw_branch_end = {start, GetWritableCodePtr(), sizeof(operands), &NWBranchEndLinked<F>,
+-                       &NWBranchEndDispatch<F>};
++                       &NWBranchEndDispatch<F>, fast};
+   }
+ #else
+   WriteT<F>(operands);
+ #endif
+ }
+ 
++bool CachedInterpreter::NWWriteFastExit(int num_exits, u32 exit0, u32 exit1)
++{
++#if NW_CI_FAST_EXIT && NW_CI_THREADED && NW_CI_BLOCKLINK
++  static const bool enabled = [] {
++    const char* e = getenv("NW_FASTEXIT");
++    return !(e && e[0] == '0');
++  }();
++  const NWFastBranch f = m_nw_branch_end.fast;
++  if (!enabled || f.kind == 0 || !NWCanFuseBranchEnd() || IsProfilingEnabled() ||
++      IsDebuggingEnabled())
++  {
++    return false;
++  }
++  const u32 flags = static_cast<u32>(js.curBlock->feature_flags);
++  const bool dispatch = f.kind == kFastBclrAlways || f.kind == kFastBclr || f.kind == kFastBcctr;
++  if ((flags & FEATURE_FLAG_PERFMON) != 0 || dispatch != (num_exits == 0))
++    return false;
++
++  const u16 cr_offset = static_cast<u16>(reinterpret_cast<const u8*>(&m_ppc_state.cr.fields[f.field]) -
++                                         reinterpret_cast<const u8*>(&m_ppc_state));
++  const FastBr br{f.target, f.current_pc + 4, cr_offset, f.bo, f.bi, 0};
++  const FastEnd end{js.downcountAmount, flags, js.numLoadStoreInst, js.numFloatingPointInst};
++  const bool drir = flags == kFlagsDRIR;
++  const bool lk = f.lk != 0;
++  u8* const start = m_nw_branch_end.start;
++  RewindTo(start);
++  m_nw_branch_end = {};
++  m_nw_fpu_check = {};
++  if (dispatch)
++  {
++    const FastDispatch o{br, end, &m_block_cache};
++    TCallback callback;
++    if (f.kind == kFastBcctr)
++    {
++      callback = lk ? (drir ? &FastExitBcctr<true, kFlagsDRIR> : &FastExitBcctr<true, kFlagsFromOperands>) :
++                      (drir ? &FastExitBcctr<false, kFlagsDRIR> : &FastExitBcctr<false, kFlagsFromOperands>);
++    }
++    else
++    {
++      callback = f.kind == kFastBclrAlways ? FastBclrFor<true>(lk, drir) : FastBclrFor<false>(lk, drir);
++    }
++    WriteRawT(callback, o);
++    return true;
++  }
++  const bool expected = f.bit != 0;
++#if NW_CI_FUSE_CMPEXIT
++  static const bool cmp_exit = [] {
++    const char* e = getenv("NW_CMPEXIT");
++    return !(e && e[0] == '0');
++  }();
++  const auto& c = m_nw_last_cmp;
++  if (cmp_exit && drir && !lk && f.kind >= kFastBcCond0 && f.kind < kFastBcCond0 + 4 &&
++      c.start != nullptr && c.end == start && c.address + 4 == f.current_pc && c.crf == f.field)
++  {
++    static const std::unordered_map<u64, TCallback> s_cmp_exit = [] {
++      std::unordered_map<u64, TCallback> m;
++#define NW_SI_E(k, c, a, b, pos, x) m[CmpExitKey(k, c, a, b, pos, x)] = &CmpExit<k, c, a, b, pos, x != 0>;
++      NW_SI_CMPEXIT(NW_SI_E)
++#undef NW_SI_E
++      return m;
++    }();
++    const int pos = f.kind - kFastBcCond0;
++    TCallback fused = nullptr;
++    if (const auto it = s_cmp_exit.find(CmpExitKey(c.kind, c.crf, c.a, c.b, pos, expected));
++        it != s_cmp_exit.end())
++    {
++      fused = it->second;
++    }
++    else
++    {
++      switch (c.kind)
++      {
++      case 0: fused = CmpExitGenericFor<0>(pos, expected); break;
++      case 1: fused = CmpExitGenericFor<1>(pos, expected); break;
++      case 2: fused = CmpExitGenericFor<2>(pos, expected); break;
++      default: fused = CmpExitGenericFor<3>(pos, expected); break;
++      }
++    }
++    u8* const cmp_start = c.start;
++    const CmpExitOps o{c.crf, c.a, c.b, 0, c.imm, FastLinked{br, end, {nullptr, nullptr}}};
++    m_nw_last_cmp = {};
++    RewindTo(cmp_start);
++    WriteRawT(fused, o);
++    if (!HasWriteFailed())
++    {
++      for (int i = 0; i < num_exits; i++)
++      {
++        JitBlock::LinkData ld{};
++        ld.exitPtrs = cmp_start + sizeof(AnyCallback) + offsetof(CmpExitOps, x) +
++                      offsetof(FastLinked, dest) + i * sizeof(const u8*);
++#ifdef _M_ARM_64
++        ld.exitFarcode = nullptr;
++#endif
++        ld.exitAddress = i == 0 ? exit0 : exit1;
++        ld.linkStatus = false;
++        ld.call = false;
++        js.curBlock->linkData.push_back(ld);
++      }
++    }
++    return true;
++  }
++#endif
++  TCallback callback;
++  switch (f.kind)
++  {
++  case kFastB: callback = FastLinkedFor<kFastB>(lk, true, drir); break;
++  case kFastBcCond0: callback = FastLinkedFor<kFastBcCond0>(lk, expected, drir); break;
++  case kFastBcCond0 + 1: callback = FastLinkedFor<kFastBcCond0 + 1>(lk, expected, drir); break;
++  case kFastBcCond0 + 2: callback = FastLinkedFor<kFastBcCond0 + 2>(lk, expected, drir); break;
++  case kFastBcCond0 + 3: callback = FastLinkedFor<kFastBcCond0 + 3>(lk, expected, drir); break;
++  default: callback = FastLinkedFor<kFastBc>(lk, true, drir); break;
++  }
++  const FastLinked o{br, end, {nullptr, nullptr}};
++  WriteRawT(callback, o);
++  if (!HasWriteFailed())
++  {
++    for (int i = 0; i < num_exits; i++)
++    {
++      JitBlock::LinkData ld{};
++      ld.exitPtrs = start + sizeof(AnyCallback) + offsetof(FastLinked, dest) + i * sizeof(const u8*);
++#ifdef _M_ARM_64
++      ld.exitFarcode = nullptr;
++#endif
++      ld.exitAddress = i == 0 ? exit0 : exit1;
++      ld.linkStatus = false;
++      ld.call = false;
++      js.curBlock->linkData.push_back(ld);
++    }
++  }
++  return true;
++#else
++  return false;
++#endif
++}
++
+ bool CachedInterpreter::NWWriteSpecialized(const PPCAnalyst::CodeOp& op)
+ {
+ #if NW_CI_FP
+@@ -936,6 +1611,7 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+ #if NW_CI_HOST_DBAT
+   m_system.GetMMU().RefreshHostDBATTable();
+   s_ctx.host_dbat = m_system.GetMMU().GetHostDBATTable();
++  s_ctx.host_offset = m_system.GetMMU().GetHostDBATOffsetTable();
+ #endif
+   s_ctx.gpfifo = &m_system.GetGPFifo();
+ #if NW_CI_CTX_CACHE
+@@ -968,6 +1644,148 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     const char* e = getenv("NW_MEM2");
+     return !(e && e[0] == '0');
+   }();
++#if NW_CI_MEM_DR && NW_CI_HOST_DBAT
++  static const bool mem_dr = [] {
++    const char* e = getenv("NW_MEMDR");
++    return !(e && e[0] == '0');
++  }();
++  const bool kdr = mem_dr && (static_cast<u32>(js.curBlock->feature_flags) & FEATURE_FLAG_MSR_DR) != 0 &&
++                   !m_accurate_cpu_cache_enabled && !m_ppc_state.m_enable_dcache;
++#else
++  constexpr bool kdr = false;
++#endif
++#define NW_WRITE_MEM(ops, ...)                                                                     \
++  do                                                                                               \
++  {                                                                                                \
++    if (kdr)                                                                                       \
++      WriteT<CallbackCast(__VA_ARGS__, true>)>(ops);                                               \
++    else                                                                                           \
++      WriteT<CallbackCast(__VA_ARGS__, false>)>(ops);                                              \
++  } while (0)
++#define NW_WRITE_MEM1(ops, F)                                                                      \
++  do                                                                                               \
++  {                                                                                                \
++    if (kdr)                                                                                       \
++      WriteT<CallbackCast(F<true>)>(ops);                                                          \
++    else                                                                                           \
++      WriteT<CallbackCast(F<false>)>(ops);                                                         \
++  } while (0)
++#if NW_CI_REG_SPEC
++  static const std::unordered_map<u32, TCallback> s_rs = [] {
++    std::unordered_map<u32, TCallback> m;
++#define NW_TA(...) std::bit_cast<TCallback>(&ThreadedAdapter<CallbackCast(__VA_ARGS__)>)
++#define NW_RS_E1(kind, F, r) m[RsKey(kind, r, 0, 0)] = NW_TA(F<r>);
++#define NW_RS_E2(kind, F, r1, r2) m[RsKey(kind, r1, r2, 0)] = NW_TA(F<r1, r2>);
++#define NW_RS_E3(kind, F, r1, r2, r3) m[RsKey(kind, r1, r2, r3)] = NW_TA(F<r1, r2, r3>);
++#define NW_RS_LI_E(d) NW_RS_E1(kRsLi, Li, d)
++#define NW_RS_ADDI_E(d, a) NW_RS_E2(kRsAddi, AddImm, d, a)
++#define NW_RS_ORI_E(d, a) NW_RS_E2(kRsOri, OrImm, d, a)
++#define NW_RS_OR_E(d, a, b) NW_RS_E3(kRsOr, Or, d, a, b)
++#define NW_RS_ADD_E(d, a, b) NW_RS_E3(kRsAdd, Add, d, a, b)
++#define NW_RS_RLWINM_E(a, s) NW_RS_E2(kRsRlwinm, Rlwinm, a, s)
++#define NW_RS_CMPI_E(c, a) NW_RS_E2(kRsCmpi, Cmpi, c, a)
++#define NW_RS_CMPLI_E(c, a) NW_RS_E2(kRsCmpli, Cmpli, c, a)
++#define NW_RS_CMP_E(c, a, b) NW_RS_E3(kRsCmp, Cmp, c, a, b)
++#define NW_RS_CMPL_E(c, a, b) NW_RS_E3(kRsCmpl, Cmpl, c, a, b)
++#define NW_RS_LOAD_E(kind, T, r, a) m[RsKey(kind, r, a, 0)] = &LoadIntDR<T, true, r, a>;
++#define NW_RS_LWZ_E(r, a) NW_RS_LOAD_E(kRsLwz, u32, r, a)
++#define NW_RS_LBZ_E(r, a) NW_RS_LOAD_E(kRsLbz, u8, r, a)
++#define NW_RS_LHZ_E(r, a) NW_RS_LOAD_E(kRsLhz, u16, r, a)
++#define NW_RS_STORE_E(kind, T, r, a) m[RsKey(kind, r, a, 0)] = NW_TA(StoreIntA<T, true, true, r, a>);
++#define NW_RS_STW_E(r, a) NW_RS_STORE_E(kRsStw, u32, r, a)
++#define NW_RS_STB_E(r, a) NW_RS_STORE_E(kRsStb, u8, r, a)
++#define NW_RS_STH_E(r, a) NW_RS_STORE_E(kRsSth, u16, r, a)
++#define NW_RS_FP_E(kind, F, r, a) m[RsKey(kind, r, a, 0)] = NW_TA(F<true, r, a>);
++#define NW_RS_LFS_E(r, a) NW_RS_FP_E(kRsLfs, Lfs, r, a)
++#define NW_RS_LFD_E(r, a) NW_RS_FP_E(kRsLfd, Lfd, r, a)
++#define NW_RS_STFS_E(r, a) NW_RS_FP_E(kRsStfs, Stfs, r, a)
++#define NW_RS_STFD_E(r, a) NW_RS_FP_E(kRsStfd, Stfd, r, a)
++    NW_RS_LI(NW_RS_LI_E)
++    NW_RS_ADDI(NW_RS_ADDI_E)
++    NW_RS_ORI(NW_RS_ORI_E)
++    NW_RS_OR(NW_RS_OR_E)
++    NW_RS_ADD(NW_RS_ADD_E)
++    NW_RS_RLWINM(NW_RS_RLWINM_E)
++    NW_RS_CMPI(NW_RS_CMPI_E)
++    NW_RS_CMPLI(NW_RS_CMPLI_E)
++    NW_RS_CMP(NW_RS_CMP_E)
++    NW_RS_CMPL(NW_RS_CMPL_E)
++#if NW_CI_MEM_DR
++    NW_RS_LWZ(NW_RS_LWZ_E)
++    NW_RS_LBZ(NW_RS_LBZ_E)
++    NW_RS_LHZ(NW_RS_LHZ_E)
++    NW_RS_STW(NW_RS_STW_E)
++    NW_RS_STB(NW_RS_STB_E)
++    NW_RS_STH(NW_RS_STH_E)
++    NW_RS_LFS(NW_RS_LFS_E)
++    NW_RS_LFD(NW_RS_LFD_E)
++    NW_RS_STFS(NW_RS_STFS_E)
++    NW_RS_STFD(NW_RS_STFD_E)
++#endif
++#undef NW_RS_LI_E
++#undef NW_RS_ADDI_E
++#undef NW_RS_ORI_E
++#undef NW_RS_OR_E
++#undef NW_RS_ADD_E
++#undef NW_RS_RLWINM_E
++#undef NW_RS_CMPI_E
++#undef NW_RS_CMPLI_E
++#undef NW_RS_CMP_E
++#undef NW_RS_CMPL_E
++#undef NW_RS_LOAD_E
++#undef NW_RS_LWZ_E
++#undef NW_RS_LBZ_E
++#undef NW_RS_LHZ_E
++#undef NW_RS_STORE_E
++#undef NW_RS_STW_E
++#undef NW_RS_STB_E
++#undef NW_RS_STH_E
++#undef NW_RS_FP_E
++#undef NW_RS_LFS_E
++#undef NW_RS_LFD_E
++#undef NW_RS_STFS_E
++#undef NW_RS_STFD_E
++#undef NW_RS_E1
++#undef NW_RS_E2
++#undef NW_RS_E3
++#undef NW_TA
++    return m;
++  }();
++  static const bool rs_enabled = [] {
++    const char* e = getenv("NW_REGSPEC");
++    return !(e && e[0] == '0');
++  }();
++#endif
++  auto pair_ok = [&](u32 kind, u32 r1, u32 r2) -> bool {
++#if NW_CI_REG_SPEC
++    if (!rs_enabled)
++      return true;
++    const UGeckoInstruction n = (&op + 1)->inst;
++    u32 next_kind = kind;
++    if (kind == kRsLi || kind == kRsAddi)
++      next_kind = n.RA == 0 ? kRsLi : kRsAddi;
++    const u32 n1 = n.RD, n2 = next_kind == kRsLi ? 0 : n.RA;
++    if (kind == kRsLwz || kind == kRsStw)
++      return !kdr || (!s_rs.contains(RsKey(kind, r1, r2, 0)) && !s_rs.contains(RsKey(kind, n1, n2, 0)));
++    return !s_rs.contains(RsKey(kind, r1, r2, 0)) && !s_rs.contains(RsKey(next_kind, n1, n2, 0));
++#else
++    return true;
++#endif
++  };
++  auto write_rs = [&](u32 kind, u32 r1, u32 r2, u32 r3, const auto& operands) -> bool {
++#if NW_CI_REG_SPEC
++    if (!rs_enabled || (m_nw_fpu_check.start != nullptr && m_nw_fpu_check.end == GetCodePtr()))
++      return false;
++    const auto it = s_rs.find(RsKey(kind, r1, r2, r3));
++    if (it == s_rs.end())
++      return false;
++    m_nw_fpu_check = {};
++    WriteRawT(it->second, operands);
++    return true;
++#else
++    return false;
++#endif
++  };
+ 
+   const UGeckoInstruction inst = op.inst;
+   const u32 pc = op.address;
+@@ -984,10 +1802,24 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+                     lk,
+                     0};
+   };
++  auto fast_branch = [&](u8 kind, u32 target, u8 bo, u8 bi, u8 lk) {
++    NWFastBranch f{};
++#if NW_CI_FAST_EXIT && NW_CI_THREADED && NW_CI_BLOCKLINK
++    if (!m_system.GetPowerPC().GetBranchWatch().GetRecordingActive())
++      f = {kind, u8(bi >> 2), u8((bo >> 3) & 1), lk, bo, bi, pc, target};
++#endif
++    return f;
++  };
+ 
+ #if NW_CI_PSQ
+   if (s_ctx.psq)
+   {
++#if NW_CI_MEM_DR
++    static const bool psq_fast = [] {
++      const char* e = getenv("NW_PSQFAST");
++      return !(e && e[0] == '0');
++    }();
++#endif
+     using OpFn = void (*)(Interpreter&, UGeckoInstruction);
+     using PsqFn = s32 (*)(PowerPCState&, const PsqOp&);
+     static const std::unordered_map<OpFn, std::pair<PsqFn, bool>> s_psq = [] {
+@@ -1008,14 +1840,29 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+       const bool x = it->second.second;
+       const PsqOp o{&s_ctx, u8(inst.RD), u8(inst.RA), u8(inst.RB), u8(x ? inst.Ix : inst.I),
+                     u8(x ? inst.Wx : inst.W), 0, 0, 0, s32(inst.SIMM_12), 0};
++#if NW_CI_MEM_DR
++#define NW_PSQ_DR(name)                                                                            \
++  if (kdr)                                                                                         \
++  {                                                                                                \
++    if (psq_fast && NWPsqFastDR(&NWPsq_##name) != nullptr)                                         \
++      WriteRawT(NWPsqFastDR(&NWPsq_##name), o);                                                    \
++    else                                                                                           \
++      WriteT<CallbackCast(dr::NWPsq_##name)>(o);                                                   \
++    return true;                                                                                   \
++  }
++#else
++#define NW_PSQ_DR(name)
++#endif
+ #define NW_PSQ_CASE(name)                                                                          \
+   if (it->second.first == &NWPsq_##name)                                                           \
+   {                                                                                                \
++    NW_PSQ_DR(name)                                                                                \
+     WriteT<CallbackCast(NWPsq_##name)>(o);                                                         \
+     return true;                                                                                   \
+   }
+       NW_PSQ_OPS(NW_PSQ_CASE)
+ #undef NW_PSQ_CASE
++#undef NW_PSQ_DR
+     }
+   }
+ #endif
+@@ -1028,48 +1875,53 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+ #else
+ #define NW_CB(F) std::bit_cast<TCallback>(AnyCallbackCast(CallbackCast(F)))
+ #endif
+-    static const std::unordered_map<OpFn, TCallback> s_forms = [] {
+-      std::unordered_map<OpFn, TCallback> m;
+-      m[&Interpreter::lwzu] = NW_CB((LoadIntN<u32, false, kEAU>));
+-      m[&Interpreter::lbzu] = NW_CB((LoadIntN<u8, false, kEAU>));
+-      m[&Interpreter::lhzu] = NW_CB((LoadIntN<u16, false, kEAU>));
+-      m[&Interpreter::lha] = NW_CB((LoadIntN<u16, true, kEAD>));
+-      m[&Interpreter::lhau] = NW_CB((LoadIntN<u16, true, kEAU>));
+-      m[&Interpreter::lwzx] = NW_CB((LoadIntN<u32, false, kEAX>));
+-      m[&Interpreter::lwzux] = NW_CB((LoadIntN<u32, false, kEAUX>));
+-      m[&Interpreter::lbzx] = NW_CB((LoadIntN<u8, false, kEAX>));
+-      m[&Interpreter::lbzux] = NW_CB((LoadIntN<u8, false, kEAUX>));
+-      m[&Interpreter::lhzx] = NW_CB((LoadIntN<u16, false, kEAX>));
+-      m[&Interpreter::lhzux] = NW_CB((LoadIntN<u16, false, kEAUX>));
+-      m[&Interpreter::lhax] = NW_CB((LoadIntN<u16, true, kEAX>));
+-      m[&Interpreter::lhaux] = NW_CB((LoadIntN<u16, true, kEAUX>));
+-      m[&Interpreter::stbu] = NW_CB((StoreIntN<u8, kEAU>));
+-      m[&Interpreter::sthu] = NW_CB((StoreIntN<u16, kEAU>));
+-      m[&Interpreter::stwx] = NW_CB((StoreIntN<u32, kEAX>));
+-      m[&Interpreter::stwux] = NW_CB((StoreIntN<u32, kEAUX>));
+-      m[&Interpreter::stbx] = NW_CB((StoreIntN<u8, kEAX>));
+-      m[&Interpreter::stbux] = NW_CB((StoreIntN<u8, kEAUX>));
+-      m[&Interpreter::sthx] = NW_CB((StoreIntN<u16, kEAX>));
+-      m[&Interpreter::sthux] = NW_CB((StoreIntN<u16, kEAUX>));
+-      m[&Interpreter::lfsu] = NW_CB((LoadFloatN<false, kEAU>));
+-      m[&Interpreter::lfsx] = NW_CB((LoadFloatN<false, kEAX>));
+-      m[&Interpreter::lfsux] = NW_CB((LoadFloatN<false, kEAUX>));
+-      m[&Interpreter::lfdu] = NW_CB((LoadFloatN<true, kEAU>));
+-      m[&Interpreter::lfdx] = NW_CB((LoadFloatN<true, kEAX>));
+-      m[&Interpreter::lfdux] = NW_CB((LoadFloatN<true, kEAUX>));
+-      m[&Interpreter::stfsu] = NW_CB((StoreFloatN<false, kEAU>));
+-      m[&Interpreter::stfsx] = NW_CB((StoreFloatN<false, kEAX>));
+-      m[&Interpreter::stfsux] = NW_CB((StoreFloatN<false, kEAUX>));
+-      m[&Interpreter::stfdu] = NW_CB((StoreFloatN<true, kEAU>));
+-      m[&Interpreter::stfdx] = NW_CB((StoreFloatN<true, kEAX>));
+-      m[&Interpreter::stfdux] = NW_CB((StoreFloatN<true, kEAUX>));
++#define NW_CB2(...)                                                                                \
++  std::array<TCallback, 2>                                                                         \
++  {                                                                                                \
++    NW_CB((__VA_ARGS__, false>)), NW_CB((__VA_ARGS__, true>))                                      \
++  }
++    static const std::unordered_map<OpFn, std::array<TCallback, 2>> s_forms = [] {
++      std::unordered_map<OpFn, std::array<TCallback, 2>> m;
++      m[&Interpreter::lwzu] = NW_CB2(LoadIntN<u32, false, kEAU);
++      m[&Interpreter::lbzu] = NW_CB2(LoadIntN<u8, false, kEAU);
++      m[&Interpreter::lhzu] = NW_CB2(LoadIntN<u16, false, kEAU);
++      m[&Interpreter::lha] = NW_CB2(LoadIntN<u16, true, kEAD);
++      m[&Interpreter::lhau] = NW_CB2(LoadIntN<u16, true, kEAU);
++      m[&Interpreter::lwzx] = NW_CB2(LoadIntN<u32, false, kEAX);
++      m[&Interpreter::lwzux] = NW_CB2(LoadIntN<u32, false, kEAUX);
++      m[&Interpreter::lbzx] = NW_CB2(LoadIntN<u8, false, kEAX);
++      m[&Interpreter::lbzux] = NW_CB2(LoadIntN<u8, false, kEAUX);
++      m[&Interpreter::lhzx] = NW_CB2(LoadIntN<u16, false, kEAX);
++      m[&Interpreter::lhzux] = NW_CB2(LoadIntN<u16, false, kEAUX);
++      m[&Interpreter::lhax] = NW_CB2(LoadIntN<u16, true, kEAX);
++      m[&Interpreter::lhaux] = NW_CB2(LoadIntN<u16, true, kEAUX);
++      m[&Interpreter::stbu] = NW_CB2(StoreIntN<u8, kEAU);
++      m[&Interpreter::sthu] = NW_CB2(StoreIntN<u16, kEAU);
++      m[&Interpreter::stwx] = NW_CB2(StoreIntN<u32, kEAX);
++      m[&Interpreter::stwux] = NW_CB2(StoreIntN<u32, kEAUX);
++      m[&Interpreter::stbx] = NW_CB2(StoreIntN<u8, kEAX);
++      m[&Interpreter::stbux] = NW_CB2(StoreIntN<u8, kEAUX);
++      m[&Interpreter::sthx] = NW_CB2(StoreIntN<u16, kEAX);
++      m[&Interpreter::sthux] = NW_CB2(StoreIntN<u16, kEAUX);
++      m[&Interpreter::lfsu] = NW_CB2(LoadFloatN<false, kEAU);
++      m[&Interpreter::lfsx] = NW_CB2(LoadFloatN<false, kEAX);
++      m[&Interpreter::lfsux] = NW_CB2(LoadFloatN<false, kEAUX);
++      m[&Interpreter::lfdu] = NW_CB2(LoadFloatN<true, kEAU);
++      m[&Interpreter::lfdx] = NW_CB2(LoadFloatN<true, kEAX);
++      m[&Interpreter::lfdux] = NW_CB2(LoadFloatN<true, kEAUX);
++      m[&Interpreter::stfsu] = NW_CB2(StoreFloatN<false, kEAU);
++      m[&Interpreter::stfsx] = NW_CB2(StoreFloatN<false, kEAX);
++      m[&Interpreter::stfsux] = NW_CB2(StoreFloatN<false, kEAUX);
++      m[&Interpreter::stfdu] = NW_CB2(StoreFloatN<true, kEAU);
++      m[&Interpreter::stfdx] = NW_CB2(StoreFloatN<true, kEAX);
++      m[&Interpreter::stfdux] = NW_CB2(StoreFloatN<true, kEAUX);
+       return m;
+     }();
+     const OpFn fn = Interpreter::GetInterpreterOp(inst);
+     if (const auto it = s_forms.find(fn); it != s_forms.end())
+     {
+       const MemOpN n{&s_ctx, u8(inst.RD), u8(inst.RA), u8(inst.RB), 0, u32(s32(inst.SIMM_16))};
+-      WriteRawT(it->second, n);
++      WriteRawT(it->second[kdr ? 1 : 0], n);
+       return true;
+     }
+     if (fn == &Interpreter::mtspr || fn == &Interpreter::mfspr)
+@@ -1093,6 +1945,7 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+           {&s_ctx, &m_system.GetInterpreter(), fn, inst, u8(inst.RA), u8(inst.RB), 0, 0});
+       return true;
+     }
++#undef NW_CB2
+ #undef NW_CB
+   }
+ #endif
+@@ -1119,64 +1972,120 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+       m_nw_pending_pair.valid = false;
+       return true;
+     }
+-    if (NWDeferPair(op, 3))
++    if (NWDeferPair(op, 3) &&
++        pair_ok(inst.RA == 0 ? kRsLi : kRsAddi, inst.RD, inst.RA == 0 ? 0 : inst.RA))
+     {
+       m_nw_pending_pair = {true, 3, u8(inst.RD), u8(inst.RA), imm};
+       return true;
+     }
+ #endif
+     if (inst.RA == 0)
+-      WriteT<CallbackCast(Li)>({u8(inst.RD), 0, 0, 0, imm});
++    {
++      const RegImm o{u8(inst.RD), 0, 0, 0, imm};
++      if (!write_rs(kRsLi, inst.RD, 0, 0, o))
++        WriteT<CallbackCast(Li<>)>(o);
++    }
+     else
+-      WriteT<CallbackCast(AddImm)>({u8(inst.RD), u8(inst.RA), 0, 0, imm});
++    {
++      const RegImm o{u8(inst.RD), u8(inst.RA), 0, 0, imm};
++      if (!write_rs(kRsAddi, inst.RD, inst.RA, 0, o))
++        WriteT<CallbackCast(AddImm<>)>(o);
++    }
+     return true;
+   }
+   case 24:
+   case 25:
+   {
+     const u32 imm = inst.OPCD == 24 ? u32(inst.UIMM) : (u32(inst.UIMM) << 16);
+-    WriteT<CallbackCast(OrImm)>({u8(inst.RA), u8(inst.RS), 0, 0, imm});
++    const RegImm o{u8(inst.RA), u8(inst.RS), 0, 0, imm};
++    if (!write_rs(kRsOri, inst.RA, inst.RS, 0, o))
++      WriteT<CallbackCast(OrImm<>)>(o);
+     return true;
+   }
+-  case 21:
++  case 20:
+     if (inst.Rc)
+       return false;
+-    WriteT<CallbackCast(Rlwinm)>(
++    WriteT<CallbackCast(Rlwimi)>(
+         {u8(inst.RA), u8(inst.RS), u8(inst.SH), 0, MakeRotationMask(inst.MB, inst.ME)});
+     return true;
++  case 21:
++    if (inst.Rc)
++    {
++      WriteT<CallbackCast(RlwinmRc)>(
++          {u8(inst.RA), u8(inst.RS), u8(inst.SH), 0, MakeRotationMask(inst.MB, inst.ME)});
++      return true;
++    }
++  {
++    const RotImm o{u8(inst.RA), u8(inst.RS), u8(inst.SH), 0, MakeRotationMask(inst.MB, inst.ME)};
++    if (!write_rs(kRsRlwinm, inst.RA, inst.RS, 0, o))
++      WriteT<CallbackCast(Rlwinm<>)>(o);
++    return true;
++  }
+   case 11:
+     if (NWDeferCmp(op, 2, u8(inst.CRFD), u8(inst.RA), 0, u32(s32(inst.SIMM_16))))
+       return true;
+-    WriteT<CallbackCast(Cmpi)>({0, u8(inst.RA), u8(inst.CRFD), 0, u32(s32(inst.SIMM_16))});
++  {
++    const RegImm o{0, u8(inst.RA), u8(inst.CRFD), 0, u32(s32(inst.SIMM_16))};
++    u8* const cmp_start = GetWritableCodePtr();
++    if (!write_rs(kRsCmpi, inst.CRFD, inst.RA, 0, o))
++      WriteT<CallbackCast(Cmpi<>)>(o);
++    m_nw_last_cmp = {cmp_start, GetWritableCodePtr(), pc, 2, u8(inst.CRFD), u8(inst.RA), 0, u32(s32(inst.SIMM_16))};
+     return true;
++  }
+   case 10:
+     if (NWDeferCmp(op, 3, u8(inst.CRFD), u8(inst.RA), 0, u32(inst.UIMM)))
+       return true;
+-    WriteT<CallbackCast(Cmpli)>({0, u8(inst.RA), u8(inst.CRFD), 0, u32(inst.UIMM)});
++  {
++    const RegImm o{0, u8(inst.RA), u8(inst.CRFD), 0, u32(inst.UIMM)};
++    u8* const cmp_start = GetWritableCodePtr();
++    if (!write_rs(kRsCmpli, inst.CRFD, inst.RA, 0, o))
++      WriteT<CallbackCast(Cmpli<>)>(o);
++    m_nw_last_cmp = {cmp_start, GetWritableCodePtr(), pc, 3, u8(inst.CRFD), u8(inst.RA), 0, u32(inst.UIMM)};
+     return true;
++  }
+   case 31:
+     switch (inst.SUBOP10)
+     {
+     case 444:
+       if (inst.Rc)
+         return false;
+-      WriteT<CallbackCast(Or)>({u8(inst.RA), u8(inst.RS), u8(inst.RB), 0, 0});
++    {
++      const RegReg o{u8(inst.RA), u8(inst.RS), u8(inst.RB), 0, 0};
++      if (!write_rs(kRsOr, inst.RA, inst.RS, inst.RB, o))
++        WriteT<CallbackCast(Or<>)>(o);
+       return true;
++    }
+     case 266:
+       if (inst.Rc)
+         return false;
+-      WriteT<CallbackCast(Add)>({u8(inst.RD), u8(inst.RA), u8(inst.RB), 0, 0});
++    {
++      const RegReg o{u8(inst.RD), u8(inst.RA), u8(inst.RB), 0, 0};
++      if (!write_rs(kRsAdd, inst.RD, inst.RA, inst.RB, o))
++        WriteT<CallbackCast(Add<>)>(o);
+       return true;
++    }
+     case 0:
+       if (NWDeferCmp(op, 0, u8(inst.CRFD), u8(inst.RA), u8(inst.RB), 0))
+         return true;
+-      WriteT<CallbackCast(Cmp)>({0, u8(inst.RA), u8(inst.RB), u8(inst.CRFD), 0});
++    {
++      const RegReg o{0, u8(inst.RA), u8(inst.RB), u8(inst.CRFD), 0};
++      u8* const cmp_start = GetWritableCodePtr();
++      if (!write_rs(kRsCmp, inst.CRFD, inst.RA, inst.RB, o))
++        WriteT<CallbackCast(Cmp<>)>(o);
++      m_nw_last_cmp = {cmp_start, GetWritableCodePtr(), pc, 0, u8(inst.CRFD), u8(inst.RA), u8(inst.RB), 0};
+       return true;
++    }
+     case 32:
+       if (NWDeferCmp(op, 1, u8(inst.CRFD), u8(inst.RA), u8(inst.RB), 0))
+         return true;
+-      WriteT<CallbackCast(Cmpl)>({0, u8(inst.RA), u8(inst.RB), u8(inst.CRFD), 0});
++    {
++      const RegReg o{0, u8(inst.RA), u8(inst.RB), u8(inst.CRFD), 0};
++      u8* const cmp_start = GetWritableCodePtr();
++      if (!write_rs(kRsCmpl, inst.CRFD, inst.RA, inst.RB, o))
++        WriteT<CallbackCast(Cmpl<>)>(o);
++      m_nw_last_cmp = {cmp_start, GetWritableCodePtr(), pc, 1, u8(inst.CRFD), u8(inst.RA), u8(inst.RB), 0};
+       return true;
++    }
+     default:
+       return false;
+     }
+@@ -1185,18 +2094,30 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     if (m_nw_pending_pair.valid && m_nw_pending_pair.kind == 1)
+     {
+       const auto& pp = m_nw_pending_pair;
+-      WriteT<CallbackCast(LoadInt2)>(
+-          MemOp2{MemOp{&s_ctx, pp.r, pp.a, 0, 0, pp.imm}, mem(u8(inst.RD))});
++      const MemOp2 o2{MemOp{&s_ctx, pp.r, pp.a, 0, 0, pp.imm}, mem(u8(inst.RD))};
++#if NW_CI_MEM_DR
++      if (kdr)
++        WriteRawT(&LoadInt2DR, o2);
++      else
++#endif
++        WriteT<CallbackCast(LoadInt2)>(o2);
+       m_nw_pending_pair.valid = false;
+       return true;
+     }
+-    if (inst.RA != 0 && NWDeferPair(op, 1))
++    if (inst.RA != 0 && NWDeferPair(op, 1) && pair_ok(kRsLwz, inst.RD, inst.RA))
+     {
+       m_nw_pending_pair = {true, 1, u8(inst.RD), u8(inst.RA), u32(s32(inst.SIMM_16))};
+       return true;
+     }
+ #endif
+ #if NW_CI_MEM_SPLIT
++#if NW_CI_MEM_DR
++    if (kdr && inst.RA != 0 && write_rs(kRsLwz, inst.RD, inst.RA, 0, mem(u8(inst.RD))))
++      return true;
++    if (kdr)
++      WriteRawT(inst.RA != 0 ? &LoadIntDR<u32, true> : &LoadIntDR<u32, false>, mem(u8(inst.RD)));
++    else
++#endif
+     if (inst.RA != 0)
+       WriteT<CallbackCast(LoadIntA<u32, true>)>(mem(u8(inst.RD)));
+     else
+@@ -1207,6 +2128,13 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     return true;
+   case 34:
+ #if NW_CI_MEM_SPLIT
++#if NW_CI_MEM_DR
++    if (kdr && inst.RA != 0 && write_rs(kRsLbz, inst.RD, inst.RA, 0, mem(u8(inst.RD))))
++      return true;
++    if (kdr)
++      WriteRawT(inst.RA != 0 ? &LoadIntDR<u8, true> : &LoadIntDR<u8, false>, mem(u8(inst.RD)));
++    else
++#endif
+     if (inst.RA != 0)
+       WriteT<CallbackCast(LoadIntA<u8, true>)>(mem(u8(inst.RD)));
+     else
+@@ -1217,6 +2145,13 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     return true;
+   case 40:
+ #if NW_CI_MEM_SPLIT
++#if NW_CI_MEM_DR
++    if (kdr && inst.RA != 0 && write_rs(kRsLhz, inst.RD, inst.RA, 0, mem(u8(inst.RD))))
++      return true;
++    if (kdr)
++      WriteRawT(inst.RA != 0 ? &LoadIntDR<u16, true> : &LoadIntDR<u16, false>, mem(u8(inst.RD)));
++    else
++#endif
+     if (inst.RA != 0)
+       WriteT<CallbackCast(LoadIntA<u16, true>)>(mem(u8(inst.RD)));
+     else
+@@ -1230,67 +2165,81 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     if (m_nw_pending_pair.valid && m_nw_pending_pair.kind == 2)
+     {
+       const auto& pp = m_nw_pending_pair;
+-      WriteT<CallbackCast(StoreInt2)>(
+-          MemOp2{MemOp{&s_ctx, pp.r, pp.a, 0, 0, pp.imm}, mem(u8(inst.RS))});
++      NW_WRITE_MEM1((MemOp2{MemOp{&s_ctx, pp.r, pp.a, 0, 0, pp.imm}, mem(u8(inst.RS))}), StoreInt2);
+       m_nw_pending_pair.valid = false;
+       return true;
+     }
+-    if (inst.RA != 0 && NWDeferPair(op, 2))
++    if (inst.RA != 0 && NWDeferPair(op, 2) && pair_ok(kRsStw, inst.RS, inst.RA))
+     {
+       m_nw_pending_pair = {true, 2, u8(inst.RS), u8(inst.RA), u32(s32(inst.SIMM_16))};
+       return true;
+     }
+ #endif
+ #if NW_CI_MEM_SPLIT
++    if (kdr && inst.RA != 0 && write_rs(kRsStw, inst.RS, inst.RA, 0, mem(u8(inst.RS))))
++      return true;
+     if (inst.RA != 0)
+-      WriteT<CallbackCast(StoreIntA<u32, true>)>(mem(u8(inst.RS)));
++      NW_WRITE_MEM(mem(u8(inst.RS)), StoreIntA<u32, true);
+     else
+-      WriteT<CallbackCast(StoreIntA<u32, false>)>(mem(u8(inst.RS)));
++      NW_WRITE_MEM(mem(u8(inst.RS)), StoreIntA<u32, false);
+ #else
+     WriteT<CallbackCast(StoreInt<u32>)>(mem(u8(inst.RS)));
+ #endif
+     return true;
+   case 38:
+ #if NW_CI_MEM_SPLIT
++    if (kdr && inst.RA != 0 && write_rs(kRsStb, inst.RS, inst.RA, 0, mem(u8(inst.RS))))
++      return true;
+     if (inst.RA != 0)
+-      WriteT<CallbackCast(StoreIntA<u8, true>)>(mem(u8(inst.RS)));
++      NW_WRITE_MEM(mem(u8(inst.RS)), StoreIntA<u8, true);
+     else
+-      WriteT<CallbackCast(StoreIntA<u8, false>)>(mem(u8(inst.RS)));
++      NW_WRITE_MEM(mem(u8(inst.RS)), StoreIntA<u8, false);
+ #else
+     WriteT<CallbackCast(StoreInt<u8>)>(mem(u8(inst.RS)));
+ #endif
+     return true;
+   case 44:
+ #if NW_CI_MEM_SPLIT
++    if (kdr && inst.RA != 0 && write_rs(kRsSth, inst.RS, inst.RA, 0, mem(u8(inst.RS))))
++      return true;
+     if (inst.RA != 0)
+-      WriteT<CallbackCast(StoreIntA<u16, true>)>(mem(u8(inst.RS)));
++      NW_WRITE_MEM(mem(u8(inst.RS)), StoreIntA<u16, true);
+     else
+-      WriteT<CallbackCast(StoreIntA<u16, false>)>(mem(u8(inst.RS)));
++      NW_WRITE_MEM(mem(u8(inst.RS)), StoreIntA<u16, false);
+ #else
+     WriteT<CallbackCast(StoreInt<u16>)>(mem(u8(inst.RS)));
+ #endif
+     return true;
+   case 37:
+-    WriteT<CallbackCast(Stwu)>(mem(u8(inst.RS)));
++    NW_WRITE_MEM1(mem(u8(inst.RS)), Stwu);
+     return true;
+   case 48:
+-    WriteT<CallbackCast(Lfs)>(mem(u8(inst.FD)));
++    if (kdr && write_rs(kRsLfs, inst.FD, inst.RA, 0, mem(u8(inst.FD))))
++      return true;
++    NW_WRITE_MEM1(mem(u8(inst.FD)), Lfs);
+     return true;
+   case 50:
+-    WriteT<CallbackCast(Lfd)>(mem(u8(inst.FD)));
++    if (kdr && write_rs(kRsLfd, inst.FD, inst.RA, 0, mem(u8(inst.FD))))
++      return true;
++    NW_WRITE_MEM1(mem(u8(inst.FD)), Lfd);
+     return true;
+   case 52:
+-    WriteT<CallbackCast(Stfs)>(mem(u8(inst.FS)));
++    if (kdr && write_rs(kRsStfs, inst.FS, inst.RA, 0, mem(u8(inst.FS))))
++      return true;
++    NW_WRITE_MEM1(mem(u8(inst.FS)), Stfs);
+     return true;
+   case 54:
+-    WriteT<CallbackCast(Stfd)>(mem(u8(inst.FS)));
++    if (kdr && write_rs(kRsStfd, inst.FS, inst.RA, 0, mem(u8(inst.FS))))
++      return true;
++    NW_WRITE_MEM1(mem(u8(inst.FS)), Stfd);
+     return true;
+   case 18:
+   {
+     if (!op.canEndBlock)
+       return false;
+     const u32 target = u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : pc);
+-    NWWriteBranch<CallbackCast(B)>(branch(target, 0, 0, u8(inst.LK)));
++    NWWriteBranch<CallbackCast(B)>(branch(target, 0, 0, u8(inst.LK)),
++                                   fast_branch(kFastB, target, 0, 0, u8(inst.LK)));
+     return true;
+   }
+   case 16:
+@@ -1319,17 +2268,21 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+     if (s_ctx.bcspec && (inst.BO & 0x14) == 0x04)
+     {
+       const auto br = branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK));
++      const auto fb = fast_branch(u8(kFastBcCond0 + (inst.BI & 3)), target, u8(inst.BO),
++                                  u8(inst.BI), u8(inst.LK));
+       switch (inst.BI & 3)
+       {
+-      case 0: NWWriteBranch<CallbackCast(BcCond<0>)>(br); break;
+-      case 1: NWWriteBranch<CallbackCast(BcCond<1>)>(br); break;
+-      case 2: NWWriteBranch<CallbackCast(BcCond<2>)>(br); break;
+-      default: NWWriteBranch<CallbackCast(BcCond<3>)>(br); break;
++      case 0: NWWriteBranch<CallbackCast(BcCond<0>)>(br, fb); break;
++      case 1: NWWriteBranch<CallbackCast(BcCond<1>)>(br, fb); break;
++      case 2: NWWriteBranch<CallbackCast(BcCond<2>)>(br, fb); break;
++      default: NWWriteBranch<CallbackCast(BcCond<3>)>(br, fb); break;
+       }
+       return true;
+     }
+ #endif
+-    NWWriteBranch<CallbackCast(Bc)>(branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)));
++    NWWriteBranch<CallbackCast(Bc)>(branch(target, u8(inst.BO), u8(inst.BI), u8(inst.LK)),
++                                    fast_branch(kFastBc, target, u8(inst.BO), u8(inst.BI),
++                                                u8(inst.LK)));
+     return true;
+   }
+   case 19:
+@@ -1338,11 +2291,22 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+ #if NW_CI_BC_SPEC
+       if (s_ctx.bcspec && (inst.BO_2 & 0x14) == 0x14)
+       {
+-        NWWriteBranch<CallbackCast(BclrAlways)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++        NWWriteBranch<CallbackCast(BclrAlways)>(
++            branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)),
++            fast_branch(kFastBclrAlways, 0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
+         return true;
+       }
+ #endif
+-      NWWriteBranch<CallbackCast(Bclr)>(branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++      NWWriteBranch<CallbackCast(Bclr)>(
++          branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)),
++          fast_branch(kFastBclr, 0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
++      return true;
++    }
++    if (inst.SUBOP10 == 528 && op.canEndBlock && (inst.BO_2 & BO_DONT_DECREMENT_FLAG) != 0)
++    {
++      NWWriteBranch<CallbackCast(Bcctr)>(
++          branch(0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)),
++          fast_branch(kFastBcctr, 0, u8(inst.BO_2), u8(inst.BI_2), u8(inst.LK_3)));
+       return true;
+     }
+     return false;
+@@ -1351,6 +2315,9 @@ bool CachedInterpreter::NWWriteHot(const PPCAnalyst::CodeOp& op)
+   }
+ }
+ 
++#undef NW_WRITE_MEM
++#undef NW_WRITE_MEM1
++
+ bool CachedInterpreter::NWDeferPair(const PPCAnalyst::CodeOp& op, u8 kind)
+ {
+ #if NW_CI_FUSE_PAIRS
+@@ -1421,7 +2388,7 @@ int NWPsqSelfTest(u64 iterations, u64 seed)
+   NWMemCtx ctx{&system.GetMMU(), &memory, &system.GetPowerPC().GetMemChecks(),
+                system.GetMMU().GetDBATTable().data(),
+ #if NW_CI_HOST_DBAT
+-               system.GetMMU().GetHostDBATTable(),
++               system.GetMMU().GetHostDBATTable(), system.GetMMU().GetHostDBATOffsetTable(),
+ #endif
+                &system.GetGPFifo(), true, true};
+ #if NW_CI_CTX_CACHE
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+index e6019afc7a..8f9cfb197a 100644
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -2142,6 +2142,7 @@ void MMU::UpdateHostDBATTable()
+   m_host_dbat_ram = ram;
+   m_host_dbat_exram = exram;
+   m_host_dbat_table = {};
++  m_host_dbat_offset = {};
+   if (ram == nullptr || m_power_pc.GetMemChecks().HasAny())
+     return;
+   const u32 ram_mask = m_memory.GetRamMask();
+@@ -2160,7 +2161,11 @@ void MMU::UpdateHostDBATTable()
+       host = exram + (base & 0x0FFFFFFF);
+     if (host == nullptr || (reinterpret_cast<uintptr_t>(host) & 1) != 0)
+       continue;
++    const uintptr_t offset = reinterpret_cast<uintptr_t>(host) - (uintptr_t{i} << BAT_INDEX_SHIFT);
++    if (offset == 0)
++      continue;
+     m_host_dbat_table[i] = reinterpret_cast<uintptr_t>(host) | ((bat & BAT_WI_BIT) != 0 ? 1 : 0);
++    m_host_dbat_offset[i] = offset;
+   }
+ }
+ 
+diff --git a/Source/Core/Core/PowerPC/MMU.h b/Source/Core/Core/PowerPC/MMU.h
+index 794d393e81..036540f11b 100644
+--- a/Source/Core/Core/PowerPC/MMU.h
++++ b/Source/Core/Core/PowerPC/MMU.h
+@@ -270,6 +270,7 @@ public:
+   BatTable& GetDBATTable() { return m_dbat_table; }
+ 
+   const uintptr_t* GetHostDBATTable() const { return m_host_dbat_table.data(); }
++  const uintptr_t* GetHostDBATOffsetTable() const { return m_host_dbat_offset.data(); }
+   void RefreshHostDBATTable();
+ 
+ private:
+@@ -375,6 +376,7 @@ private:
+   BatTable m_ibat_table;
+   BatTable m_dbat_table;
+   std::array<uintptr_t, BAT_PAGE_COUNT> m_host_dbat_table{};
++  std::array<uintptr_t, BAT_PAGE_COUNT> m_host_dbat_offset{};
+   const u8* m_host_dbat_ram = nullptr;
+   const u8* m_host_dbat_exram = nullptr;
+   void UpdateHostDBATTable();
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index ff0fa8b1bf..41141bbcaa 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -94,3 +94,19 @@
+ #ifndef NW_CI_HOST_DBAT
+ #define NW_CI_HOST_DBAT 1
+ #endif
++
++#ifndef NW_CI_FAST_EXIT
++#define NW_CI_FAST_EXIT 1
++#endif
++
++#ifndef NW_CI_MEM_DR
++#define NW_CI_MEM_DR 1
++#endif
++
++#ifndef NW_CI_REG_SPEC
++#define NW_CI_REG_SPEC 1
++#endif
++
++#ifndef NW_CI_FUSE_CMPEXIT
++#define NW_CI_FUSE_CMPEXIT 1
++#endif

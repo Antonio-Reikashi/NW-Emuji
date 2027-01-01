@@ -1,0 +1,57 @@
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -51,6 +51,9 @@
+ #include <util/log.h>
+ 
+ #include <util/tracy.h>
++
++#include <algorithm>
++#include <cstdlib>
+ TRACY_MODULE_NAME(SceGxm);
+ 
+ template <>
+@@ -2390,6 +2393,17 @@
+     }
+ }
+ 
++template <typename T>
++static T gxm_largest_index(const T *data, uint32_t count) {
++    static const bool scan_off = std::getenv("NWVITA_GXM_INDEX_SCAN_OFF") != nullptr;
++    if (count == 0 || scan_off)
++        return *std::max_element(&data[0], &data[count]);
++    T largest = 0;
++    for (uint32_t i = 0; i < count; i++)
++        largest = std::max(largest, data[i]);
++    return largest;
++}
++
+ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, const SceUID thread_id, SceGxmContext *context, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType, Ptr<const void> indexData, uint32_t indexCount, uint32_t instanceCount) {
+     if (!context || !indexData)
+         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
+@@ -2452,10 +2466,10 @@
+         // we don't need to get the vertex buffer size with memory mapping
+         if (indexType == SCE_GXM_INDEX_FORMAT_U16) {
+             const uint16_t *const data = static_cast<const uint16_t *>(indices_ptr);
+-            max_index = *std::max_element(&data[0], &data[indexCount]);
++            max_index = gxm_largest_index(data, indexCount);
+         } else {
+             const uint32_t *const data = static_cast<const uint32_t *>(indices_ptr);
+-            max_index = *std::max_element(&data[0], &data[indexCount]);
++            max_index = gxm_largest_index(data, indexCount);
+         }
+     }
+ 
+@@ -2574,10 +2588,10 @@
+         // we don't need to get the vertex buffer size with memory mapping
+         if (draw->index_format == SCE_GXM_INDEX_FORMAT_U16) {
+             const uint16_t *const data = draw->index_data.cast<const uint16_t>().get(emuenv.mem);
+-            max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
++            max_index = gxm_largest_index(data, draw->vertex_count);
+         } else {
+             const uint32_t *const data = draw->index_data.cast<const uint32_t>().get(emuenv.mem);
+-            max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
++            max_index = gxm_largest_index(data, draw->vertex_count);
+         }
+     }
+ 

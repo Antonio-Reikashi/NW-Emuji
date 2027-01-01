@@ -1,0 +1,901 @@
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index 307c47aecc..d1893b9767 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -23,6 +23,7 @@
+ #include <mutex>
+ #include <queue>
+ #include <string>
++#include <vector>
+ 
+ struct AVFrame;
+ struct AVPacket;
+@@ -33,6 +34,11 @@ struct AVCodec;
+ struct SwrContext;
+ struct SwsContext;
+ 
++namespace nwsyscodec {
++class H264Decoder;
++class AacDecoder;
++}
++
+ union DecoderSize {
+     struct {
+         uint32_t width;
+@@ -94,7 +100,9 @@ struct H264DecoderOptions {
+ };
+ 
+ struct H264DecoderState : public DecoderState {
+-    AVCodecParserContext *parser{};
++    std::unique_ptr<nwsyscodec::H264Decoder> decoder;
++    uint32_t width_ctx = 0;
++    uint32_t height_ctx = 0;
+ 
+     uint32_t width_in = 0;
+     uint32_t height_in = 0;
+@@ -115,6 +123,7 @@ struct H264DecoderState : public DecoderState {
+ 
+     uint32_t get(DecoderQuery query) override;
+ 
++    void flush() override;
+     bool send(const uint8_t *data, uint32_t size) override;
+     bool receive(uint8_t *data, DecoderSize *size = nullptr) override;
+     void configure(void *options);
+@@ -232,17 +241,20 @@ public:
+ };
+ 
+ struct AacDecoderState : public DecoderState {
+-    const AVCodec *codec;
+-    SwrContext *swr = nullptr;
+-    AVFrame *frame;
+-    uint32_t es_size_used;
++    std::unique_ptr<nwsyscodec::AacDecoder> decoder;
++    std::vector<int16_t> pcm;
++    uint32_t samples = 0;
++    uint32_t sample_rate;
++    uint32_t channels;
++    uint32_t es_size_used = 0;
+     uint32_t get(DecoderQuery query) override;
+ 
++    void flush() override;
+     bool send(const uint8_t *data, uint32_t size) override;
+     bool receive(uint8_t *data, DecoderSize *size) override;
+     uint32_t get_es_size() override;
+ 
+-    explicit AacDecoderState(uint32_t sample_rate, uint32_t channels);
++    explicit AacDecoderState(uint32_t sample_rate, uint32_t channels, bool sbr = false);
+     ~AacDecoderState() override;
+ };
+ 
+@@ -258,11 +270,9 @@ struct PlayerState {
+     std::queue<Source> videos_queue;
+ 
+     AVFormatContext *format{};
+-    AVCodecContext *video_context{};
+-    AVCodecContext *audio_context{};
+-    SwrContext *audio_converter{};
+-    SwsContext *video_converter{};
+-    AVFrame *nv12_frame{};
++    std::unique_ptr<nwsyscodec::H264Decoder> video_decoder;
++    std::unique_ptr<nwsyscodec::AacDecoder> audio_decoder;
++    int64_t audio_skip_start = 0;
+     DecoderSize last_video_size{};
+     float last_video_aspect_ratio = 0.0f;
+     DecoderSize avc_coded_size{};
+@@ -285,6 +295,11 @@ struct PlayerState {
+ 
+     std::queue<AVPacket *> audio_packets;
+     std::queue<AVPacket *> video_packets;
++    std::vector<uint8_t> video_frame;
++    uint32_t video_frame_width = 0, video_frame_height = 0;
++    int64_t video_frame_pts = INT64_MIN;
++    std::vector<int16_t> audio_frame;
++    int64_t audio_frame_pts = INT64_MIN;
+ 
+     uint64_t last_video_timestamp = 0;
+     uint64_t last_audio_timestamp = 0;
+@@ -309,7 +324,7 @@ struct PlayerState {
+     };
+     StreamTiming stream_timing(int32_t stream_id) const;
+     DecoderSize get_size();
+-    float video_pixel_aspect_ratio(DecoderSize size, AVFrame *frame = nullptr) const;
++    float video_pixel_aspect_ratio(DecoderSize size) const;
+     uint64_t get_framerate_microseconds();
+ 
+     void pop_video();
+@@ -317,20 +332,20 @@ struct PlayerState {
+     void finish_source();
+     void switch_video(Source source);
+ 
+-    bool receive_frame(bool audio, AVFrame &frame);
+-    int send_next_packet(int32_t stream_id);
++    bool receive_frame(bool audio);
++    AVPacket *next_packet(int32_t stream_id);
+ 
+     std::vector<int16_t> receive_audio();
+     std::vector<uint8_t> receive_video();
+ 
+     bool queue(const std::string &path, std::shared_ptr<AvPlayerTemporaryFile> file = {});
+ 
++    PlayerState();
+     ~PlayerState();
+ };
+ 
+ void convert_rgb_to_yuv(const uint8_t *rgba, uint8_t *yuv, uint32_t width, uint32_t height, const DecoderColorSpace color_space, bool is_bgra, int32_t in_pitch);
+ void convert_yuv_to_rgb(const uint8_t *yuv, uint8_t *rgba, uint32_t frame_width, const DecoderColorSpace color_space, bool is_bgra, MJpegPitch pitch[4]);
+ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint32_t height, uint32_t max_size, const DecoderColorSpace color_space, int32_t compress_ratio);
+-void copy_yuv_data_from_frame(AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3);
+ void calculate_pitch_info(uint32_t width, uint32_t height, int downscale_ratio, DecoderColorSpace color_space, bool use_standard_decoder, MJpegPitch output_pitch[4]);
+ std::string codec_error_name(int error);
+diff --git a/vita3k/codec/src/aac.cpp b/vita3k/codec/src/aac.cpp
+index 5057154c23..245d9d1ae9 100644
+--- a/vita3k/codec/src/aac.cpp
++++ b/vita3k/codec/src/aac.cpp
+@@ -16,87 +16,61 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include <codec/state.h>
+-#include <NWFFmpegAAC.h>
+-
+-#define DEBUG
+-
+-extern "C" {
+-#include <libavcodec/avcodec.h>
+-#include <libavformat/avformat.h>
+-#include <libavutil/opt.h>
+-#include <libswresample/swresample.h>
+-
+-}
+ 
++#include <NWSysCodec.h>
+ #include <util/log.h>
+ 
+-AacDecoderState::AacDecoderState(uint32_t sample_rate, uint32_t channels) {
+-    es_size_used = 0;
+-    codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+-    assert(codec);
+-
+-    context = avcodec_alloc_context3(codec);
+-    assert(context);
+-
+-    frame = av_frame_alloc();
+-
+-    context->codec_type = AVMEDIA_TYPE_AUDIO;
+-    av_channel_layout_default(&context->ch_layout, channels);
+-    context->sample_rate = sample_rate;
+-
+-    int err = avcodec_open2(context, codec, nullptr);
+-    assert(err == 0);
+-
+-    swr = nullptr;
+-    int ret = swr_alloc_set_opts2(&swr,
+-        &context->ch_layout, AV_SAMPLE_FMT_S16, sample_rate,
+-        &context->ch_layout, AV_SAMPLE_FMT_FLTP, sample_rate,
+-        0, nullptr);
+-    assert(ret == 0);
+-
+-    ret = swr_init(swr);
+-    assert(ret == 0);
++#include <algorithm>
++#include <cstring>
++
++AacDecoderState::AacDecoderState(uint32_t sample_rate, uint32_t channels, bool sbr)
++    : sample_rate(sample_rate)
++    , channels(channels) {
++    nwsyscodec::AacConfig config;
++    config.sample_rate = sample_rate;
++    config.channels = channels;
++    config.sbr = sbr;
++    config.measure_raw_frames = true;
++    decoder = nwsyscodec::AacDecoder::create(config);
+ }
+ 
+-AacDecoderState::~AacDecoderState() {
+-    av_frame_free(&frame);
+-    swr_free(&swr);
+-}
++AacDecoderState::~AacDecoderState() = default;
+ 
+ uint32_t AacDecoderState::get(DecoderQuery query) {
+     switch (query) {
+-    case DecoderQuery::CHANNELS: return context->ch_layout.nb_channels;
+-    case DecoderQuery::BIT_RATE: return context->bit_rate;
+-    case DecoderQuery::SAMPLE_RATE: return context->sample_rate;
++    case DecoderQuery::CHANNELS: return decoder && decoder->channels() ? decoder->channels() : channels;
++    case DecoderQuery::BIT_RATE: return 0;
++    case DecoderQuery::SAMPLE_RATE: return decoder && decoder->sample_rate() ? decoder->sample_rate() : sample_rate;
+     default:
+         return 0;
+     }
+ }
+ 
++void AacDecoderState::flush() {
++    std::lock_guard<std::mutex> lock(codec_mutex);
++    if (decoder)
++        decoder->flush();
++}
++
+ bool AacDecoderState::send(const uint8_t *data, uint32_t size) {
+     es_size_used = 0;
+-    uint32_t consumed = 0;
+-    int got_frame = 0;
+-    const int len = nwvita::codec_support::decode_aac_exact(context, codec, frame,
+-        data, size, consumed, got_frame);
+-    if (len < 0 || !got_frame) {
+-        LOG_WARN("Error sending Aac packet: {}.", codec_error_name(len));
++    samples = 0;
++    size_t consumed = 0;
++    if (!decoder || !data || !size || !decoder->decode({ data, size }, pcm, consumed)) {
++        LOG_WARN("Error sending Aac packet.");
+         return false;
+     }
+-    es_size_used = consumed;
++    es_size_used = static_cast<uint32_t>(std::min<size_t>(consumed, size));
++    samples = decoder->frame_samples();
+     return true;
+ }
+ 
+ bool AacDecoderState::receive(uint8_t *data, DecoderSize *size) {
+-    assert(frame->format == AV_SAMPLE_FMT_FLTP);
+-
+-    if (data) {
+-        int ret = swr_convert(swr, &data, frame->nb_samples, const_cast<const uint8_t **>(frame->extended_data), frame->nb_samples);
+-        assert(ret >= 0);
+-    }
++    if (data)
++        std::memcpy(data, pcm.data(), pcm.size() * sizeof(int16_t));
+ 
+     if (size) {
+-        size->samples = frame->nb_samples;
++        size->samples = samples;
+     }
+ 
+     return true;
+diff --git a/vita3k/codec/src/h264.cpp b/vita3k/codec/src/h264.cpp
+index 344e66613c..6b8720462c 100644
+--- a/vita3k/codec/src/h264.cpp
++++ b/vita3k/codec/src/h264.cpp
+@@ -17,42 +17,11 @@
+ 
+ #include <codec/state.h>
+ 
++#include <NWSysCodec.h>
+ #include <util/log.h>
+ 
+-extern "C" {
+-#include <libavcodec/avcodec.h>
+-}
+-
+-#include <cassert>
+-
+-void copy_yuv_data_from_frame(AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3) {
+-    for (size_t i = 0; i < height; i++) {
+-        memcpy(dest, &frame->data[0][frame->linesize[0] * i], width);
+-        dest += width;
+-    }
+-
+-    if (is_p3) {
+-        for (size_t i = 0; i < height / 2; i++) {
+-            memcpy(dest, &frame->data[1][frame->linesize[1] * i], width / 2);
+-            dest += width / 2;
+-        }
+-        for (size_t i = 0; i < height / 2; i++) {
+-            memcpy(dest, &frame->data[2][frame->linesize[2] * i], width / 2);
+-            dest += width / 2;
+-        }
+-    } else {
+-        // p2 format, U and V are interleaved
+-        for (size_t i = 0; i < height / 2; i++) {
+-            const uint8_t *src_u = &frame->data[1][frame->linesize[1] * i];
+-            const uint8_t *src_v = &frame->data[2][frame->linesize[2] * i];
+-            for (size_t j = 0; j < width / 2; j++) {
+-                dest[0] = src_u[j];
+-                dest[1] = src_v[j];
+-                dest += 2;
+-            }
+-        }
+-    }
+-}
++#include <algorithm>
++#include <cstring>
+ 
+ uint32_t H264DecoderState::buffer_size(DecoderSize size) {
+     return size.width * size.height * 3 / 2;
+@@ -60,79 +29,82 @@ uint32_t H264DecoderState::buffer_size(DecoderSize size) {
+ 
+ uint32_t H264DecoderState::get(DecoderQuery query) {
+     switch (query) {
+-    case DecoderQuery::WIDTH: return context->width;
+-    case DecoderQuery::HEIGHT: return context->height;
++    case DecoderQuery::WIDTH: return width_ctx;
++    case DecoderQuery::HEIGHT: return height_ctx;
+     default: return 0;
+     }
+ }
+ 
+-bool H264DecoderState::send(const uint8_t *data, uint32_t size) {
++void H264DecoderState::flush() {
+     std::lock_guard<std::mutex> lock(codec_mutex);
++    if (decoder)
++        decoder->flush();
++}
+ 
+-    int error = 0;
+-
+-    std::vector<uint8_t> au_frame(size + AV_INPUT_BUFFER_PADDING_SIZE);
+-    memcpy(au_frame.data(), data, size);
+-
+-    AVPacket *packet = av_packet_alloc();
+-    if (!packet) {
+-        LOG_ERROR("Error allocating H264 packet.");
++bool H264DecoderState::send(const uint8_t *data, uint32_t size) {
++    std::lock_guard<std::mutex> lock(codec_mutex);
++    if (!decoder || !data || !size)
+         return false;
+-    }
+-    error = av_parser_parse2(
+-        parser, // AVCodecParserContext *s,
+-        context, // AVCodecContext *avctx,
+-        &packet->data, // uint8_t **poutbuf,
+-        &packet->size, // int *poutbuf_size,
+-        au_frame.data(), // const uint8_t *buf,
+-        size, // int buf_size,
+-        pts == ~0ull ? AV_NOPTS_VALUE : pts, // int64_t pts,
+-        dts == ~0ull ? AV_NOPTS_VALUE : dts, // int64_t dts,
+-        0 // int64_t pos
+-    );
+-    if (error < 0) {
+-        LOG_WARN("Error parsing H264 packet: {}.", codec_error_name(error));
+-        av_packet_free(&packet);
++    const int64_t timestamp = pts == ~0ull ? nwsyscodec::kNoTimestamp : static_cast<int64_t>(pts);
++    const int64_t decode_timestamp = dts == ~0ull ? nwsyscodec::kNoTimestamp : static_cast<int64_t>(dts);
++    if (!decoder->decode({ data, size }, timestamp, decode_timestamp)) {
++        LOG_WARN("Error sending H264 packet.");
+         return false;
+     }
+-
+-    packet->pts = parser->pts;
+-    packet->dts = parser->dts;
+-
+-    error = avcodec_send_packet(context, packet);
+-    av_packet_free(&packet);
+-    if (error < 0) {
+-        LOG_WARN("Error sending H264 packet: {}.", codec_error_name(error));
+-        return false;
++    nwsyscodec::StreamInfo info;
++    if (decoder->info(info)) {
++        width_ctx = info.display_width;
++        height_ctx = info.display_height;
+     }
+-
+     return true;
+ }
+ 
+-bool H264DecoderState::receive(uint8_t *data, DecoderSize *size) {
+-    AVFrame *frame = av_frame_alloc();
++static void copy_plane(uint8_t *&dest, const uint8_t *src, uint32_t stride, uint32_t plane_width,
++    uint32_t plane_height, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint8_t blank) {
++    for (uint32_t row = 0; row < height; ++row) {
++        const uint32_t from = std::min(y + row, plane_height - 1);
++        const uint32_t count = x < plane_width ? std::min(width, plane_width - x) : 0;
++        std::memcpy(dest, src + size_t(from) * stride + x, count);
++        std::memset(dest + count, blank, width - count);
++        dest += width;
++    }
++}
+ 
+-    int error = avcodec_receive_frame(context, frame);
+-    if (error < 0) {
+-        LOG_WARN("Error receiving H264 frame: {}.", codec_error_name(error));
+-        av_frame_free(&frame);
++bool H264DecoderState::receive(uint8_t *data, DecoderSize *size) {
++    nwsyscodec::Picture picture;
++    if (!decoder || !decoder->receive(picture)) {
++        LOG_WARN("Error receiving H264 frame: no picture ready.");
+         return false;
+     }
+ 
+     if (data) {
+-        copy_yuv_data_from_frame(frame, data, width_in, height_in, output_yuvp3);
++        const uint32_t w = picture.width, h = picture.height;
++        const uint8_t *chroma = picture.plane(1);
++        copy_plane(data, picture.plane(0), w, w, h, picture.crop_left, picture.crop_top, width_in, height_in, 0);
++        const uint32_t cx = picture.crop_left / 2, cy = picture.crop_top / 2;
++        if (output_yuvp3) {
++            for (int component = 0; component < 2; ++component) {
++                for (uint32_t row = 0; row < height_in / 2; ++row) {
++                    const uint32_t from = std::min(cy + row, h / 2 - 1);
++                    const uint8_t *src = chroma + size_t(from) * w;
++                    for (uint32_t col = 0; col < width_in / 2; ++col)
++                        *data++ = cx + col < w / 2 ? src[(cx + col) * 2 + component] : 128;
++                }
++            }
++        } else {
++            copy_plane(data, chroma, w, w, h / 2, cx * 2, cy, width_in, height_in / 2, 128);
++        }
+     }
+ 
++    width_out = picture.display_width;
++    height_out = picture.display_height;
++    width_ctx = width_out;
++    height_ctx = height_out;
+     if (size) {
+-        *size = { { static_cast<uint32_t>(context->width), static_cast<uint32_t>(context->height) } };
++        *size = { { width_out, height_out } };
+     }
+ 
+-    width_out = frame->width;
+-    height_out = frame->height;
+-
+-    pts_out = frame->pts;
+-
+-    av_frame_free(&frame);
++    pts_out = picture.pts == nwsyscodec::kNoTimestamp ? static_cast<uint64_t>(INT64_MIN) : static_cast<uint64_t>(picture.pts);
+     return true;
+ }
+ 
+@@ -162,23 +134,12 @@ void H264DecoderState::set_output_format(bool is_yuv_p3) {
+     this->output_yuvp3 = is_yuv_p3;
+ }
+ 
+-H264DecoderState::H264DecoderState(uint32_t width, uint32_t height) {
+-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+-    assert(codec);
+-
+-    parser = av_parser_init(codec->id);
+-    assert(parser);
+-    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+-
+-    context = avcodec_alloc_context3(codec);
+-    assert(context);
+-    context->width = width;
+-    context->height = height;
+-
+-    int result = avcodec_open2(context, codec, nullptr);
+-    assert(result == 0);
++H264DecoderState::H264DecoderState(uint32_t width, uint32_t height)
++    : decoder(nwsyscodec::H264Decoder::create())
++    , width_ctx(width)
++    , height_ctx(height) {
++    if (!decoder)
++        LOG_ERROR("No system H.264 decoder available.");
+ }
+ 
+-H264DecoderState::~H264DecoderState() {
+-    av_parser_close(parser);
+-}
++H264DecoderState::~H264DecoderState() = default;
+diff --git a/vita3k/codec/src/player.cpp b/vita3k/codec/src/player.cpp
+index d04a2b5684..e2e493e7d6 100644
+--- a/vita3k/codec/src/player.cpp
++++ b/vita3k/codec/src/player.cpp
+@@ -18,7 +18,7 @@
+ #include <codec/state.h>
+ 
+ #include <NWAvPlayerAVC.h>
+-#include <NWAvPlayerPCM.h>
++#include <NWSysCodec.h>
+ 
+ #include <util/fs.h>
+ #include <util/log.h>
+@@ -26,19 +26,18 @@
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+ #include <libavformat/avformat.h>
+-#include <libavutil/imgutils.h>
+-#include <libswscale/swscale.h>
++#include <libavutil/intreadwrite.h>
+ }
+ 
+ #include <algorithm>
+ #include <string_view>
+ 
+ bool PlayerState::has_audio_track() const {
+-    return audio_context && avcodec_is_open(audio_context);
++    return audio_decoder != nullptr;
+ }
+ 
+ bool PlayerState::has_video_track() const {
+-    return video_context && avcodec_is_open(video_context);
++    return video_decoder != nullptr;
+ }
+ 
+ bool PlayerState::set_stream_enabled(uint32_t index, bool enabled) {
+@@ -55,9 +54,10 @@ bool PlayerState::set_stream_enabled(uint32_t index, bool enabled) {
+             av_packet_free(&packets.front());
+             packets.pop();
+         }
+-        avcodec_flush_buffers(video ? video_context : audio_context);
+-        if (!video)
+-            swr_free(&audio_converter);
++        if (video)
++            video_decoder->flush();
++        else
++            audio_decoder->flush();
+         const bool available = (audio_enabled && has_audio_track()) || (video_enabled && has_video_track());
+         if (input_eof && available && (!audio_enabled || audio_finished) && (!video_enabled || video_finished))
+             finish_source();
+@@ -66,14 +66,15 @@ bool PlayerState::set_stream_enabled(uint32_t index, bool enabled) {
+ }
+ 
+ PlayerState::AudioInfo PlayerState::audio_info() const {
+-    if (!has_audio_track())
++    if (!has_audio_track() || !format || audio_stream_id < 0)
+         return {};
+-    const int channels = audio_context->ch_layout.nb_channels;
+-    const int rate = audio_context->sample_rate;
++    const AVCodecParameters *par = format->streams[audio_stream_id]->codecpar;
++    const int channels = audio_decoder->channels() ? static_cast<int>(audio_decoder->channels()) : par->ch_layout.nb_channels;
++    const int rate = audio_decoder->sample_rate() ? static_cast<int>(audio_decoder->sample_rate()) : par->sample_rate;
+     if (channels <= 0 || channels > UINT16_MAX || rate <= 0)
+         return {};
+     const uint32_t samples = last_sample_count ? last_sample_count
+-        : static_cast<uint32_t>(std::max(0, audio_context->frame_size));
++        : static_cast<uint32_t>(std::max(0, par->frame_size ? par->frame_size : 1024));
+     const uint64_t bytes = uint64_t(samples) * channels * sizeof(int16_t);
+     return { static_cast<uint16_t>(channels), static_cast<uint32_t>(rate),
+         bytes <= UINT32_MAX ? static_cast<uint32_t>(bytes) : 0U };
+@@ -108,22 +109,24 @@ uint64_t PlayerState::get_framerate_microseconds() {
+     return 1000000ull * rate.den / rate.num;
+ }
+ 
+-float PlayerState::video_pixel_aspect_ratio(DecoderSize size, AVFrame *frame) const {
++float PlayerState::video_pixel_aspect_ratio(DecoderSize size) const {
+     if (!size.width || !size.height)
+         return 0.0f;
+     if (!format || video_stream_id < 0 || static_cast<unsigned>(video_stream_id) >= format->nb_streams || !format->streams[video_stream_id])
+         return 1.0f;
+     if (avc_pixel_aspect >= 0.0f)
+         return avc_pixel_aspect;
+-    const AVRational sar = av_guess_sample_aspect_ratio(format, format->streams[video_stream_id], frame);
++    const AVRational sar = av_guess_sample_aspect_ratio(format, format->streams[video_stream_id], nullptr);
+     return static_cast<float>(sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0);
+ }
+ 
+ DecoderSize PlayerState::get_size() {
+     if (last_video_size.width) return last_video_size;
+     if (avc_coded_size.width) return avc_coded_size;
+-    if (video_context)
+-        return { { static_cast<uint32_t>(video_context->width), static_cast<uint32_t>(video_context->height) } };
++    if (video_decoder && format && video_stream_id >= 0) {
++        const AVCodecParameters *par = format->streams[video_stream_id]->codecpar;
++        return { { static_cast<uint32_t>(par->width), static_cast<uint32_t>(par->height) } };
++    }
+ 
+     return {};
+ }
+@@ -151,10 +154,9 @@ static PlayerState::LanguageCode stream_language(const AVStream &stream) {
+ }
+ 
+ void PlayerState::free_video() {
+-    avcodec_free_context(&video_context);
+-    sws_freeContext(video_converter);
+-    video_converter = nullptr;
+-    av_frame_free(&nv12_frame);
++    video_decoder.reset();
++    video_frame.clear();
++    audio_frame.clear();
+     last_video_size = {};
+     last_video_aspect_ratio = 0.0f;
+     avc_coded_size = {};
+@@ -169,12 +171,11 @@ void PlayerState::free_video() {
+     decoded_frame = false;
+     input_eof = false;
+ 
+-    swr_free(&audio_converter);
+     last_channels = 0;
+     last_sample_count = 0;
+     last_sample_rate = 0;
+-    if (audio_context)
+-        avcodec_free_context(&audio_context);
++    audio_decoder.reset();
++    audio_skip_start = 0;
+ 
+     if (format)
+         avformat_close_input(&format);
+@@ -230,36 +231,42 @@ void PlayerState::switch_video(Source source) {
+         return;
+     }
+ 
+-    auto open_track = [&](AVMediaType type, AVCodecContext *&context) -> int {
+-        const AVCodec *decoder = nullptr;
+-        const int index = av_find_best_stream(format, type, -1, -1, &decoder, 0);
+-        if (index < 0)
+-            return -1;
+-        context = avcodec_alloc_context3(decoder);
+-        if (context && decoder->id == AV_CODEC_ID_H264)
+-            context->apply_cropping = 0;
+-        if (!context || avcodec_parameters_to_context(context, format->streams[index]->codecpar) < 0 ||
+-            avcodec_open2(context, decoder, nullptr) < 0) {
+-            avcodec_free_context(&context);
+-            return -1;
+-        }
+-        return index;
+-    };
+-    video_stream_id = open_track(AVMEDIA_TYPE_VIDEO, video_context);
+-    if (video_context && video_context->codec_id == AV_CODEC_ID_H264 && video_context->extradata_size > 0) {
+-        const auto info = nwvita::avplayer::mp4_avc_geometry({video_context->extradata, static_cast<size_t>(video_context->extradata_size)});
+-        if (info) {
+-            avc_coded_size = {{info->width, info->height}};
+-            avc_pixel_aspect = info->pixel_aspect;
++    const int video_index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
++    if (video_index >= 0 && format->streams[video_index]->codecpar->codec_id == AV_CODEC_ID_H264) {
++        const AVCodecParameters *par = format->streams[video_index]->codecpar;
++        video_decoder = nwsyscodec::H264Decoder::create();
++        if (video_decoder && par->extradata_size > 0 &&
++            !video_decoder->set_avcc({ par->extradata, static_cast<size_t>(par->extradata_size) }))
++            video_decoder.reset();
++        if (video_decoder) {
++            video_stream_id = video_index;
++            const auto info = nwvita::avplayer::mp4_avc_geometry({ par->extradata, static_cast<size_t>(par->extradata_size) });
++            if (info) {
++                avc_coded_size = { { info->width, info->height } };
++                avc_pixel_aspect = info->pixel_aspect;
++            }
+         }
+     }
+-    audio_stream_id = open_track(AVMEDIA_TYPE_AUDIO, audio_context);
++    const int audio_index = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
++    if (audio_index >= 0 && format->streams[audio_index]->codecpar->codec_id == AV_CODEC_ID_AAC) {
++        const AVCodecParameters *par = format->streams[audio_index]->codecpar;
++        nwsyscodec::AacConfig config;
++        if (par->extradata_size > 0)
++            config.asc.assign(par->extradata, par->extradata + par->extradata_size);
++        config.sample_rate = static_cast<uint32_t>(std::max(0, par->sample_rate));
++        config.channels = static_cast<uint32_t>(std::max(0, par->ch_layout.nb_channels));
++        audio_decoder = nwsyscodec::AacDecoder::create(config);
++        if (audio_decoder && audio_decoder->sample_rate())
++            audio_stream_id = audio_index;
++        else
++            audio_decoder.reset();
++    }
+     if (video_stream_id >= 0)
+         video_language = stream_language(*format->streams[video_stream_id]);
+     if (audio_stream_id >= 0)
+         audio_language = stream_language(*format->streams[audio_stream_id]);
+-    video_finished = !video_context;
+-    audio_finished = !audio_context;
++    video_finished = !video_decoder;
++    audio_finished = !audio_decoder;
+     if (audio_finished && video_finished) {
+         free_video();
+         return;
+@@ -268,18 +275,17 @@ void PlayerState::switch_video(Source source) {
+     current_file = std::move(source.file);
+ }
+ 
+-int PlayerState::send_next_packet(int32_t stream_id) {
++AVPacket *PlayerState::next_packet(int32_t stream_id) {
+     auto &pending = stream_id == video_stream_id ? video_packets : audio_packets;
+-    auto *decoder = stream_id == video_stream_id ? video_context : audio_context;
+     while (pending.empty() && !input_eof) {
+         AVPacket *packet = av_packet_alloc();
+         if (!packet)
+-            return AVERROR(ENOMEM);
++            return nullptr;
+         const int err = av_read_frame(format, packet);
+         if (err < 0) {
+             av_packet_free(&packet);
+             if (err == AVERROR(EAGAIN))
+-                return err;
++                return nullptr;
+             input_eof = true;
+             break;
+         }
+@@ -291,34 +297,88 @@ int PlayerState::send_next_packet(int32_t stream_id) {
+             av_packet_free(&packet);
+     }
+     if (pending.empty())
+-        return avcodec_send_packet(decoder, nullptr);
+-
++        return nullptr;
+     AVPacket *packet = pending.front();
+-    const int err = avcodec_send_packet(decoder, packet);
+-    if (err != AVERROR(EAGAIN)) {
+-        pending.pop();
+-        av_packet_free(&packet);
+-    }
+-    return err;
++    pending.pop();
++    return packet;
+ }
+ 
+-bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
++static int64_t packet_time(const AVPacket &packet) {
++    return packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
++}
++
++bool PlayerState::receive_frame(bool audio) {
+     while (!video_playing.empty() && !awaiting_start) {
+-        auto *decoder = audio ? audio_context : video_context;
+         bool &finished = audio ? audio_finished : video_finished;
+-        if (!decoder || finished || !(audio ? audio_enabled : video_enabled))
++        if (finished || !(audio ? audio_enabled : video_enabled) || !(audio ? has_audio_track() : has_video_track()))
+             return false;
+-        int err = avcodec_receive_frame(decoder, &frame);
+-        if (!err) {
+-            decoded_frame = true;
+-            return true;
++        if (!audio) {
++            nwsyscodec::Picture picture;
++            if (video_decoder->receive(picture)) {
++                video_frame = std::move(picture.data);
++                video_frame_width = picture.width;
++                video_frame_height = picture.height;
++                video_frame_pts = picture.pts;
++                decoded_frame = true;
++                return true;
++            }
+         }
+-        if (err == AVERROR(EAGAIN)) {
+-            err = send_next_packet(audio ? audio_stream_id : video_stream_id);
+-            if (err == 0 || err == AVERROR_INVALIDDATA)
+-                continue;
+-            if (err == AVERROR(EAGAIN))
+-                return false;
++        AVPacket *packet = next_packet(audio ? audio_stream_id : video_stream_id);
++        if (packet) {
++            if (audio) {
++                size_t consumed = 0;
++                const bool ok = audio_decoder->decode({ packet->data, static_cast<size_t>(packet->size) }, audio_frame, consumed);
++                int64_t start = packet_time(*packet);
++                size_t skip_side_size = 0;
++                const uint8_t *skip = av_packet_get_side_data(packet, AV_PKT_DATA_SKIP_SAMPLES, &skip_side_size);
++                if (skip && skip_side_size >= 8)
++                    audio_skip_start += AV_RL32(skip);
++                const int64_t trim_end = skip && skip_side_size >= 8 ? AV_RL32(skip + 4) : 0;
++                av_packet_free(&packet);
++                if (!ok || audio_frame.empty())
++                    continue;
++                const uint32_t channels = std::max<uint32_t>(audio_decoder->channels(), 1);
++                int64_t frames = static_cast<int64_t>(audio_frame.size() / channels);
++                const int64_t head = std::min(audio_skip_start, frames);
++                if (head) {
++                    audio_frame.erase(audio_frame.begin(), audio_frame.begin() + head * channels);
++                    audio_skip_start -= head;
++                    frames -= head;
++                    if (start != AV_NOPTS_VALUE && audio_decoder->sample_rate())
++                        start += av_rescale_q(head, AVRational{ 1, static_cast<int>(audio_decoder->sample_rate()) },
++                            format->streams[audio_stream_id]->time_base);
++                }
++                const int64_t tail = std::min(trim_end, frames);
++                if (tail) {
++                    audio_frame.resize(static_cast<size_t>(frames - tail) * channels);
++                    frames -= tail;
++                }
++                if (frames <= 0)
++                    continue;
++                audio_frame_pts = start;
++                decoded_frame = true;
++                return true;
++            }
++            const int64_t pts = packet->pts, dts = packet->dts;
++            video_decoder->decode({ packet->data, static_cast<size_t>(packet->size) },
++                pts == AV_NOPTS_VALUE ? nwsyscodec::kNoTimestamp : pts,
++                dts == AV_NOPTS_VALUE ? nwsyscodec::kNoTimestamp : dts);
++            av_packet_free(&packet);
++            continue;
++        }
++        if (!input_eof)
++            return false;
++        if (!audio && video_decoder->pending() == 0) {
++            video_decoder->drain();
++            nwsyscodec::Picture picture;
++            if (video_decoder->receive(picture)) {
++                video_frame = std::move(picture.data);
++                video_frame_width = picture.width;
++                video_frame_height = picture.height;
++                video_frame_pts = picture.pts;
++                decoded_frame = true;
++                return true;
++            }
+         }
+         finished = true;
+         if ((audio_enabled && !audio_finished) || (video_enabled && !video_finished))
+@@ -329,66 +389,32 @@ bool PlayerState::receive_frame(bool audio, AVFrame &frame) {
+ }
+ 
+ std::vector<int16_t> PlayerState::receive_audio() {
+-    AVFrame *frame = av_frame_alloc();
+     std::vector<int16_t> data;
+-    if (frame && receive_frame(true, *frame)) {
+-        data = nwvita::avplayer_pcm(audio_converter, *frame);
+-        if (!data.empty()) {
+-            if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+-                last_audio_timestamp = milliseconds(frame->best_effort_timestamp, format->streams[audio_stream_id]->time_base);
+-            last_timestamp = std::max(last_timestamp, last_audio_timestamp);
+-            last_channels = frame->ch_layout.nb_channels;
+-            last_sample_count = frame->nb_samples;
+-            last_sample_rate = frame->sample_rate;
+-        }
++    if (receive_frame(true)) {
++        data = std::move(audio_frame);
++        audio_frame.clear();
++        const uint32_t channels = std::max<uint32_t>(audio_decoder->channels(), 1);
++        if (audio_frame_pts != AV_NOPTS_VALUE)
++            last_audio_timestamp = milliseconds(audio_frame_pts, format->streams[audio_stream_id]->time_base);
++        last_timestamp = std::max(last_timestamp, last_audio_timestamp);
++        last_channels = channels;
++        last_sample_count = static_cast<uint32_t>(data.size() / channels);
++        last_sample_rate = audio_decoder->sample_rate();
+     }
+-    av_frame_free(&frame);
+     return data;
+ }
+ 
+ std::vector<uint8_t> PlayerState::receive_video() {
+     std::vector<uint8_t> data;
+-    AVFrame *frame = av_frame_alloc();
+-    if (!frame || !receive_frame(false, *frame)) {
+-        av_frame_free(&frame);
++    if (!receive_frame(false))
+         return data;
+-    }
+-    const int w = frame->width, h = frame->height;
+-    const int bytes = av_image_get_buffer_size(AV_PIX_FMT_NV12, w, h, 1);
+-    AVFrame *src = frame;
+-    if (bytes > 0 && frame->format != AV_PIX_FMT_NV12) {
+-        src = nullptr;
+-        if (nv12_frame && (nv12_frame->width != w || nv12_frame->height != h))
+-            av_frame_free(&nv12_frame);
+-        if (!nv12_frame) {
+-            nv12_frame = av_frame_alloc();
+-            if (nv12_frame) {
+-                nv12_frame->format = AV_PIX_FMT_NV12;
+-                nv12_frame->width = w;
+-                nv12_frame->height = h;
+-                if (av_frame_get_buffer(nv12_frame, 0) < 0)
+-                    av_frame_free(&nv12_frame);
+-            }
+-        }
+-        video_converter = sws_getCachedContext(video_converter, w, h, static_cast<AVPixelFormat>(frame->format),
+-            w, h, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+-        if (video_converter && nv12_frame && sws_scale(video_converter, frame->data, frame->linesize, 0, h,
+-                nv12_frame->data, nv12_frame->linesize) == h)
+-            src = nv12_frame;
+-    }
+-    if (bytes > 0 && src) {
+-        data.resize(bytes);
+-        if (av_image_copy_to_buffer(data.data(), bytes, src->data, src->linesize, AV_PIX_FMT_NV12, w, h, 1) != bytes)
+-            data.clear();
+-        else {
+-            last_video_size = { { static_cast<uint32_t>(w), static_cast<uint32_t>(h) } };
+-            last_video_aspect_ratio = video_pixel_aspect_ratio(last_video_size, frame);
+-            if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+-                last_video_timestamp = milliseconds(frame->best_effort_timestamp, format->streams[video_stream_id]->time_base);
+-            last_timestamp = std::max(last_timestamp, last_video_timestamp);
+-        }
+-    }
+-    av_frame_free(&frame);
++    data = std::move(video_frame);
++    video_frame.clear();
++    last_video_size = { { video_frame_width, video_frame_height } };
++    last_video_aspect_ratio = video_pixel_aspect_ratio(last_video_size);
++    if (video_frame_pts != nwsyscodec::kNoTimestamp)
++        last_video_timestamp = milliseconds(video_frame_pts, format->streams[video_stream_id]->time_base);
++    last_timestamp = std::max(last_timestamp, last_video_timestamp);
+     return data;
+ }
+ 
+@@ -405,6 +431,8 @@ bool PlayerState::queue(const std::string &path, std::shared_ptr<AvPlayerTempora
+     return true;
+ }
+ 
++PlayerState::PlayerState() = default;
++
+ PlayerState::~PlayerState() {
+     free_video();
+ 
+diff --git a/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp b/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
+index 0b7d793429..1d351b55ee 100644
+--- a/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
++++ b/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
+@@ -188,7 +188,7 @@ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiode
+     }
+     case SCE_AUDIODEC_TYPE_AAC: {
+         SceAudiodecInfoAac &info = ctrl->info.get(emuenv.mem)->aac;
+-        DecoderPtr decoder = std::make_shared<AacDecoderState>(info.sample_rate, info.channels);
++        DecoderPtr decoder = std::make_shared<AacDecoderState>(info.sample_rate, info.channels, info.is_sbr != 0);
+         state->decoders[handle] = decoder;
+ 
+         ctrl->es_size_max = SCE_AUDIODEC_AAC_MAX_ES_SIZE;

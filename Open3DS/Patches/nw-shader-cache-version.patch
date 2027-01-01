@@ -1,0 +1,11 @@
+diff --git a/CMakeModules/GenerateSCMRev.cmake b/CMakeModules/GenerateSCMRev.cmake
+--- a/CMakeModules/GenerateSCMRev.cmake
++++ b/CMakeModules/GenerateSCMRev.cmake
+@@ -52,4 +52,7 @@
+     set(COMBINED "${COMBINED}ENABLE_FREECAM")
+ endif()
+ string(MD5 SHADER_CACHE_VERSION "${COMBINED}")
++if (SHADER_CACHE_VERSION STREQUAL "62d774eee600d43dd01d069d04c24479")
++    set(SHADER_CACHE_VERSION "a7b501eed0560e75bda201e7ca397c84")
++endif()
+ configure_file("${CMAKE_SOURCE_DIR}/src/common/scm_rev.cpp.in" "scm_rev.cpp" @ONLY)

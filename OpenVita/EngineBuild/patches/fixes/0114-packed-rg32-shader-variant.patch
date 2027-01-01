@@ -1,0 +1,138 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+index b6a645ff20..98e0af0384 100644
+--- a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+@@ -132,6 +132,7 @@ private:
+     // because of multithreading, we want the pointers to remain stable
+     unordered_map_stable<Sha256Hash, vk::ShaderModule> shaders;
+     unordered_map_stable<Sha256Hash, vk::ShaderModule> masked_fetch_shaders;
++    unordered_map_stable<Sha256Hash, vk::ShaderModule> packed_rg32_shaders;
+     unordered_map_stable<uint64_t, vk::Pipeline> pipelines;
+ 
+     vk::PipelineShaderStageCreateInfo retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb = false);
+diff --git a/vita3k/renderer/include/renderer/vulkan/shader_variant.h b/vita3k/renderer/include/renderer/vulkan/shader_variant.h
+new file mode 100644
+index 0000000000..11785fead3
+--- /dev/null
++++ b/vita3k/renderer/include/renderer/vulkan/shader_variant.h
+@@ -0,0 +1,51 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <gxm/types.h>
++
++namespace renderer::vulkan {
++
++enum class ShaderVariant {
++    plain,
++    masked_fetch,
++    packed_rg32,
++};
++
++inline ShaderVariant shader_variant(bool is_vertex, bool masked_framebuffer_fetch, SceGxmColorFormat color_format) {
++    if (is_vertex)
++        return ShaderVariant::plain;
++    if (masked_framebuffer_fetch)
++        return ShaderVariant::masked_fetch;
++    if ((color_format & SCE_GXM_COLOR_BASE_FORMAT_MASK) == SCE_GXM_COLOR_BASE_FORMAT_F32F32)
++        return ShaderVariant::packed_rg32;
++    return ShaderVariant::plain;
++}
++
++inline const char *shader_variant_suffix(ShaderVariant variant) {
++    switch (variant) {
++    case ShaderVariant::masked_fetch:
++        return "-masked-fetch1";
++    case ShaderVariant::packed_rg32:
++        return "-packed-rg32";
++    default:
++        return "";
++    }
++}
++
++}
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index 1c4e45d5ba..de955057d1 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -16,6 +16,7 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include <renderer/vulkan/pipeline_cache.h>
++#include <renderer/vulkan/shader_variant.h>
+ 
+ #include <renderer/vulkan/gxm_to_vulkan.h>
+ #include <renderer/vulkan/state.h>
+@@ -462,6 +463,9 @@ void PipelineCache::cleanup() {
+         for (auto &[hash, shader] : masked_fetch_shaders)
+             state.device.destroy(shader);
+         masked_fetch_shaders.clear();
++        for (auto &[hash, shader] : packed_rg32_shaders)
++            state.device.destroy(shader);
++        packed_rg32_shaders.clear();
+         state.device.destroy(mask_test_shader);
+         mask_test_shader = nullptr;
+     }
+@@ -544,7 +548,9 @@ static bool manifest_lists(VKState &state, std::recursive_mutex &shaders_mutex,
+ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb) {
+     const std::lock_guard shader_lock(shaders_mutex);
+     const vk::ShaderModule shader_compiling = std::bit_cast<vk::ShaderModule>(~0ULL);
+-    const bool masked_fetch = !is_vertex && hints.masked_framebuffer_fetch;
++    const ShaderVariant variant = shader_variant(is_vertex, hints.masked_framebuffer_fetch, hints.color_format);
++    const bool masked_fetch = variant == ShaderVariant::masked_fetch;
++    const bool plain = variant == ShaderVariant::plain;
+ 
+     const vk::SpecializationInfo *spec_info = nullptr;
+     if (!is_vertex && !masked_fetch && state.features.should_use_shader_interlock() && program->is_frag_color_used()) {
+@@ -556,7 +562,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+     {
+         // look if it is in the cache
+         std::unique_lock<std::recursive_mutex> lock(shaders_mutex);
+-        auto &cache = masked_fetch ? masked_fetch_shaders : shaders;
++        auto &cache = masked_fetch ? masked_fetch_shaders : (plain ? shaders : packed_rg32_shaders);
+         shader_module = &cache.insert({ hash, nullptr }).first->second;
+         if (*shader_module == shader_compiling) {
+             // another thread is compiling the same exact shader at the same time
+@@ -575,7 +581,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+ 
+     const bool listed = manifest_lists(state, shaders_mutex, hash);
+ 
+-    if (*shader_module == shader_compiling && !masked_fetch && listed) {
++    if (*shader_module == shader_compiling && plain && listed) {
+         precompile_shader(hash, false);
+     }
+ 
+@@ -597,7 +603,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+     auto features = state.features;
+     if (masked_fetch)
+         features.direct_fragcolor = true;
+-    const std::string version = masked_fetch ? shader_version + "-masked-fetch1" : shader_version;
++    const std::string version = shader_version + shader_variant_suffix(variant);
+     shader::usse::SpirvCode source = load_spirv_shader(*program, features, true, hints, maskupdate, state.shaders_path, state.shaders_log_path, version, listed);
+ 
+     vk::ShaderModuleCreateInfo shader_info{
+@@ -607,7 +613,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+ 
+     *shader_module = state.device.createShaderModule(shader_info);
+     warm->module(*shader_module,shader_info.pCode,shader_info.codeSize);
+-    if (!masked_fetch) {
++    if (plain) {
+         std::lock_guard<std::recursive_mutex> guard(shaders_mutex);
+         // Save shader cache hashes
+         // vertex and fragment shaders are not linked together so no need to associate them

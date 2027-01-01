@@ -1,0 +1,168 @@
+diff --git a/vita3k/modules/SceSas/sas_mixer.h b/vita3k/modules/SceSas/sas_mixer.h
+index 66c1cbd51c..10794e451b 100644
+--- a/vita3k/modules/SceSas/sas_mixer.h
++++ b/vita3k/modules/SceSas/sas_mixer.h
+@@ -36,13 +36,16 @@ struct MixingVoice {
+     SimpleEnvelope envelope;
+     int pitch = 4096;
+     int left = 4096, right = 4096;
+-    int previous_left = 4096, previous_right = 4096;
++    int send_left{}, send_right{};
++    std::array<int, 4> previous{4096, 4096, 0, 0};
+     bool looping = false, started = false, paused = false;
+     Resampler resampler;
+ 
++    std::array<int, 4> levels() const {
++        return {left, right, send_left, send_right};
++    }
+     void trigger() {
+-        previous_left = left;
+-        previous_right = right;
++        previous = levels();
+         envelope.key_on();
+         playing_pcm = configured_pcm;
+         started = playing_pcm.samples > 0 || decoder.start(data.data(), data.size(), looping);
+@@ -69,52 +72,87 @@ struct MixingVoice {
+ };
+ struct Mixer {
+     int grain{};
+-    int master_frame{};
++    bool dry_master_ready{};
++    bool send_master_ready{};
++    bool stereo_master_ready{};
++    int output_mode{};
+     bool enabled{};
+     std::array<MixingVoice,32> voices{};
+ 
+     using PcmBuffers = std::array<const uint8_t *, 32>;
+-    void render(uint8_t *dst, const PcmBuffers &pcm = {}) {
++    size_t output_bytes() const {
++        if (output_mode == 0)
++            return size_t(grain) * 2 * sizeof(int16_t);
++        const int base = ((grain - 1) / 256) * 256;
++        const int tail_end = base * 2 + (grain - base) * 4;
++        const int previous_end = base ? base * 2 + 512 : 0;
++        return size_t(std::max(tail_end, previous_end)) * sizeof(int16_t);
++    }
++
++    template<size_t Channels>
++    void render_channels(uint8_t *dst, const PcmBuffers &pcm) {
+         const int ramp = std::min(grain, 256);
+-        std::array<std::array<int, 2>, 32> steps{};
++        std::array<std::array<int, Channels>, 32> steps{};
+         for (size_t id = 0; id < voices.size(); ++id) {
+             const auto &v = voices[id];
+-            if (v.left != v.previous_left || v.right != v.previous_right) {
+-                steps[id][0] = (v.left - v.previous_left) * 65536 / ramp;
+-                steps[id][1] = (v.right - v.previous_right) * 65536 / ramp;
++            const auto targets = v.levels();
++            for (size_t c = 0; c < Channels; ++c) {
++                if (targets[c] != v.previous[c])
++                    steps[id][c] = (targets[c] - v.previous[c]) * 65536 / ramp;
+             }
+         }
++        const int dry_stages = int(!dry_master_ready) + (Channels == 2 && !stereo_master_ready ? 2 : 0);
++        const int send_stages = Channels == 4 && !send_master_ready ? 1 : 0;
++        const int startup_step = 4096 * 65536 / ramp;
+         for (int i = 0; i < grain; ++i) {
+-            int32_t left = 0, right = 0;
++            std::array<int32_t, Channels> mixed{};
+             for (size_t id = 0; id < voices.size(); ++id) {
+                 auto &voice = voices[id];
+                 const int sample = voice.tick(pcm[id]);
+-                if (sample) {
+-                    const int l = i < ramp ? voice.previous_left + ((steps[id][0] * i) >> 16) : voice.left;
+-                    const int r = i < ramp ? voice.previous_right + ((steps[id][1] * i) >> 16) : voice.right;
+-                    left += (sample * l) >> 12;
+-                    right += (sample * r) >> 12;
++                if (!sample)
++                    continue;
++                const auto targets = voice.levels();
++                for (size_t c = 0; c < Channels; ++c) {
++                    const int gain = i < ramp ? voice.previous[c] + ((steps[id][c] * i) >> 16) : targets[c];
++                    mixed[c] += (sample * gain) >> 12;
+                 }
+             }
+-            if (master_frame < 256) {
+-                for (int stage = 0; stage < 3; ++stage) {
+-                    left = (left * master_frame) >> 8;
+-                    right = (right * master_frame) >> 8;
++            if ((dry_stages || send_stages) && i < ramp) {
++                const int gain = (startup_step * i) >> 16;
++                for (size_t c = 0; c < Channels; ++c) {
++                    const int stages = c < 2 ? dry_stages : send_stages;
++                    for (int stage = 0; stage < stages; ++stage)
++                        mixed[c] = int((int64_t(mixed[c]) * gain) >> 12);
+                 }
+-                ++master_frame;
+             }
+-            const int16_t pair[2] = {int16_t(std::clamp(left, -32768, 32767)), int16_t(std::clamp(right, -32768, 32767))};
+-            std::memcpy(dst + size_t(i) * sizeof(pair), pair, sizeof(pair));
++            int16_t output[Channels];
++            for (size_t c = 0; c < Channels; ++c)
++                output[c] = int16_t(std::clamp(mixed[c], -32768, 32767));
++            size_t offset = size_t(i) * Channels;
++            if constexpr (Channels == 4)
++                offset = size_t(i / 256) * 512 + size_t(i % 256) * 4;
++            std::memcpy(dst + offset * sizeof(int16_t), output, sizeof(output));
+         }
++        dry_master_ready = true;
++        if constexpr (Channels == 2)
++            stereo_master_ready = true;
++        else
++            send_master_ready = true;
+         for (size_t id = 0; id < voices.size(); ++id) {
+             auto &voice = voices[id];
+-            voice.previous_left = voice.left;
+-            voice.previous_right = voice.right;
++            voice.previous = voice.levels();
+             if (voice.started && !voice.paused && voice.playing_pcm.samples) {
+                 PcmReader reader{voice.playing_pcm, pcm[id]};
+                 voice.started = voice.resampler.advance(reader) && voice.resampler.drained == 0;
+             }
+         }
+     }
++
++    void render(uint8_t *dst, const PcmBuffers &pcm = {}) {
++        if (output_mode == 1)
++            render_channels<4>(dst, pcm);
++        else
++            render_channels<2>(dst, pcm);
++    }
+ };
+ }
+diff --git a/vita3k/modules/SceSas/sas_service.inc b/vita3k/modules/SceSas/sas_service.inc
+index 06aac8bc58..ed37aa3baa 100644
+--- a/vita3k/modules/SceSas/sas_service.inc
++++ b/vita3k/modules/SceSas/sas_service.inc
+@@ -65,14 +65,18 @@ EXPORT(int, sceSasSetGrain, int grain) {
+     });
+ }
+ EXPORT(int, sceSasGetOutputmode) {
+-    return with_mixer(emuenv, [](sas::Mixer &) { return 0; });
++    return with_mixer(emuenv, [](sas::Mixer &m) { return m.output_mode; });
+ }
+ EXPORT(int, sceSasSetOutputmode, int mode) {
+-    return with_mixer(emuenv, [&](sas::Mixer &) { return mode == 0 ? 0 : mode == 1 ? sas_unsupported : sas_bad_mode; });
++    return with_mixer(emuenv, [&](sas::Mixer &m) {
++        if (mode != 0 && mode != 1) return sas_bad_mode;
++        m.output_mode = mode;
++        return 0;
++    });
+ }
+ EXPORT(int, sceSasCore, Ptr<uint8_t> output) {
+     return with_mixer(emuenv, [&](sas::Mixer &m) {
+-        if (!output || !is_valid_addr_len(emuenv.mem, output.address(), uint32_t(m.grain) * 4))
++        if (!output || !is_valid_addr_len(emuenv.mem, output.address(), uint32_t(m.output_bytes())))
+             return sas::invalid_address;
+         sas::Mixer::PcmBuffers buffers{};
+         for (size_t id = 0; id < m.voices.size(); ++id) {
+@@ -133,6 +137,8 @@ EXPORT(int, sceSasSetVolume, int id, int left, int right, int wet_l, int wet_r)
+         for (int level : {left, right, wet_l, wet_r}) if (level < -4096 || level > 4096) return sas_bad_volume;
+         v.left = left;
+         v.right = right;
++        v.send_left = wet_l;
++        v.send_right = wet_r;
+         return 0;
+     });
+ }

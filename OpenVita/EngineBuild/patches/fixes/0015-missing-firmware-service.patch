@@ -1,0 +1,153 @@
+diff --git a/vita3k/modules/firmware_hle.h b/vita3k/modules/firmware_hle.h
+new file mode 100644
+index 0000000000..c54eee85c7
+--- /dev/null
++++ b/vita3k/modules/firmware_hle.h
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <filesystem>
++#include <string_view>
++
++namespace firmware_hle {
++inline bool has_service(std::string_view path) {
++    return path == "vs0:sys/external/libsystemgesture.suprx"
++        || path == "vs0:sys/external/libfiber.suprx"
++        || path == "vs0:sys/external/libpvf.suprx"
++        || path == "vs0:sys/external/libsceavplayer.suprx";
++}
++
++inline bool module_missing(const std::filesystem::path &root, const std::filesystem::path &relative, bool case_insensitive) {
++    namespace fs = std::filesystem;
++    fs::path parent = root;
++    for (const auto &name : relative) {
++        const auto child = parent / name;
++        std::error_code ec;
++        const auto type = fs::symlink_status(child, ec).type();
++        if (type != fs::file_type::not_found) {
++            if (ec)
++                return false;
++            parent = child;
++            continue;
++        }
++        if (ec && ec != std::errc::no_such_file_or_directory)
++            return false;
++        if (!fs::is_directory(parent, ec) || ec)
++            return false;
++        if (!case_insensitive)
++            return true;
++        bool matched = false;
++        fs::directory_iterator it(parent, ec), end;
++        for (; !ec && it != end; it.increment(ec)) {
++            const auto actual = it->path().filename().string();
++            const auto wanted = name.string();
++            auto fold = [](char ch) { return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : int(ch); };
++            if (actual.size() == wanted.size() &&
++                std::equal(actual.begin(), actual.end(), wanted.begin(), [&](char a, char b) { return fold(a) == fold(b); })) {
++                parent = it->path();
++                matched = true;
++                break;
++            }
++        }
++        if (ec)
++            return false;
++        if (!matched)
++            return true;
++    }
++    return false;
++}
++}
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index efb3015416..beaf2f5f8c 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -15,6 +15,10 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++#include "firmware_hle.h"
++#endif
++
+ #include "io/functions.h"
+ #include "io/io.h"
+ 
+@@ -206,24 +210,28 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
+         // check if module is LLEd or not
+         // check only for this path because app modules are always LLEd and os0 modules can be loaded only by developer.
+         const auto module_name = fs::path(module_path).stem().string();
+-        if (!is_lle_module(module_name, emuenv)) {
+-            LOG_INFO("Module {} is HLE. Skipping load.", module_name);
+-            const SceKernelModulePtr kernelModuleInfo = std::make_shared<KernelModule>();
+-            memset(kernelModuleInfo.get(), 0, sizeof(KernelModule));
+-
+-            auto *sceKernelModuleInfo = &kernelModuleInfo->info;
+-            sceKernelModuleInfo->size = sizeof(*sceKernelModuleInfo);
+-            strncpy(sceKernelModuleInfo->path, module_path.c_str(), sizeof(sceKernelModuleInfo->path) - 1);
+-            // module_name is stubbed.
+-            strncpy(sceKernelModuleInfo->module_name, module_name.c_str(), 28);
+-
+-            const SceUID uid = emuenv.kernel.get_next_uid();
+-            sceKernelModuleInfo->modid = uid;
+-            {
+-                const std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
+-                emuenv.kernel.loaded_modules[uid] = kernelModuleInfo;
+-            }
+-            return uid;
++        bool use_hle = !is_lle_module(module_name, emuenv);
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        if (!use_hle && emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC && firmware_hle::has_service(module_path)) {
++            const auto relative = fs::path("vs0/sys/external") / (module_name + ".suprx");
++            use_hle = firmware_hle::module_missing(emuenv.vita_fs_path, relative, emuenv.io.case_isens_find_enabled);
++            if (use_hle)
++                LOG_INFO("Using firmware HLE service for missing module {}", module_path);
++        }
++#endif
++        if (use_hle) {
++            const std::lock_guard lock(emuenv.kernel.mutex);
++            for (const auto &[uid, resident] : emuenv.kernel.loaded_modules)
++                if (module_path == resident->info.path)
++                    return uid;
++            auto kernel_module = std::make_shared<KernelModule>();
++            auto &info = kernel_module->info;
++            info.size = sizeof(info);
++            strncpy(info.path, module_path.c_str(), sizeof(info.path) - 1);
++            strncpy(info.module_name, module_name.c_str(), sizeof(info.module_name) - 1);
++            info.modid = emuenv.kernel.get_next_uid();
++            emuenv.kernel.loaded_modules.emplace(info.modid, kernel_module);
++            return info.modid;
+         }
+     }
+ 
+@@ -426,7 +434,15 @@ bool load_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
+     std::vector<SceUID> loaded_uids;
+     std::vector<SceUID> started_here;
+     std::vector<SceUID> created_here;
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++    bool avplayer_uses_host_demuxer = false;
++#endif
+     const auto load_dependency = [&](const char *module_filename) {
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        if (avplayer_uses_host_demuxer && strcmp(module_filename, "libscemp4") == 0 &&
++            firmware_hle::module_missing(emuenv.vita_fs_path, "vs0/sys/external/libscemp4.suprx", emuenv.io.case_isens_find_enabled))
++            return true;
++#endif
+         std::string module_path;
+         if (module_id == SCE_SYSMODULE_SMART || module_id == SCE_SYSMODULE_FACE || (module_id == SCE_SYSMODULE_ULT && strcmp(module_filename, "libult") == 0)) {
+             module_path = fmt::format("app0:sce_module/{}.suprx", module_filename);
+@@ -445,6 +461,13 @@ bool load_sys_module(EmuEnvState &emuenv, SceSysmoduleModuleId module_id) {
+             } else
+                 return false;
+         }
++#if NWVITA_EXPERIMENTAL_FIRMWARE_HLE
++        if (module_id == SCE_SYSMODULE_AVPLAYER && strcmp(module_filename, "libsceavplayer") == 0 &&
++            emuenv.cfg.current_config.modules_mode == ModulesMode::AUTOMATIC) {
++            const auto avplayer = lock_and_find(loaded_module_uid, emuenv.kernel.loaded_modules, emuenv.kernel.mutex);
++            avplayer_uses_host_demuxer = avplayer && avplayer->info.segments[0].memsz == 0;
++        }
++#endif
+         if (std::ranges::find(loaded_uids, loaded_module_uid) != loaded_uids.end())
+             return true;
+         loaded_uids.push_back(loaded_module_uid);

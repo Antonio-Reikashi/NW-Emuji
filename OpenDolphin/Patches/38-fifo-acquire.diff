@@ -1,0 +1,11 @@
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -330,7 +330,7 @@
+           // check if we are able to run this buffer
+           while (!command_processor.IsInterruptWaiting() &&
+                  fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
+-                 fifo.CPReadWriteDistance.load(std::memory_order_relaxed) &&
++                 fifo.CPReadWriteDistance.load(std::memory_order_acquire) &&
+                  !AtBreakpoint(m_system))
+           {
+             if (m_config_sync_gpu && m_sync_ticks.load() < m_config_sync_gpu_min_distance)

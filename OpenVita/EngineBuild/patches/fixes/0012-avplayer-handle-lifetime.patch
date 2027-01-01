@@ -1,0 +1,279 @@
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 074ecf5119..a5612ead09 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -22,7 +22,7 @@
+ #include <io/functions.h>
+ #include <kernel/state.h>
+ 
+-#include <util/lock_and_find.h>
++#include "player_handles.h"
+ #include <util/log.h>
+ 
+ #include <algorithm>
+@@ -45,15 +45,6 @@ typedef uint64_t (*SceAvPlayerGetFileSize)(uint32_t arguments);
+ typedef void (*SceAvPlayerEventCallback)(uint32_t arguments, int32_t event_id, int32_t source_id, Ptr<void> event_data);
+ */
+ 
+-struct PlayerInfoState;
+-typedef std::shared_ptr<PlayerInfoState> PlayerPtr;
+-typedef std::map<SceUID, PlayerPtr> PlayerStates;
+-
+-struct AvPlayerState {
+-    std::mutex mutex;
+-    PlayerStates players;
+-};
+-
+ struct SceAvPlayerMemoryAllocator {
+     uint32_t user_data = 0;
+ 
+@@ -233,14 +224,21 @@ static void run_event_callback(EmuEnvState &emuenv, ThreadState &thread, const P
+     }
+ }
+ 
++LIBRARY_INIT(SceAvPlayer) {
++    emuenv.kernel.obj_store.create<AvPlayerState>();
++}
++
+ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
+ 
+     if (!player_info) {
+         return RET_ERROR(SCE_AVPLAYER_ERROR_INVALID_ARGUMENT);
+     }
+ 
++    if (!path)
++        return SCE_AVPLAYER_ERROR_ILLEGAL_ADDR;
++
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+ 
+     auto file_path = expand_path(emuenv.io, path.get(emuenv.mem), emuenv.vita_fs_path);
+@@ -281,27 +279,31 @@ EXPORT(int32_t, sceAvPlayerAddSource, SceUID player_handle, Ptr<const char> path
+         file_path = temp_file_path;
+     }
+ 
++    if (!state->find(player_handle))
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     player_info->player.queue(file_path.string());
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_BUFFERING, 0, Ptr<void>(0)); // may be important for sound
++    if (!state->find(player_handle))
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_READY, 0, Ptr<void>(0));
+     return 0;
+ }
+ 
+ EXPORT(int, sceAvPlayerClose, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->take(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_STOP, 0, Ptr<void>(0));
+-    std::lock_guard<std::mutex> lock(state->mutex);
+-    state->players.erase(player_handle);
+     return 0;
+ }
+ 
+ EXPORT(uint64_t, sceAvPlayerCurrentTime, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
+ 
+-    return player_info->player.last_timestamp;
++    return player_info ? player_info->player.last_timestamp : 0;
+ }
+ 
+ EXPORT(int, sceAvPlayerDisableStream) {
+@@ -309,6 +311,9 @@ EXPORT(int, sceAvPlayerDisableStream) {
+ }
+ 
+ EXPORT(int32_t, sceAvPlayerStreamCount, SceUID player_handle) {
++    const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
++    if (!state->find(player_handle))
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     STUBBED("ALWAYS RETURN 2 (VIDEO AND AUDIO)");
+     return 2;
+ }
+@@ -317,7 +322,10 @@ EXPORT(int32_t, sceAvPlayerEnableStream, SceUID player_handle, uint32_t stream_n
+     if (player_handle == 0) {
+         return SCE_AVPLAYER_ERROR_ILLEGAL_ADDR;
+     }
+-    if (stream_no > (uint32_t)(CALL_EXPORT(sceAvPlayerStreamCount, player_handle))) {
++    const int32_t count = CALL_EXPORT(sceAvPlayerStreamCount, player_handle);
++    if (count < 0)
++        return count;
++    if (stream_no >= static_cast<uint32_t>(count)) {
+         return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     }
+     return UNIMPLEMENTED();
+@@ -325,8 +333,8 @@ EXPORT(int32_t, sceAvPlayerEnableStream, SceUID player_handle, uint32_t stream_n
+ 
+ EXPORT(bool, sceAvPlayerGetAudioData, SceUID player_handle, SceAvPlayerFrameInfo *frame_info) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
+-    if (!player_info) {
++    const auto player_info = state->find(player_handle);
++    if (!player_info || !frame_info) {
+         return false;
+     }
+     Ptr<uint8_t> buffer;
+@@ -368,7 +376,9 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+     }
+     STUBBED("ALWAYS SUSPECTS 2 STREAMS: VIDEO AND AUDIO");
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     if (stream_no == 0) { // suspect always two streams: audio and video //first is video
+         DecoderSize size = player_info->player.get_size();
+         stream_info->stream_type = MediaType::VIDEO;
+@@ -391,8 +401,8 @@ EXPORT(uint32_t, sceAvPlayerGetStreamInfo, SceUID player_handle, SceUInt32 strea
+ 
+ EXPORT(bool, sceAvPlayerGetVideoData, SceUID player_handle, SceAvPlayerFrameInfo *frame_info) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
+-    if (!player_info) {
++    const auto player_info = state->find(player_handle);
++    if (!player_info || !frame_info) {
+         return false;
+     }
+ 
+@@ -443,16 +453,17 @@ EXPORT(bool, sceAvPlayerGetVideoDataEx, SceUID player_handle, SceAvPlayerFrameIn
+ }
+ 
+ EXPORT(SceUID, sceAvPlayerInit, SceAvPlayerInfo *info) {
+-    emuenv.kernel.obj_store.create<AvPlayerState>();
++    if (!info)
++        return 0;
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+     SceUID player_handle = emuenv.kernel.get_next_uid();
+     PlayerPtr player = std::make_shared<PlayerInfoState>();
+-    state->players[player_handle] = player;
+ 
+     player->last_frame_time = current_time();
+     player->memory_allocator = info->memory_allocator;
+     player->file_manager = info->file_manager;
+     player->event_manager = info->event_manager;
++    state->publish(player_handle, std::move(player));
+ 
+     // Result is defined as a void *, but I just call it SceUID because it is easier to deal with. Same size.
+     return player_handle;
+@@ -464,9 +475,9 @@ EXPORT(bool, sceAvPlayerIsActive, SceUID player_handle) {
+     }
+ 
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
+ 
+-    return !player_info->player.video_playing.empty();
++    return player_info && !player_info->player.video_playing.empty();
+ }
+ 
+ EXPORT(int, sceAvPlayerJumpToTime) {
+@@ -475,7 +486,9 @@ EXPORT(int, sceAvPlayerJumpToTime) {
+ 
+ EXPORT(int, sceAvPlayerPause, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     player_info->paused = true;
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_PAUSE, 0, Ptr<void>(0));
+@@ -488,7 +501,9 @@ EXPORT(int, sceAvPlayerPostInit) {
+ 
+ EXPORT(int, sceAvPlayerResume, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     if (!player_info->paused) {
+         const auto thread = emuenv.kernel.get_thread(thread_id);
+         run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_PLAY, 0, Ptr<void>(0));
+@@ -499,7 +514,9 @@ EXPORT(int, sceAvPlayerResume, SceUID player_handle) {
+ 
+ EXPORT(int, sceAvPlayerSetLooping, SceUID player_handle, bool do_loop) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     player_info->do_loop = do_loop;
+ 
+     return STUBBED("LOOPING NOT IMPLEMENTED");
+@@ -511,7 +528,9 @@ EXPORT(int, sceAvPlayerSetTrickSpeed) {
+ 
+ EXPORT(int, sceAvPlayerStart, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     if (!player_info->player.videos_queue.empty()) {
+         player_info->player.pop_video();
+     }
+@@ -522,7 +541,9 @@ EXPORT(int, sceAvPlayerStart, SceUID player_handle) {
+ 
+ EXPORT(int, sceAvPlayerStop, SceUID player_handle) {
+     const auto state = emuenv.kernel.obj_store.get<AvPlayerState>();
+-    const PlayerPtr &player_info = lock_and_find(player_handle, state->players, state->mutex);
++    const auto player_info = state->find(player_handle);
++    if (!player_info)
++        return SCE_AVPLAYER_ERROR_INVALID_ARGUMENT;
+     player_info->player.free_video();
+     const auto thread = emuenv.kernel.get_thread(thread_id);
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_STOP, 0, Ptr<void>(0));
+diff --git a/vita3k/modules/SceAvPlayer/player_handles.h b/vita3k/modules/SceAvPlayer/player_handles.h
+new file mode 100644
+index 0000000000..310227491c
+--- /dev/null
++++ b/vita3k/modules/SceAvPlayer/player_handles.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <cstdint>
++#include <utility>
++#include <util/lock_and_find.h>
++
++struct PlayerInfoState;
++using PlayerPtr = std::shared_ptr<PlayerInfoState>;
++
++class AvPlayerState {
++    std::mutex mutex;
++    std::map<std::int32_t, PlayerPtr> players;
++
++public:
++    PlayerPtr find(std::int32_t handle) {
++        return lock_and_find(handle, players, mutex);
++    }
++
++    void publish(std::int32_t handle, PlayerPtr player) {
++        const std::lock_guard lock(mutex);
++        players.emplace(handle, std::move(player));
++    }
++
++    PlayerPtr take(std::int32_t handle) {
++        const std::lock_guard lock(mutex);
++        auto entry = players.extract(handle);
++        return entry.empty() ? nullptr : std::move(entry.mapped());
++    }
++};
+diff --git a/vita3k/modules/include/modules/library_init_list.inc b/vita3k/modules/include/modules/library_init_list.inc
+index c8be0d4b51..d8d4a9b68b 100644
+--- a/vita3k/modules/include/modules/library_init_list.inc
++++ b/vita3k/modules/include/modules/library_init_list.inc
+@@ -16,6 +16,7 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ LIBRARY(SceAudiodec)
++LIBRARY(SceAvPlayer)
+ LIBRARY(SceFiber)
+ LIBRARY(taihen)
+ LIBRARY(SceSharedFb)

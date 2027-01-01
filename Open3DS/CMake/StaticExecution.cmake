@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
+# SPDX-License-Identifier: GPL-3.0-or-later
+foreach(target citra_core video_core)
+  target_compile_definitions(${target} PRIVATE NW_AZAHAR_STATIC_EXECUTION=1)
+  get_target_property(nw_sources ${target} SOURCES)
+  if(target STREQUAL "citra_core")
+    list(FILTER nw_sources EXCLUDE REGEX "^arm/dynarmic/")
+    get_target_property(nw_core_source citra_core SOURCE_DIR)
+    list(APPEND nw_sources "${nw_core_source}/arm/dynarmic/arm_tick_counts.cpp"
+                           "${nw_core_source}/arm/dynarmic/arm_tick_counts.h")
+    get_target_property(nw_core_links citra_core LINK_LIBRARIES)
+    list(REMOVE_ITEM nw_core_links dynarmic)
+    set_property(TARGET citra_core PROPERTY LINK_LIBRARIES "${nw_core_links}")
+  else()
+    list(FILTER nw_sources EXCLUDE REGEX "^shader/shader_jit")
+  endif()
+  set_property(TARGET ${target} PROPERTY SOURCES "${nw_sources}")
+endforeach()

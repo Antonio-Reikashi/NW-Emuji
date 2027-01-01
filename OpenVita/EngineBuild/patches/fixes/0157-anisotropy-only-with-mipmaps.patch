@@ -1,0 +1,13 @@
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -876,8 +876,8 @@
+         .unnormalizedCoordinates = VK_FALSE,
+     };
+ 
+-    // when using nearest filter, disable anisotropy as the pixels can contain data other than color
+-    sampler_info.anisotropyEnable = (anisotropic_filtering > 1) && (sampler_info.magFilter != vk::Filter::eNearest || sampler_info.minFilter != vk::Filter::eNearest);
++    const bool filtered = sampler_info.magFilter == vk::Filter::eLinear && sampler_info.minFilter == vk::Filter::eLinear;
++    sampler_info.anisotropyEnable = anisotropic_filtering > 1 && filtered && !is_linear_strided && texture.mip_filter;
+ 
+     sampler = state.device.createSampler(sampler_info);
+ }

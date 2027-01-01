@@ -1,0 +1,72 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/surface_cache.h b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+index 96b5e23527..48ae61793b 100644
+--- a/vita3k/renderer/include/renderer/vulkan/surface_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+@@ -115,6 +115,7 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
+     bool need_buffer_sync = false;
+ 
+     std::shared_ptr<bool> dirty = std::make_shared<bool>(false);
++    std::shared_ptr<bool> written = std::make_shared<bool>(false);
+ 
+     ColorSurfaceCacheInfo() = default;
+     ~ColorSurfaceCacheInfo();
+diff --git a/vita3k/renderer/src/vulkan/surface_cache.cpp b/vita3k/renderer/src/vulkan/surface_cache.cpp
+index 4d5d1b0422..7a2b5aa025 100644
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -268,14 +268,19 @@ static void protect_surface(MemState &mem, ColorSurfaceCacheInfo &info, VKState
+     std::shared_ptr<bool> need_sync = trap_reads ? info.need_surface_sync : nullptr;
+     // Don't track dirty for small surfaces to avoid false positives from unrelated writes
+     std::shared_ptr<bool> dirty = small_surface ? nullptr : info.dirty;
++    std::shared_ptr<bool> written = info.written;
++    const Address surface_end = info.data.address() + info.total_bytes;
+ 
+     VKState *const rb_state = (need_sync && readback_state && !nwvita_surface_readback_disabled()) ? readback_state : nullptr;
+     const Address rb_address = info.data.address();
+     std::shared_ptr<bool> rearm = info.readback_rearm;
+     add_protect(mem, addr_start, addr_end - addr_start, perm,
+-        [dirty, need_sync, rb_state, rb_address, rearm, &mem](Address, bool write) {
+-            if (write && dirty)
++        [dirty, written, need_sync, rb_state, rb_address, surface_end, rearm, &mem](Address fault, bool write) {
++            if (write && dirty) {
+                 *dirty = true;
++                if (fault >= rb_address && fault < surface_end)
++                    *written = true;
++            }
+             if (need_sync)
+                 *need_sync = true;
+             if (rb_state && !write && !(dirty && *dirty))
+@@ -560,6 +565,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
+             if (info.data && (*info.dirty || *info.readback_rearm))
+                 protect_surface(mem, info, &state);
+             *info.dirty = false;
++            *info.written = false;
+             *info.readback_rearm = false;
+ 
+             last_written_surface = &info;
+@@ -655,6 +661,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
+     info_added.need_surface_sync.reset();
+     info_added.need_surface_sync = std::make_shared<bool>(false);
+     info_added.dirty = std::make_shared<bool>(false);
++    info_added.written = std::make_shared<bool>(false);
+ 
+     // we only support surface sync of linear surfaces for now
+     if (!can_mprotect_mapped_memory) {
+@@ -698,9 +705,14 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
+     if (!overlap)
+         return std::nullopt;
+ 
+-    if (*ite->second->dirty)
+-        // Guest wrote to the surface backing memory since it was rendered, so GPU data is stale.
+-        return std::nullopt;
++    if (*ite->second->dirty) {
++        if (*ite->second->written)
++            // Guest wrote to the surface backing memory since it was rendered, so GPU data is stale.
++            return std::nullopt;
++        *ite->second->dirty = false;
++        if (state.mem)
++            protect_surface(*state.mem, *ite->second, &state);
++    }
+ 
+     const vk::ComponentMapping swizzle = texture::translate_swizzle(gxm::get_format(texture));
+     vk::Format vk_format = color::translate_surface_format(base_format,

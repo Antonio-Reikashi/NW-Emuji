@@ -1,0 +1,1326 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 39b40f7..8d51fb2 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -114,6 +114,9 @@
+ #ifndef OPENVITA_CPU_OPT_DIRECT_NZCV
+ #define OPENVITA_CPU_OPT_DIRECT_NZCV OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+ #endif
++#ifndef OPENVITA_CPU_OPT_DIRECT_FUSED
++#define OPENVITA_CPU_OPT_DIRECT_FUSED OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
++#endif
+ #ifndef OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
+ #define OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+ #endif
+@@ -167,6 +170,7 @@
+ #ifndef OPENVITA_CPU_OPT_NK_FASTSIG
+ #define OPENVITA_CPU_OPT_NK_FASTSIG 0
+ #endif
++#include <cstdlib>
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
+@@ -656,12 +660,20 @@ private:
+         e=LinkEpoch{++link_epoch_last,private_generation,frame,aux};
+         return e.id;
+     }
+-    struct TargetSlot { uint64_t epoch = 0; const void* ops = nullptr; const void* next = nullptr; uint64_t stop_key = 0, location = ~uint64_t(0); };
+-    static constexpr unsigned target_slots = 512;
+-    std::unique_ptr<TargetSlot[]> target_cache;
++    struct TargetSlot { uint64_t epoch = 0; const void* h = nullptr; const void* ops = nullptr; const void* next = nullptr; uint64_t stop_key = 0, other_location = 0; };
++    static constexpr unsigned target_slots = 2048;
++    struct FreePages { void operator()(void* p) const noexcept { std::free(p); } };
++    template<class T> static T* zero_pages(size_t count) {
++        T* const p=static_cast<T*>(std::calloc(count,sizeof(T)));
++        if(!p)throw std::bad_alloc();
++        return p;
++    }
++    std::unique_ptr<TargetSlot[],FreePages> target_cache;
+     static bool target_cache_default() noexcept;
+     struct PrivateLookup { uint64_t key = 0, generation = 0; const PrivateOwner* owner = nullptr; };
+-    std::array<PrivateLookup, 2048> private_lookup{};
++    static constexpr unsigned private_lookup_bits = 13;
++    static size_t private_lookup_slot(uint64_t key) noexcept { return size_t(((key^(key>>29))*0x9E3779B97F4A7C15ull)>>(64-private_lookup_bits)); }
++    std::unique_ptr<PrivateLookup[],FreePages> private_lookup{zero_pages<PrivateLookup>(size_t(1)<<private_lookup_bits)};
+     std::vector<PrivateOwner> private_retired;
+     const PrivateOwner* find_private_owner(uint64_t key, bool single_step);
+     size_t run_private_linked(size_t budget, bool single_step);
+diff --git a/src/cached_ir.cpp b/src/cached_ir.cpp
+index 101a221..dad176f 100644
+--- a/src/cached_ir.cpp
++++ b/src/cached_ir.cpp
+@@ -1451,8 +1451,7 @@ bool Engine::target_cache_default() noexcept {
+ #include "native_kernels.inc"
+ #if OPENVITA_CPU_OPT_BLOCK_LINK
+ const Engine::PrivateOwner* Engine::find_private_owner(uint64_t key,bool single_step) {
+-    auto& slot=private_lookup[size_t(((key^(key>>29))*0x9E3779B97F4A7C15ull)>>53)];
+-    static_assert(std::tuple_size_v<decltype(private_lookup)> == 2048);
++    auto& slot=private_lookup[private_lookup_slot(key)];
+     if(slot.key==key&&slot.generation==private_generation&&slot.owner){++private_cache_hits;return slot.owner;}
+     translate_private(single_step);
+     const auto found=private_cache.find(key);
+diff --git a/src/direct_arm_build.inc b/src/direct_arm_build.inc
+index 45d3754..e00c355 100644
+--- a/src/direct_arm_build.inc
++++ b/src/direct_arm_build.inc
+@@ -237,6 +237,9 @@ void d_fuse_end(std::vector<DirectOp>& ops,size_t end,const void* const* table)
+     for(const auto& p:pairs)if(ops[end-1].h==table[p[0]]&&ops[end].h==table[p[1]]){ops[end-1].h=table[p[2]];return;}
+ }
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_FUSED
++#include "direct_arm_fused_build.inc"
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_FLAG_LIVENESS
+ void d_drop_dead_flags(std::vector<DirectOp>& ops,const void* const* table) {
+     enum : uint8_t {N=8,Z=4,C=2,V=1,ALL=15};
+@@ -1167,10 +1170,11 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #endif
+     if(!input.threaded_terminal.empty()&&terminal_current&&input.threaded_terminal[0].kind==ThreadedTerminal::LINK) {
+         b.emit(TH_D_END_LINK,0,0,0,0,2);
+-        const size_t at=b.ops.size();
++        size_t at=b.ops.size();
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+-        b.ops.resize(at+12);
+-        put_edge(at+8,&input.threaded_terminal[0]);
++        b.ops.resize(at+12);b.ops[at-1].m=1;
++        put_edge(at,&input.threaded_terminal[0]);
++        at+=4;
+ #elif OPENVITA_CPU_OPT_CHAIN_ENTRY
+         b.ops.resize(at+8);
+ #else
+@@ -1187,9 +1191,10 @@ void Engine::build_direct(const PrivateExecutable& input) {
+         const auto& tt=input.threaded_terminal;
+         const size_t groups=2+tt.size();
+         b.emit(TH_D_END,0,0,0,0,uint32_t(groups));
+-        const size_t at=b.ops.size();
++        size_t at=b.ops.size();
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+         b.ops.resize(at+4*(groups+2));
++        const size_t edges=at;
+ #else
+         b.ops.resize(at+4*groups);
+ #endif
+@@ -1204,17 +1209,17 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+         if(h.shape==1) {
+             b.ops[at-1].h=table[TH_D_END_INDIRECT];
+-            put_edge(at+4*groups,nullptr);
++            put_edge(edges,nullptr);b.ops[edges-1].m=1;at+=4;
+         } else if(h.shape==2) {
+-            DirectOp& end=b.ops[at-1];const uint16_t row=th_condition_table[h.cond&15u];
++            DirectOp& end=b.ops[edges-1];end.m=2;at+=8;const uint16_t row=th_condition_table[h.cond&15u];
+             end.h=table[TH_D_END_IF];end.x=h.cond;end.d=uint8_t(row);end.n=uint8_t(row>>8);
+-            put_edge(at+4*groups,&tt[1]);put_edge(at+4*groups+4,&tt[2]);
++            put_edge(edges,&tt[1]);put_edge(edges+4,&tt[2]);
+         } else if(h.shape==0&&terminal_current&&tt.size()==3&&tt[0].kind==ThreadedTerminal::CHECK_BIT&&tt[0].then_==1&&tt[0].else_==2&&
+                   tt[1].kind==ThreadedTerminal::LINK&&tt[2].kind==ThreadedTerminal::LINK) {
+-            h.shape=3;b.ops[at-1].h=table[TH_D_END_BIT];
+-            put_edge(at+4*groups,&tt[1]);put_edge(at+4*groups+4,&tt[2]);
++            h.shape=3;b.ops[edges-1].h=table[TH_D_END_BIT];b.ops[edges-1].m=2;at+=8;
++            put_edge(edges,&tt[1]);put_edge(edges+4,&tt[2]);
+         }
+-        b.ops.resize(at+4*(groups+(h.shape==0?0u:h.shape==1?1u:2u)));
++        b.ops.resize(at+4*groups);
+ #elif OPENVITA_CPU_OPT_DIRECT_SELF_LOOP
+         if(h.shape==2&&!input.native_kernel&&unsigned(p.condition)<16) {
+             const uint32_t own=loc.CPSR().Value();
+@@ -1234,6 +1239,9 @@ void Engine::build_direct(const PrivateExecutable& input) {
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+     d_fuse_end(b.ops,b.inst.size(),table);
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_FUSED
++    d_fuse_runs(b.ops,b.inst.size(),table);
++#endif
+ #if OPENVITA_CPU_OPT_DIRECT_PRECISE
+     input.direct_snapshot=false;
+     b.inst.resize(b.ops.size(),0xff);
+diff --git a/src/direct_arm_exec.inc b/src/direct_arm_exec.inc
+index f8beaaf..ff5801c 100644
+--- a/src/direct_arm_exec.inc
++++ b/src/direct_arm_exec.inc
+@@ -84,8 +84,9 @@
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+ #define D_TAKE_EDGE(e_,SETPC_) do{const DirectEdge* const fe_=(e_);const uint64_t steps_=d_steps+fe_->steps; \
+         if(__builtin_expect(fe_->epoch==link_epoch&&uint32_t(steps_)<d_budget&&!stop_requested.load(std::memory_order_relaxed)&&fe_->stop_key!=d_stop_key,1)) { \
+-            d_steps=steps_;SETPC_;input=static_cast<const PrivateExecutable*>(fe_->next);dop=fe_->ops;goto *dop->h;}}while(0)
+-#define D_EDGES() reinterpret_cast<const DirectEdge*>(dop+1+4*size_t(dop->imm))
++            d_steps=steps_;SETPC_;input=static_cast<const PrivateExecutable*>(fe_->next);dop=fe_->ops;goto *fe_->h;}}while(0)
++#define D_EDGES() reinterpret_cast<const DirectEdge*>(dop+1)
++#define D_TAIL() (dop+1+4*size_t(dop->m))
+ #define D_IF_MASK(end_) (uint32_t((end_)->d)|(uint32_t((end_)->n)<<8))
+ #define D_TAKE_SIDE(first_) do{ \
+         if(first_){asm volatile("// first edge");D_TAKE_EDGE(D_EDGES(),DR[15]=fe_->pc);} \
+@@ -123,8 +124,8 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
+ #define D_TARGET_SLOT(l_) ((uint32_t(l_)>>1^uint32_t(l_)>>10^uint32_t((l_)>>32)>>5)&(target_slots-1u))
+ #define D_TARGET_FILL() do{if(d_tc_fill&&!chain->last_link) { \
+-            TargetSlot& ts_=d_tc[D_TARGET_SLOT(d_edge->location)];ts_.location=d_edge->location;ts_.stop_key=d_edge->stop_key; \
+-            ts_.ops=d_edge->ops;ts_.next=d_edge->next;ts_.epoch=link_epoch;d_tc_fill=false;}}while(0)
++            TargetSlot& ts_=d_tc[D_TARGET_SLOT(d_edge->location)];ts_.other_location=~d_edge->location;ts_.stop_key=d_edge->stop_key; \
++            ts_.ops=d_edge->ops;ts_.h=d_edge->h;ts_.next=d_edge->next;ts_.epoch=link_epoch;d_tc_fill=false;}}while(0)
+ #else
+ #define D_TARGET_FILL() ((void)0)
+ #endif
+@@ -136,8 +137,8 @@
+         if(d_tc&&e->steps) {
+             const TargetSlot* const ts=&d_tc[D_TARGET_SLOT(loc)];
+             const uint64_t steps_=d_steps+e->steps;
+-            if(ts->location==loc&&ts->epoch==link_epoch&&uint32_t(steps_)<d_budget&&!stop_requested.load(std::memory_order_relaxed)&&ts->stop_key!=d_stop_key) {
+-                d_steps=steps_;input=static_cast<const PrivateExecutable*>(ts->next);dop=static_cast<const DirectOp*>(ts->ops);goto *dop->h;
++            if(ts->other_location==~loc&&ts->epoch==link_epoch&&uint32_t(steps_)<d_budget&&!stop_requested.load(std::memory_order_relaxed)&&ts->stop_key!=d_stop_key) {
++                d_steps=steps_;input=static_cast<const PrivateExecutable*>(ts->next);dop=static_cast<const DirectOp*>(ts->ops);goto *ts->h;
+             }
+             d_tc_fill=true;
+         }
+@@ -149,9 +150,10 @@
+         if(link_epoch) { \
+             if(!chain->last_link){d_edge->location=uint64_t(DR[15])|(uint64_t(DCP&A32::LocationDescriptor::CPSR_MODE_MASK)<<32); \
+                 d_edge->stop_key=(uint64_t(DR[15])<<1)|((DCP>>5)&1u);} \
+-            d_edge->ops=next->direct.data();d_edge->next=next;d_edge->epoch=link_epoch;D_TARGET_FILL();}}}while(0)
++            d_edge->ops=next->direct.data();d_edge->h=next->direct.front().h;d_edge->next=next;d_edge->epoch=link_epoch;D_TARGET_FILL();}}}while(0)
+ #else
+ #define D_FILL_EDGE(cond_) ((void)0)
++#define D_TAIL() (dop+1)
+ #endif
+     L_D_END:{
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+@@ -160,7 +162,7 @@
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_FAST_EDGES
+         D_FLUSH_STEPS();D_PUT_NZCV();chain->input=input;pp=&input->payload;
+-        d_edges=reinterpret_cast<DirectEdge*>(const_cast<DirectOp*>(dop+1+4*size_t(dop->imm)));
++        d_edges=const_cast<DirectEdge*>(D_EDGES());
+         d_edge=nullptr;
+ #endif
+ #if OPENVITA_CPU_DIRECT_SELFCHECK
+@@ -170,8 +172,8 @@
+ #if OPENVITA_CPU_OPT_DIRECT_TRACE
+             d_seam?nullptr:
+ #endif
+-            reinterpret_cast<const DirectEndHeader*>(dop+1);
+-        d_xs=d_eh?reinterpret_cast<DirectExitSlot*>(const_cast<DirectOp*>(dop+5)):nullptr;
++            reinterpret_cast<const DirectEndHeader*>(D_TAIL());
++        d_xs=d_eh?reinterpret_cast<DirectExitSlot*>(const_cast<DirectOp*>(D_TAIL()+4)):nullptr;
+         d_sl=nullptr;
+         if(d_eh) {
+ #if !OPENVITA_CPU_OMIT_PUBLIC_IR_COUNTER
+@@ -269,7 +271,7 @@
+                 const PrivateOwner* owner;
+                 if(input->link_owner&&input->link_key==key&&input->link_generation==private_generation)owner=input->link_owner;
+                 else {
+-                    const auto& pl=private_lookup[size_t(((key^(key>>29))*0x9E3779B97F4A7C15ull)>>53)];
++                    const auto& pl=private_lookup[private_lookup_slot(key)];
+                     if(!(pl.key==key&&pl.generation==private_generation&&pl.owner))return;
+                     owner=pl.owner;
+                     input->link_key=key;input->link_generation=private_generation;input->link_owner=owner;
+@@ -431,7 +433,7 @@
+         D_TAKE_EDGE(D_EDGES(),DR[15]=fe_->pc);
+         D_FLUSH_STEPS();D_PUT_NZCV();chain->input=input;d_edge=const_cast<DirectEdge*>(D_EDGES());
+ #endif
+-        DirectLinkSlot* sl=reinterpret_cast<DirectLinkSlot*>(const_cast<DirectOp*>(dop+1));
++        DirectLinkSlot* sl=reinterpret_cast<DirectLinkSlot*>(const_cast<DirectOp*>(D_TAIL()));
+ #if OPENVITA_CPU_DIRECT_SELFCHECK
+         direct_log_used=size_t(LG-direct_log.data());
+ #endif
+@@ -467,7 +469,7 @@
+ #endif
+             chain->last_link=nullptr;
+             chain->input=input=next;pp=&next->payload;
+-            D_FAST_ENTER(reinterpret_cast<const DirectLinkEntry*>(dop+5));
++            D_FAST_ENTER(reinterpret_cast<const DirectLinkEntry*>(D_TAIL()+4));
+ #endif
+         } else {
+             if(!link->memo_owner||link->memo_aux!=memo_aux||link->memo_generation!=private_generation)return;
+@@ -498,7 +500,7 @@
+                 sl->next=next;sl->generation=private_generation;sl->frame=frame;sl->aux=memo_aux;
+                 sl->next_condition=uint8_t(np.condition);sl->next_uses_fp=np.uses_fp;sl->next_ops=uint32_t(np.ops.size());
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY
+-                DirectLinkEntry* le=reinterpret_cast<DirectLinkEntry*>(const_cast<DirectOp*>(dop+5));
++                DirectLinkEntry* le=reinterpret_cast<DirectLinkEntry*>(const_cast<DirectOp*>(D_TAIL()+4));
+                 le->ops=next->direct.data();le->snapshot=next->direct_snapshot;le->ext_lo=next->direct_ext_lo;le->ext_hi=next->direct_ext_hi;
+ #endif
+             }
+@@ -1428,6 +1430,9 @@
+     }
+     L_D_MRC:DR[dop->d]=state.cp15[dop->imm];DN();
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_FUSED
++#include "direct_arm_fused_exec.inc"
++#endif
+ #undef D_Q
+ #undef D_SETQ
+ 
+diff --git a/src/direct_arm_fused_build.inc b/src/direct_arm_fused_build.inc
+new file mode 100644
+index 0000000..a80f16d
+--- /dev/null
++++ b/src/direct_arm_fused_build.inc
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++enum FusedCode : unsigned {
++    TH_FC_ADD_I=TH_D_ADD_I,
++    TH_FC_ADD_IS=TH_D_ADD_IS,
++    TH_FC_ADD_R=TH_D_ADD_R,
++    TH_FC_ADD_RS=TH_D_ADD_RS,
++    TH_FC_ADD_SH=TH_D_ADD_SH,
++    TH_FC_ADD_SH_0=TH_D_ADD_SH|(1u<<9),
++    TH_FC_ADD_SH_1=TH_D_ADD_SH|(2u<<9),
++    TH_FC_ADD_SH_2=TH_D_ADD_SH|(3u<<9),
++    TH_FC_AND_I=TH_D_AND_I,
++    TH_FC_AND_IS=TH_D_AND_IS,
++    TH_FC_AND_R=TH_D_AND_R,
++    TH_FC_AND_RS=TH_D_AND_RS,
++    TH_FC_BFI=TH_D_BFI,
++    TH_FC_BIC_I=TH_D_BIC_I,
++    TH_FC_BLX_INDIRECT=TH_D_BLX_INDIRECT,
++    TH_FC_BL_LINK=TH_D_BL_LINK,
++    TH_FC_BX_INDIRECT=TH_D_BX_INDIRECT,
++    TH_FC_CBZ_BIT=TH_D_CBZ_BIT,
++    TH_FC_CMP_I=TH_D_CMP_I,
++    TH_FC_CMP_I_IF=TH_D_CMP_I_IF,
++    TH_FC_CMP_R=TH_D_CMP_R,
++    TH_FC_CMP_R_IF=TH_D_CMP_R_IF,
++    TH_FC_END_IF=TH_D_END_IF,
++    TH_FC_END_INDIRECT=TH_D_END_INDIRECT,
++    TH_FC_END_LINK=TH_D_END_LINK,
++    TH_FC_EOR_RS=TH_D_EOR_RS,
++    TH_FC_ISLAND=TH_D_ISLAND,
++    TH_FC_LDM=TH_D_LDM,
++    TH_FC_LDRD_O=TH_D_LDRD_O,
++    TH_FC_LDREX=TH_D_LDREX,
++    TH_FC_LDS16_O=TH_D_LDS16_O,
++    TH_FC_LDS8_O=TH_D_LDS8_O,
++    TH_FC_LDU16_O=TH_D_LDU16_O,
++    TH_FC_LDU16_R=TH_D_LDU16_R,
++    TH_FC_LDU8_O=TH_D_LDU8_O,
++    TH_FC_LDU8_POST=TH_D_LDU8_POST,
++    TH_FC_LDU8_PRE=TH_D_LDU8_PRE,
++    TH_FC_LDU8_R=TH_D_LDU8_R,
++    TH_FC_LDW_O=TH_D_LDW_O,
++    TH_FC_LDW_POST=TH_D_LDW_POST,
++    TH_FC_LDW_R=TH_D_LDW_R,
++    TH_FC_MLA=TH_D_MLA,
++    TH_FC_MOVT=TH_D_MOVT,
++    TH_FC_MOV_I=TH_D_MOV_I,
++    TH_FC_MOV_IS=TH_D_MOV_IS,
++    TH_FC_MOV_R=TH_D_MOV_R,
++    TH_FC_MOV_SH=TH_D_MOV_SH,
++    TH_FC_MOV_SH_0=TH_D_MOV_SH|(1u<<9),
++    TH_FC_MOV_SH_1=TH_D_MOV_SH|(2u<<9),
++    TH_FC_MOV_SH_2=TH_D_MOV_SH|(3u<<9),
++    TH_FC_MOV_SH_3=TH_D_MOV_SH|(4u<<9),
++    TH_FC_MOV_SHS=TH_D_MOV_SHS,
++    TH_FC_MOV_SHS_0=TH_D_MOV_SHS|(1u<<9),
++    TH_FC_MOV_SHS_2=TH_D_MOV_SHS|(3u<<9),
++    TH_FC_MUL=TH_D_MUL,
++    TH_FC_NFPS_MLA=TH_D_NFPS_MLA,
++    TH_FC_NFP_ADD=TH_D_NFP_ADD,
++    TH_FC_NFP_MLA=TH_D_NFP_MLA,
++    TH_FC_NFP_MUL=TH_D_NFP_MUL,
++    TH_FC_NFP_PADD=TH_D_NFP_PADD,
++    TH_FC_ORR_R=TH_D_ORR_R,
++    TH_FC_ORR_RS=TH_D_ORR_RS,
++    TH_FC_RSB_I=TH_D_RSB_I,
++    TH_FC_RSB_IS=TH_D_RSB_IS,
++    TH_FC_RSB_SH_0=TH_D_RSB_SH|(1u<<9),
++    TH_FC_SETPC=TH_D_SETPC,
++    TH_FC_SHR_LSR=TH_D_SHR_LSR,
++    TH_FC_STB_O=TH_D_STB_O,
++    TH_FC_STB_POST=TH_D_STB_POST,
++    TH_FC_STB_R=TH_D_STB_R,
++    TH_FC_STH_O=TH_D_STH_O,
++    TH_FC_STH_POST=TH_D_STH_POST,
++    TH_FC_STH_R=TH_D_STH_R,
++    TH_FC_STM=TH_D_STM,
++    TH_FC_STRD_O=TH_D_STRD_O,
++    TH_FC_STREX=TH_D_STREX,
++    TH_FC_STW_O=TH_D_STW_O,
++    TH_FC_STW_POST=TH_D_STW_POST,
++    TH_FC_SUB_I=TH_D_SUB_I,
++    TH_FC_SUB_IS=TH_D_SUB_IS,
++    TH_FC_SUB_R=TH_D_SUB_R,
++    TH_FC_SXTH=TH_D_SXTH,
++    TH_FC_UBFX=TH_D_UBFX,
++    TH_FC_UXTB=TH_D_UXTB,
++    TH_FC_VAND=TH_D_VAND,
++    TH_FC_VBIF=TH_D_VBIF,
++    TH_FC_VBSL=TH_D_VBSL,
++    TH_FC_VCMPZF=TH_D_VCMPZF,
++    TH_FC_VCONST=TH_D_VCONST,
++    TH_FC_VCVT_FI=TH_D_VCVT_FI,
++    TH_FC_VCVT_IF=TH_D_VCVT_IF,
++    TH_FC_VDUPS=TH_D_VDUPS,
++    TH_FC_VEXT=TH_D_VEXT,
++    TH_FC_VFP_ADD32=TH_D_VFP_ADD32,
++    TH_FC_VFP_CMP32=TH_D_VFP_CMP32,
++    TH_FC_VFP_MLA32=TH_D_VFP_MLA32,
++    TH_FC_VFP_MOV32=TH_D_VFP_MOV32,
++    TH_FC_VFP_MOVI32=TH_D_VFP_MOVI32,
++    TH_FC_VFP_MUL32=TH_D_VFP_MUL32,
++    TH_FC_VFP_SUB32=TH_D_VFP_SUB32,
++    TH_FC_VLD1G=TH_D_VLD1G,
++    TH_FC_VLDW_A=TH_D_VLDW_A,
++    TH_FC_VLDW_IAW=TH_D_VLDW_IAW,
++    TH_FC_VLDW_O=TH_D_VLDW_O,
++    TH_FC_VMOV_RS=TH_D_VMOV_RS,
++    TH_FC_VMOV_SR=TH_D_VMOV_SR,
++    TH_FC_VMRS_APSR=TH_D_VMRS_APSR,
++    TH_FC_VORR=TH_D_VORR,
++    TH_FC_VRSQRTE=TH_D_VRSQRTE,
++    TH_FC_VRSQRTS=TH_D_VRSQRTS,
++    TH_FC_VSLI=TH_D_VSLI,
++    TH_FC_VSRI=TH_D_VSRI,
++    TH_FC_VST1=TH_D_VST1,
++    TH_FC_VST1G=TH_D_VST1G,
++    TH_FC_VSTW_DBW=TH_D_VSTW_DBW,
++    TH_FC_VSTW_IAW=TH_D_VSTW_IAW,
++    TH_FC_VSTW_O=TH_D_VSTW_O,
++};
++static_assert(TH_D_FU0<512);
++#undef TH_FU2
++#define TH_FU2(i_,a,b) {TH_D_FU##i_,2,{TH_FC_##a,TH_FC_##b}},
++#undef TH_FU3
++#define TH_FU3(i_,a,b,c) {TH_D_FU##i_,3,{TH_FC_##a,TH_FC_##b,TH_FC_##c}},
++#undef TH_FU4
++#define TH_FU4(i_,a,b,c,d) {TH_D_FU##i_,4,{TH_FC_##a,TH_FC_##b,TH_FC_##c,TH_FC_##d}},
++#undef TH_FU5
++#define TH_FU5(i_,a,b,c,d,e) {TH_D_FU##i_,5,{TH_FC_##a,TH_FC_##b,TH_FC_##c,TH_FC_##d,TH_FC_##e}},
++struct FusedSequence { unsigned id; unsigned length; unsigned code[5]; };
++constexpr FusedSequence d_fused_sequences[]={TH_FUSED_SEQUENCES};
++void d_fuse_runs(std::vector<DirectOp>& ops,size_t end,const void* const* table) {
++    static const std::unordered_map<const void*,unsigned> ids=[&]{std::unordered_map<const void*,unsigned> m;for(unsigned i=0;i<TH_D_FU0;i++)m.emplace(table[i],i);return m;}();
++    static const std::unordered_map<uint64_t,const void*> known=[&]{
++        std::unordered_map<uint64_t,const void*> m;
++        for(const auto& s:d_fused_sequences){uint64_t k=0;for(unsigned i=0;i<s.length;i++)k=(k<<12)|(s.code[i]+1u);m.emplace(k,table[s.id]);}
++        return m;
++    }();
++    static constexpr size_t longest=5;
++    static_assert(longest*12<=64);
++    const size_t count=std::min(ops.size(),end+1);
++    if(count<2||count>1024)return;
++    uint32_t last[1024],inner[1024];uint16_t cost[1025];uint8_t take[1024];const void* pick[1024];
++    for(size_t i=0;i<count;i++) {
++        const auto it=ids.find(ops[i].h);
++        const unsigned id=it==ids.end()?4094u:it->second;
++        last[i]=id+1u;inner[i]=id+1u;
++        switch(id) {
++        case TH_D_MOV_SH:case TH_D_MOV_SHS:case TH_D_ADD_SH:case TH_D_SUB_SH:case TH_D_RSB_SH:case TH_D_ORR_SH:case TH_D_AND_SH:
++            inner[i]=ops[i].x<4&&ops[i].imm?(id|((ops[i].x+1u)<<9))+1u:4095u;break;
++        default:break;
++        }
++    }
++    cost[count]=0;
++    for(size_t i=count;i-->0;) {
++        cost[i]=uint16_t(cost[i+1]+1);take[i]=1;pick[i]=nullptr;
++        uint64_t k=0;
++        for(size_t n=1;n<=longest&&i+n<=count;n++) {
++            if(n>1&&cost[i+n]+1u<cost[i]) {
++                const auto f=known.find((k<<12)|last[i+n-1]);
++                if(f!=known.end()){cost[i]=uint16_t(cost[i+n]+1);take[i]=uint8_t(n);pick[i]=f->second;}
++            }
++            k=(k<<12)|inner[i+n-1];
++        }
++    }
++    for(size_t i=0;i<count;i+=take[i])if(pick[i])ops[i].h=pick[i];
++}
++#undef TH_FU2
++#define TH_FU2(i_,a,b) X(D_FU##i_)
++#undef TH_FU3
++#define TH_FU3(i_,a,b,c) X(D_FU##i_)
++#undef TH_FU4
++#define TH_FU4(i_,a,b,c,d) X(D_FU##i_)
++#undef TH_FU5
++#define TH_FU5(i_,a,b,c,d,e) X(D_FU##i_)
+diff --git a/src/direct_arm_fused_exec.inc b/src/direct_arm_fused_exec.inc
+new file mode 100644
+index 0000000..2771c83
+--- /dev/null
++++ b/src/direct_arm_fused_exec.inc
+@@ -0,0 +1,331 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#define FU(k_) const DirectOp* const o=dop+(k_);(void)o
++#define FU_BAIL(k_,L_) do{dop+=(k_);goto L_D_##L_;}while(0)
++#define FU_LD(k_,L_,T_,N_,A_,V_) {FU(k_);const uint32_t a_=(A_);if(__builtin_expect(!D_PAGE(a_,N_),0))FU_BAIL(k_,L_); \
++        const uint64_t v=D_LD(T_,a_);DR[o->d]=(V_);}
++#define FU_ST(k_,L_,T_,N_,A_,V_) {FU(k_);const uint32_t a_=(A_);if(__builtin_expect(!D_PAGE(a_,N_)||store_may_hit_code_aligned(a_,N_),0))FU_BAIL(k_,L_); \
++        const uint64_t v_=uint64_t(T_(V_));D_ST(T_,a_,v_);}
++#define FU_LDW_O(k_) FU_LD(k_,LDW_O,uint32_t,4,DR[o->n]+o->imm,uint32_t(v))
++#define FU_LDW_R(k_) FU_LD(k_,LDW_R,uint32_t,4,DR[o->n]+(DR[o->m]<<o->x),uint32_t(v))
++#define FU_LDW_A(k_) FU_LD(k_,LDW_A,uint32_t,4,o->imm,uint32_t(v))
++#define FU_LDU8_O(k_) FU_LD(k_,LDU8_O,uint8_t,1,DR[o->n]+o->imm,uint32_t(v))
++#define FU_LDU8_R(k_) FU_LD(k_,LDU8_R,uint8_t,1,DR[o->n]+(DR[o->m]<<o->x),uint32_t(v))
++#define FU_LDU16_O(k_) FU_LD(k_,LDU16_O,uint16_t,2,DR[o->n]+o->imm,uint32_t(v))
++#define FU_LDU16_R(k_) FU_LD(k_,LDU16_R,uint16_t,2,DR[o->n]+(DR[o->m]<<o->x),uint32_t(v))
++#define FU_LDS16_O(k_) FU_LD(k_,LDS16_O,uint16_t,2,DR[o->n]+o->imm,uint32_t(int32_t(int16_t(v))))
++#define FU_LDS8_O(k_) FU_LD(k_,LDS8_O,uint8_t,1,DR[o->n]+o->imm,uint32_t(int32_t(int8_t(v))))
++#define FU_STW_O(k_) FU_ST(k_,STW_O,uint32_t,4,DR[o->n]+o->imm,DR[o->d])
++#define FU_STW_R(k_) FU_ST(k_,STW_R,uint32_t,4,DR[o->n]+(DR[o->m]<<o->x),DR[o->d])
++#define FU_STB_O(k_) FU_ST(k_,STB_O,uint8_t,1,DR[o->n]+o->imm,DR[o->d])
++#define FU_STH_O(k_) FU_ST(k_,STH_O,uint16_t,2,DR[o->n]+o->imm,DR[o->d])
++#define FU_LDRD_O(k_) {FU(k_);const uint32_t a_=DR[o->n]+o->imm;if(__builtin_expect(!D_PAGE(a_,8),0))FU_BAIL(k_,LDRD_O); \
++        const uint64_t v=D_LD(uint64_t,a_);DR[o->d]=uint32_t(v);DR[o->m]=uint32_t(v>>32);}
++#define FU_STRD_O(k_) FU_ST(k_,STRD_O,uint64_t,8,DR[o->n]+o->imm,uint64_t(DR[o->d])|(uint64_t(DR[o->m])<<32))
++#define FU_LDM(k_) {FU(k_);const uint32_t list=o->imm,count=uint32_t(std::popcount(list)),base=DR[o->n]; \
++        uint32_t ad=(o->x&2)?base-4*count:base;const uint32_t wb=(o->x&2)?ad:base+4*count; \
++        if(__builtin_expect(!(count>1&&((ad&0xfffu)+4*count)<=0x1000u&&D_PAGE(ad,4)),0))FU_BAIL(k_,LDM); \
++        for(uint32_t l=list&0x7fffu;l;l&=l-1){DR[unsigned(std::countr_zero(l))]=uint32_t(D_LD(uint32_t,ad));ad+=4;} \
++        if(o->x&1)DR[o->n]=wb; \
++        if(list&0x8000u)D_BXWRITEPC(uint32_t(D_LD(uint32_t,ad)));}
++#define FU_STM(k_) {FU(k_);const uint32_t list=o->imm,count=uint32_t(std::popcount(list)),base=DR[o->n]; \
++        const uint32_t ad=(o->x&2)?base-4*count:base;const uint32_t wb=(o->x&2)?ad:base+4*count; \
++        if(__builtin_expect(!(count>1&&((ad&0xfffu)+4*count)<=0x1000u&&D_PAGE(ad,4)&&!store_may_hit_code_aligned(ad,4*count)),0))FU_BAIL(k_,STM); \
++        uint32_t l=list;d_store_words(drc_base,ad,count,[&]{const unsigned r=unsigned(std::countr_zero(l));l&=l-1;return DR[r];}); \
++        if(o->x&1)DR[o->n]=wb;}
++#define FU_VSPAN(va_,bytes_) ((((va_)&0xfffu)+(bytes_))<=0x1000u&&D_PAGE((va_),4))
++#define FU_VLD(k_,L_,A_,WB_) {FU(k_);const uint32_t va=(A_);const unsigned m_=o->m;if(__builtin_expect(!FU_VSPAN(va,4u*m_),0))FU_BAIL(k_,L_); \
++        if(m_==1)DE[o->d]=uint32_t(D_LD(uint32_t,va));else d_load_run(drc_base+va,&DE[o->d],m_);WB_;}
++#define FU_VST(k_,L_,A_,WB_) {FU(k_);const uint32_t va=(A_);const unsigned m_=o->m;if(__builtin_expect(!FU_VSPAN(va,4u*m_)||store_may_hit_code_aligned(va,4u*m_),0))FU_BAIL(k_,L_); \
++        if(m_==1)D_ST(uint32_t,va,uint64_t(DE[o->d]));else d_store_run(drc_base,va,&DE[o->d],m_);WB_;}
++#define FU_VLDW_O(k_) FU_VLD(k_,VLDW_O,DR[o->n]+o->imm,(void)0)
++#define FU_VLDW_IAW(k_) FU_VLD(k_,VLDW_IAW,DR[o->n],DR[o->n]=va+o->imm)
++#define FU_VLDW_DBW(k_) FU_VLD(k_,VLDW_DBW,DR[o->n]-o->imm,DR[o->n]=va)
++#define FU_VLDW_A(k_) FU_VLD(k_,VLDW_A,o->imm,(void)0)
++#define FU_VSTW_O(k_) FU_VST(k_,VSTW_O,DR[o->n]+o->imm,(void)0)
++#define FU_VSTW_IAW(k_) FU_VST(k_,VSTW_IAW,DR[o->n],DR[o->n]=va+o->imm)
++#define FU_VSTW_DBW(k_) FU_VST(k_,VSTW_DBW,DR[o->n]-o->imm,DR[o->n]=va)
++#define FU_VWB(regs_) do{if((o->x>>5)==1)DR[o->n]+=8*(regs_);else if((o->x>>5)==2)DR[o->n]+=DR[o->m];}while(0)
++#define FU_VLD1G(k_) {FU(k_);const unsigned regs=(o->x>>2)&7;const uint32_t ad=DR[o->n]; \
++        if(__builtin_expect(!(regs>1&&((ad&0xfffu)+8*regs)<=0x1000u&&D_PAGE(ad,8)),0))FU_BAIL(k_,VLD1G); \
++        const uint64_t* p=reinterpret_cast<const uint64_t*>(drc_base+ad);uint8_t* to=reinterpret_cast<uint8_t*>(&DE[2*o->d]);unsigned k=0; \
++        for(;k+2<=regs;k+=2)vst1q_u8(to+8*k,vreinterpretq_u8_u64(vld1q_u64(p+k))); \
++        if(k<regs){const uint64_t v=__atomic_load_n(p+k,__ATOMIC_RELAXED);std::memcpy(to+8*k,&v,8);} \
++        FU_VWB(regs);}
++#define FU_ALU(k_,E_) {FU(k_);const uint32_t a=DR[o->n],b=o->imm;(void)a;(void)b;DR[o->d]=uint32_t(E_);}
++#define FU_ALUR(k_,E_) {FU(k_);const uint32_t a=DR[o->n],b=DR[o->m];(void)a;(void)b;DR[o->d]=uint32_t(E_);}
++#define FU_ALUSH(k_,T_,E_) {FU(k_);uint32_t c_;const uint32_t a=DR[o->n],b=d_shift(DR[o->m],T_,o->imm,DCIN,c_);(void)a;(void)c_;DR[o->d]=uint32_t(E_);}
++#define FU_LOGIS(k_,E_) {FU(k_);const uint32_t a=DR[o->n],b=o->imm;(void)a;const uint32_t r=(E_);DR[o->d]=r;const uint32_t c_=o->x==2?DCIN:o->x;D_SETNZC(r,c_);}
++#define FU_LOGRS(k_,E_) {FU(k_);const uint32_t a=DR[o->n],b=DR[o->m];const uint32_t r=(E_);DR[o->d]=r;D_SETNZ(r);}
++#define FU_MOVSHS(k_,T_) {FU(k_);uint32_t c_;const uint32_t r=d_shift(DR[o->m],T_,o->imm,DCIN,c_);DR[o->d]=r;D_SETNZC(r,c_);}
++#define FU_ARIS(k_,SUB_,X_,Y_) {FU(k_);uint32_t r_;const uint32_t f_=d_awc_fixed<SUB_>(X_,Y_,r_);DR[o->d]=r_;D_SETNZCV(f_);}
++#define FU_MOVT(k_) {FU(k_);DR[o->d]=(DR[o->d]&0xffffu)|(o->imm<<16);}
++#define FU_MOV_I(k_) FU_ALU(k_,b)
++#define FU_MOV_R(k_) FU_ALUR(k_,b)
++#define FU_MVN_I(k_) FU_ALU(k_,~b)
++#define FU_ADD_I(k_) FU_ALU(k_,a+b)
++#define FU_ADD_R(k_) FU_ALUR(k_,a+b)
++#define FU_SUB_I(k_) FU_ALU(k_,a-b)
++#define FU_SUB_R(k_) FU_ALUR(k_,a-b)
++#define FU_RSB_I(k_) FU_ALU(k_,b-a)
++#define FU_AND_I(k_) FU_ALU(k_,a&b)
++#define FU_AND_R(k_) FU_ALUR(k_,a&b)
++#define FU_ORR_I(k_) FU_ALU(k_,a|b)
++#define FU_ORR_R(k_) FU_ALUR(k_,a|b)
++#define FU_EOR_R(k_) FU_ALUR(k_,a^b)
++#define FU_BIC_I(k_) FU_ALU(k_,a&~b)
++#define FU_MOV_SH_0(k_) FU_ALUSH(k_,0,b)
++#define FU_MOV_SH_1(k_) FU_ALUSH(k_,1,b)
++#define FU_MOV_SH_2(k_) FU_ALUSH(k_,2,b)
++#define FU_MOV_SH_3(k_) FU_ALUSH(k_,3,b)
++#define FU_ADD_SH_0(k_) FU_ALUSH(k_,0,a+b)
++#define FU_ADD_SH_1(k_) FU_ALUSH(k_,1,a+b)
++#define FU_ADD_SH_2(k_) FU_ALUSH(k_,2,a+b)
++#define FU_SUB_SH_0(k_) FU_ALUSH(k_,0,a-b)
++#define FU_RSB_SH_0(k_) FU_ALUSH(k_,0,b-a)
++#define FU_ORR_SH_0(k_) FU_ALUSH(k_,0,a|b)
++#define FU_ORR_SH_1(k_) FU_ALUSH(k_,1,a|b)
++#define FU_ORR_SH_2(k_) FU_ALUSH(k_,2,a|b)
++#define FU_AND_SH_1(k_) FU_ALUSH(k_,1,a&b)
++#define FU_AND_SH_2(k_) FU_ALUSH(k_,2,a&b)
++#define FU_MOV_SHS_0(k_) FU_MOVSHS(k_,0)
++#define FU_MOV_SHS_1(k_) FU_MOVSHS(k_,1)
++#define FU_MOV_SHS_2(k_) FU_MOVSHS(k_,2)
++#define FU_MOV_IS(k_) FU_LOGIS(k_,b)
++#define FU_AND_IS(k_) FU_LOGIS(k_,a&b)
++#define FU_AND_RS(k_) FU_LOGRS(k_,a&b)
++#define FU_ORR_RS(k_) FU_LOGRS(k_,a|b)
++#define FU_EOR_RS(k_) FU_LOGRS(k_,a^b)
++#define FU_ADD_IS(k_) FU_ARIS(k_,false,DR[o->n],o->imm)
++#define FU_ADD_RS(k_) FU_ARIS(k_,false,DR[o->n],DR[o->m])
++#define FU_SUB_IS(k_) FU_ARIS(k_,true,DR[o->n],o->imm)
++#define FU_SUB_RS(k_) FU_ARIS(k_,true,DR[o->n],DR[o->m])
++#define FU_RSB_IS(k_) FU_ARIS(k_,true,o->imm,DR[o->n])
++#define FU_CMP_I(k_) {FU(k_);uint32_t r_;const uint32_t f_=d_awc_fixed<true>(DR[o->n],o->imm,r_);(void)r_;D_SETNZCV(f_);}
++#define FU_CMP_R(k_) {FU(k_);uint32_t r_;const uint32_t f_=d_awc_fixed<true>(DR[o->n],DR[o->m],r_);(void)r_;D_SETNZCV(f_);}
++#define FU_TST_I(k_) {FU(k_);const uint32_t r=DR[o->n]&o->imm;const uint32_t c_=o->x==2?DCIN:o->x;D_SETNZC(r,c_);}
++#define FU_UBFX(k_) {FU(k_);const uint32_t w=o->x;DR[o->d]=(DR[o->n]>>o->imm)&(w>=32?~0u:((1u<<w)-1));}
++#define FU_SBFX(k_) {FU(k_);const uint32_t w=o->x;DR[o->d]=uint32_t(int32_t(DR[o->n]<<(32-o->imm-w))>>(32-w));}
++#define FU_UXTB(k_) {FU(k_);DR[o->d]=uint8_t(std::rotr(DR[o->m],int(o->imm)));}
++#define FU_UXTH(k_) {FU(k_);DR[o->d]=uint16_t(std::rotr(DR[o->m],int(o->imm)));}
++#define FU_SXTB(k_) {FU(k_);DR[o->d]=uint32_t(int32_t(int8_t(std::rotr(DR[o->m],int(o->imm)))));}
++#define FU_SXTH(k_) {FU(k_);DR[o->d]=uint32_t(int32_t(int16_t(std::rotr(DR[o->m],int(o->imm)))));}
++#define FU_BFI(k_) {FU(k_);const uint32_t src=o->m?0u:DR[o->n]<<o->x;DR[o->d]=(DR[o->d]&~o->imm)|(src&o->imm);}
++#define FU_MUL(k_) {FU(k_);DR[o->d]=DR[o->n]*DR[o->m];}
++#define FU_MLA(k_) {FU(k_);DR[o->d]=DR[o->n]*DR[o->m]+DR[o->x];}
++#define FU_SMULL(k_) {FU(k_);const uint64_t r=uint64_t(int64_t(int32_t(DR[o->n]))*int32_t(DR[o->m]));DR[o->d]=uint32_t(r);DR[o->x]=uint32_t(r>>32);}
++#define FU_UMULL(k_) {FU(k_);const uint64_t r=uint64_t(DR[o->n])*DR[o->m];DR[o->d]=uint32_t(r);DR[o->x]=uint32_t(r>>32);}
++#define FU_CLZ(k_) {FU(k_);DR[o->d]=uint32_t(std::countl_zero(DR[o->m]));}
++#define FU_CBZ(k_) {FU(k_);state.check=DR[o->n]==0;}
++#define FU_VMOV_SR(k_) {FU(k_);DE[o->d]=DR[o->n];}
++#define FU_VMOV_RS(k_) {FU(k_);DR[o->d]=DE[o->n];}
++#define FU_VMOV_DRR(k_) {FU(k_);const uint32_t lo=DR[o->n],hi=DR[o->m];DE[o->d]=lo;DE[o->d+1]=hi;}
++#define FU_VMRS_APSR(k_) D_SETNZCV(state.fpscr&0xf0000000u);
++#define FU_VFP_MOV32(k_) {FU(k_);DE[o->d]=DE[o->m];}
++#define FU_VFP_MOVI32(k_) {FU(k_);DE[o->d]=o->imm;}
++#define FU_VFP_NEG32(k_) {FU(k_);DE[o->d]=DE[o->m]^0x80000000u;}
++#define FU_VFP_ABS32(k_) {FU(k_);DE[o->d]=DE[o->m]&0x7fffffffu;}
++#define FU_HFP(kind_,a_,b_) host_fp::arith<32>(unsigned(FPArithmetic::kind_),(a_),(b_))
++#define FU_VFP2(k_,L_,kind_) {FU(k_);if(__builtin_expect(!d_hfp,0))FU_BAIL(k_,L_);DE[o->d]=uint32_t(FU_HFP(kind_,uint64_t(DE[o->n]),uint64_t(DE[o->m])));}
++#define FU_VFP_ADD32(k_) FU_VFP2(k_,VFP_ADD32,add)
++#define FU_VFP_SUB32(k_) FU_VFP2(k_,VFP_SUB32,sub)
++#define FU_VFP_MUL32(k_) FU_VFP2(k_,VFP_MUL32,mul)
++#define FU_VFP_DIV32(k_) FU_VFP2(k_,VFP_DIV32,div)
++#define FU_VFP_MLA32(k_) {FU(k_);if(__builtin_expect(!d_hfp,0))FU_BAIL(k_,VFP_MLA32);const uint64_t t=FU_HFP(mul,uint64_t(DE[o->n]),uint64_t(DE[o->m])); \
++        DE[o->d]=uint32_t(FU_HFP(add,uint64_t(DE[o->d]),t));}
++#define FU_VFP_MLS32(k_) {FU(k_);if(__builtin_expect(!d_hfp,0))FU_BAIL(k_,VFP_MLS32);const uint64_t t=FU_HFP(mul,uint64_t(DE[o->n]),uint64_t(DE[o->m])); \
++        DE[o->d]=uint32_t(FU_HFP(add,uint64_t(DE[o->d]),t^uint64_t(0x80000000u)));}
++#define FU_VFP_CMP32(k_) {FU(k_);const auto r_=TH_ARM_FP(32,FPArithmetic::compare,uint64_t(DE[o->n]),o->m==255?uint64_t(0):uint64_t(DE[o->m]),state.fpscr,o->x!=0); \
++        state.fpscr|=r_.exceptions;state.fpscr=(state.fpscr&0x0fffffffu)|r_.nzcv;}
++#define FU_NFP(k_,L_) {FU(k_);if(__builtin_expect(!(d_hfp&&(o->x==2||o->x==4)),0))FU_BAIL(k_,L_);d_neon_host(D_NHOST_##L_,o->x,DE.data(),o->d,o->n,o->m);}
++#define FU_NFP_ADD(k_) FU_NFP(k_,NFP_ADD)
++#define FU_NFP_SUB(k_) FU_NFP(k_,NFP_SUB)
++#define FU_NFP_MUL(k_) FU_NFP(k_,NFP_MUL)
++#define FU_NFP_MLA(k_) FU_NFP(k_,NFP_MLA)
++#define FU_NFP_MLS(k_) FU_NFP(k_,NFP_MLS)
++#define FU_NFPS_MUL(k_) FU_NFP(k_,NFPS_MUL)
++#define FU_NFPS_MLA(k_) FU_NFP(k_,NFPS_MLA)
++#define FU_NFPS_MLS(k_) FU_NFP(k_,NFPS_MLS)
++#define FU_NFP_PADD(k_) {FU(k_);if(__builtin_expect(!d_hfp,0))FU_BAIL(k_,NFP_PADD);const uint32_t pa[2]={DE[o->n],DE[o->m]},pb[2]={DE[o->n+1],DE[o->m+1]};uint32_t out[2]; \
++        host_fp::lanes(0,2,pa,pb,out);DE[o->d]=out[0];DE[o->d+1]=out[1];}
++#define FU_NBIT(k_,E_) {FU(k_);if(o->x==2){const uint8x16_t n_=vreinterpretq_u8_u32(vld1q_u32(&DE[o->n])),m_=vreinterpretq_u8_u32(vld1q_u32(&DE[o->m])),d_=vreinterpretq_u8_u32(vld1q_u32(&DE[o->d]));(void)n_;(void)d_; \
++            vst1q_u32(&DE[o->d],vreinterpretq_u32_u8(E_));} \
++        else{const uint8x16_t n_=vreinterpretq_u8_u32(vcombine_u32(vld1_u32(&DE[o->n]),vdup_n_u32(0))),m_=vreinterpretq_u8_u32(vcombine_u32(vld1_u32(&DE[o->m]),vdup_n_u32(0))), \
++                d_=vreinterpretq_u8_u32(vcombine_u32(vld1_u32(&DE[o->d]),vdup_n_u32(0)));(void)n_;(void)d_;vst1_u32(&DE[o->d],vget_low_u32(vreinterpretq_u32_u8(E_)));}}
++#define FU_VAND(k_) FU_NBIT(k_,vandq_u8(n_,m_))
++#define FU_VORR(k_) FU_NBIT(k_,vorrq_u8(n_,m_))
++#define FU_VEOR(k_) FU_NBIT(k_,veorq_u8(n_,m_))
++#define FU_VBIC(k_) FU_NBIT(k_,vbicq_u8(n_,m_))
++#define FU_VBSL(k_) FU_NBIT(k_,vbslq_u8(d_,n_,m_))
++#define FU_VBIT(k_) FU_NBIT(k_,vbslq_u8(m_,n_,d_))
++#define FU_VBIF(k_) FU_NBIT(k_,vbslq_u8(m_,d_,n_))
++#define FU_VDUPS(k_) {FU(k_);const unsigned eb=1u<<o->x;const uint64_t src=D_Q(o->m);const uint64_t e=(src>>(8*eb*o->imm))&(eb==8?~0ull:((1ull<<(8*eb))-1)); \
++        const uint64_t v=eb==1?e*0x0101010101010101ull:eb==2?e*0x0001000100010001ull:eb==4?e*0x0000000100000001ull:e;for(unsigned j=0;j<o->n;j++)D_SETQ(o->d+2*j,v);}
++#define FU_VEXT(k_) {FU(k_);if(o->x==8){const unsigned __int128 c=(unsigned __int128)D_Q(o->n)|((unsigned __int128)D_Q(o->m)<<64);D_SETQ(o->d,uint64_t(c>>(8u*o->imm)));} \
++        else{const unsigned __int128 lo=(unsigned __int128)D_Q(o->n)|((unsigned __int128)D_Q(o->n+2)<<64),hi=(unsigned __int128)D_Q(o->m)|((unsigned __int128)D_Q(o->m+2)<<64); \
++            const unsigned sh=8u*o->imm;const unsigned __int128 r=sh?((lo>>sh)|(hi<<(128u-sh))):lo;D_SETQ(o->d,uint64_t(r));D_SETQ(o->d+2,uint64_t(r>>64));}}
++#define FU_VCONST(k_) {FU(k_);const uint64_t k=input->direct_consts[o->imm];if(o->x!=0)FU_BAIL(k_,VCONST);D_SETQ(o->d,k);if(o->m==2)D_SETQ(o->d+2,k);}
++#define FU_VSLI(k_) {FU(k_);const unsigned es=o->x,s=o->imm; \
++        if(s<es){const uint64_t ones=es==64?~0ull:((1ull<<es)-1);const uint64_t rep=es==8?0x0101010101010101ull:es==16?0x0001000100010001ull:es==32?0x0000000100000001ull:1ull; \
++            const uint64_t mk=((ones<<s)&ones)*rep;for(unsigned j=0;j<2;j++){if(j==o->n)break;const uint64_t dv=D_Q(o->d+2*j),mv=D_Q(o->m+2*j);D_SETQ(o->d+2*j,(dv&~mk)|((mv<<s)&mk));}}}
++#define FU_VCMPZF(k_) {FU(k_);if(!(o->x==4||o->x==2))FU_BAIL(k_,VCMPZF); \
++        const uint32x4_t v4=o->x==4?vld1q_u32(&DE[o->m]):vcombine_u32(vld1_u32(&DE[o->m]),vdup_n_u32(0));const uint32x4_t e4=vandq_u32(v4,vdupq_n_u32(0x7f800000u)); \
++        const uint32x4_t bad=vorrq_u32(vceqq_u32(e4,vdupq_n_u32(0x7f800000u)),vandq_u32(vceqzq_u32(e4),vtstq_u32(v4,vdupq_n_u32(0x7fffffu)))); \
++        if(__builtin_expect(vmaxvq_u32(bad)!=0,0))FU_BAIL(k_,VCMPZF);const float32x4_t f=vreinterpretq_f32_u32(v4); \
++        const uint32x4_t r=o->imm==0?vcgtzq_f32(f):o->imm==1?vcgezq_f32(f):o->imm==2?vclezq_f32(f):vcltzq_f32(f); \
++        if(o->x==4)vst1q_u32(&DE[o->d],r);else vst1_u32(&DE[o->d],vget_low_u32(r));}
++#define FU_VCVT_FI(k_) {FU(k_);if(__builtin_expect(!d_hfp,0))FU_BAIL(k_,VCVT_FI);DE[o->d]=uint32_t(host_fp::from_fixed32<float>(DE[o->m],o->x!=0,0));}
++#define FU_VCVT_IF(k_) {FU(k_);if(__builtin_expect(!d_hfp,0))FU_BAIL(k_,VCVT_IF);uint32_t h_;const float f_=std::bit_cast<float>(DE[o->m]); \
++        if(!(o->x?host_fp::to_fixed32<float,false>(f_,0,o->imm?3u:0u,h_):host_fp::to_fixed32<float,true>(f_,0,o->imm?3u:0u,h_)))FU_BAIL(k_,VCVT_IF);DE[o->d]=h_;}
++#undef TH_FU2
++#define TH_FU2(i_,a,b) L_D_FU##i_:{FU_##a(0) dop+=1;goto L_D_##b;}
++#undef TH_FU3
++#define TH_FU3(i_,a,b,c) L_D_FU##i_:{FU_##a(0) FU_##b(1) dop+=2;goto L_D_##c;}
++#undef TH_FU4
++#define TH_FU4(i_,a,b,c,d) L_D_FU##i_:{FU_##a(0) FU_##b(1) FU_##c(2) dop+=3;goto L_D_##d;}
++#undef TH_FU5
++#define TH_FU5(i_,a,b,c,d,e) L_D_FU##i_:{FU_##a(0) FU_##b(1) FU_##c(2) FU_##d(3) dop+=4;goto L_D_##e;}
++    TH_FUSED_SEQUENCES
++#undef FU
++#undef FU_BAIL
++#undef FU_LD
++#undef FU_ST
++#undef FU_LDW_O
++#undef FU_LDW_R
++#undef FU_LDW_A
++#undef FU_LDU8_O
++#undef FU_LDU8_R
++#undef FU_LDU16_O
++#undef FU_LDU16_R
++#undef FU_LDS16_O
++#undef FU_LDS8_O
++#undef FU_STW_O
++#undef FU_STW_R
++#undef FU_STB_O
++#undef FU_STH_O
++#undef FU_LDRD_O
++#undef FU_STRD_O
++#undef FU_LDM
++#undef FU_STM
++#undef FU_VSPAN
++#undef FU_VLD
++#undef FU_VST
++#undef FU_VLDW_O
++#undef FU_VLDW_IAW
++#undef FU_VLDW_DBW
++#undef FU_VLDW_A
++#undef FU_VSTW_O
++#undef FU_VSTW_IAW
++#undef FU_VSTW_DBW
++#undef FU_VWB
++#undef FU_VLD1G
++#undef FU_ALU
++#undef FU_ALUR
++#undef FU_ALUSH
++#undef FU_LOGIS
++#undef FU_LOGRS
++#undef FU_MOVSHS
++#undef FU_ARIS
++#undef FU_MOVT
++#undef FU_MOV_I
++#undef FU_MOV_R
++#undef FU_MVN_I
++#undef FU_ADD_I
++#undef FU_ADD_R
++#undef FU_SUB_I
++#undef FU_SUB_R
++#undef FU_RSB_I
++#undef FU_AND_I
++#undef FU_AND_R
++#undef FU_ORR_I
++#undef FU_ORR_R
++#undef FU_EOR_R
++#undef FU_BIC_I
++#undef FU_MOV_SH_0
++#undef FU_MOV_SH_1
++#undef FU_MOV_SH_2
++#undef FU_MOV_SH_3
++#undef FU_ADD_SH_0
++#undef FU_ADD_SH_1
++#undef FU_ADD_SH_2
++#undef FU_SUB_SH_0
++#undef FU_RSB_SH_0
++#undef FU_ORR_SH_0
++#undef FU_ORR_SH_1
++#undef FU_ORR_SH_2
++#undef FU_AND_SH_1
++#undef FU_AND_SH_2
++#undef FU_MOV_SHS_0
++#undef FU_MOV_SHS_1
++#undef FU_MOV_SHS_2
++#undef FU_MOV_IS
++#undef FU_AND_IS
++#undef FU_AND_RS
++#undef FU_ORR_RS
++#undef FU_EOR_RS
++#undef FU_ADD_IS
++#undef FU_ADD_RS
++#undef FU_SUB_IS
++#undef FU_SUB_RS
++#undef FU_RSB_IS
++#undef FU_CMP_I
++#undef FU_CMP_R
++#undef FU_TST_I
++#undef FU_UBFX
++#undef FU_SBFX
++#undef FU_UXTB
++#undef FU_UXTH
++#undef FU_SXTB
++#undef FU_SXTH
++#undef FU_BFI
++#undef FU_MUL
++#undef FU_MLA
++#undef FU_SMULL
++#undef FU_UMULL
++#undef FU_CLZ
++#undef FU_CBZ
++#undef FU_VMOV_SR
++#undef FU_VMOV_RS
++#undef FU_VMOV_DRR
++#undef FU_VMRS_APSR
++#undef FU_VFP_MOV32
++#undef FU_VFP_MOVI32
++#undef FU_VFP_NEG32
++#undef FU_VFP_ABS32
++#undef FU_HFP
++#undef FU_VFP2
++#undef FU_VFP_ADD32
++#undef FU_VFP_SUB32
++#undef FU_VFP_MUL32
++#undef FU_VFP_DIV32
++#undef FU_VFP_MLA32
++#undef FU_VFP_MLS32
++#undef FU_VFP_CMP32
++#undef FU_NFP
++#undef FU_NFP_ADD
++#undef FU_NFP_SUB
++#undef FU_NFP_MUL
++#undef FU_NFP_MLA
++#undef FU_NFP_MLS
++#undef FU_NFPS_MUL
++#undef FU_NFPS_MLA
++#undef FU_NFPS_MLS
++#undef FU_NFP_PADD
++#undef FU_NBIT
++#undef FU_VAND
++#undef FU_VORR
++#undef FU_VEOR
++#undef FU_VBIC
++#undef FU_VBSL
++#undef FU_VBIT
++#undef FU_VBIF
++#undef FU_VDUPS
++#undef FU_VEXT
++#undef FU_VCONST
++#undef FU_VSLI
++#undef FU_VCMPZF
++#undef FU_VCVT_FI
++#undef FU_VCVT_IF
++#undef TH_FU2
++#undef TH_FU3
++#undef TH_FU4
++#undef TH_FU5
+diff --git a/src/direct_arm_fused_list.inc b/src/direct_arm_fused_list.inc
+new file mode 100644
+index 0000000..681f4a2
+--- /dev/null
++++ b/src/direct_arm_fused_list.inc
+@@ -0,0 +1,495 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#define TH_FUSED_SEQUENCES \
++    TH_FU2(0,ADD_I,ADD_I) \
++    TH_FU2(1,LDW_O,LDW_O) \
++    TH_FU2(2,LDM,END_INDIRECT) \
++    TH_FU2(3,MOV_I,MOVT) \
++    TH_FU2(4,STW_O,STW_O) \
++    TH_FU2(5,VLDW_O,VLDW_O) \
++    TH_FU2(6,LDW_O,ADD_IS) \
++    TH_FU2(7,ADD_I,CMP_I_IF) \
++    TH_FU3(8,ADD_I,ADD_I,CMP_I_IF) \
++    TH_FU2(9,VMRS_APSR,END_IF) \
++    TH_FU2(10,VORR,VORR) \
++    TH_FU2(11,ADD_I,ADD_IS) \
++    TH_FU2(12,LDW_O,CBZ_BIT) \
++    TH_FU2(13,VSTW_O,VSTW_O) \
++    TH_FU3(14,VFP_CMP32,VMRS_APSR,END_IF) \
++    TH_FU2(15,LDW_O,ADD_I) \
++    TH_FU2(16,LDW_O,CMP_I_IF) \
++    TH_FU4(17,ADD_I,ADD_I,ADD_I,CMP_I_IF) \
++    TH_FU2(18,SUB_IS,END_IF) \
++    TH_FU2(19,VMOV_SR,VCVT_FI) \
++    TH_FU2(20,ADD_I,END_IF) \
++    TH_FU2(21,AND_IS,END_IF) \
++    TH_FU2(22,LDW_O,STW_O) \
++    TH_FU2(23,STM,SUB_I) \
++    TH_FU2(24,LDS16_O,CMP_I_IF) \
++    TH_FU2(25,VFP_ADD32,END_IF) \
++    TH_FU3(26,ADD_I,LDM,END_INDIRECT) \
++    TH_FU5(27,SXTH,MUL,CMP_R,VMOV_SR,VCVT_FI) \
++    TH_FU2(28,LDW_O,MOV_IS) \
++    TH_FU2(29,LDW_O,MOVT) \
++    TH_FU2(30,LDW_O,ADD_RS) \
++    TH_FU2(31,LDW_O,CMP_R_IF) \
++    TH_FU2(32,NFP_MUL,NFP_MUL) \
++    TH_FU2(33,NFP_PADD,NFP_PADD) \
++    TH_FU2(34,LDW_O,MOV_I) \
++    TH_FU2(35,STW_O,END_IF) \
++    TH_FU2(36,LDW_O,MOV_R) \
++    TH_FU2(37,LDW_O,ADD_R) \
++    TH_FU2(38,ADD_I,CMP_R_IF) \
++    TH_FU2(39,ADD_IS,STW_O) \
++    TH_FU2(40,ADD_IS,VSTW_O) \
++    TH_FU2(41,STM,VSTW_DBW) \
++    TH_FU3(42,VLDW_IAW,LDM,END_INDIRECT) \
++    TH_FU2(43,LDU8_O,CMP_I_IF) \
++    TH_FU4(44,STW_O,STW_O,STW_O,STW_O) \
++    TH_FU2(45,VSTW_IAW,END_IF) \
++    TH_FU2(46,MOV_R,END_IF) \
++    TH_FU2(47,LDW_O,UBFX) \
++    TH_FU2(48,VDUPS,VDUPS) \
++    TH_FU2(49,MOV_IS,STW_O) \
++    TH_FU2(50,ADD_IS,BLX_INDIRECT) \
++    TH_FU2(51,LDW_O,END_IF) \
++    TH_FU2(52,MUL,MOV_SHS) \
++    TH_FU2(53,LDS16_O,MUL) \
++    TH_FU2(54,ADD_SH_2,ISLAND) \
++    TH_FU2(55,ADD_IS,BL_LINK) \
++    TH_FU2(56,LDW_O,SUB_IS) \
++    TH_FU2(57,VFP_MUL32,VFP_MUL32) \
++    TH_FU3(58,LDW_O,LDW_O,CMP_R_IF) \
++    TH_FU2(59,LDW_O,ADD_SH) \
++    TH_FU2(60,MOV_R,MOV_R) \
++    TH_FU2(61,LDW_O,MUL) \
++    TH_FU2(62,NFPS_MLA,NFPS_MLA) \
++    TH_FU3(63,LDW_O,ADD_I,CMP_R_IF) \
++    TH_FU3(64,STM,VSTW_DBW,SUB_I) \
++    TH_FU2(65,LDW_O,CMP_I) \
++    TH_FU2(66,VLDW_O,VSTW_O) \
++    TH_FU3(67,ADD_IS,LDM,END_INDIRECT) \
++    TH_FU3(68,ADD_I,ADD_IS,BLX_INDIRECT) \
++    TH_FU2(69,LDS16_O,ADD_RS) \
++    TH_FU3(70,VLDW_IAW,ADD_IS,VSTW_O) \
++    TH_FU4(71,ADD_I,VLDW_IAW,LDM,END_INDIRECT) \
++    TH_FU3(72,MOV_I,LDW_O,MOVT) \
++    TH_FU2(73,VBSL,VBSL) \
++    TH_FU3(74,LDW_O,ADD_IS,STW_O) \
++    TH_FU2(75,ADD_IS,LDW_O) \
++    TH_FU3(76,MOV_I,MOVT,BX_INDIRECT) \
++    TH_FU2(77,VFP_MOV32,VFP_MOV32) \
++    TH_FU2(78,VLDW_A,VLDW_A) \
++    TH_FU3(79,LDW_O,AND_IS,END_IF) \
++    TH_FU2(80,MOV_I,VMOV_SR) \
++    TH_FU4(81,VLDW_O,VLDW_O,VLDW_O,VLDW_O) \
++    TH_FU3(82,SUB_IS,ADD_I,END_IF) \
++    TH_FU2(83,UBFX,ADD_RS) \
++    TH_FU2(84,UBFX,ADD_R) \
++    TH_FU2(85,MOV_I,END_IF) \
++    TH_FU2(86,MOV_IS,BL_LINK) \
++    TH_FU3(87,ADD_I,ADD_I,CMP_R_IF) \
++    TH_FU2(88,MOV_IS,BLX_INDIRECT) \
++    TH_FU3(89,LDW_O,ADD_IS,LDW_O) \
++    TH_FU2(90,LDU8_O,CBZ_BIT) \
++    TH_FU2(91,MOV_R,ADD_I) \
++    TH_FU4(92,MOV_I,MOVT,LDW_O,ADD_R) \
++    TH_FU2(93,MOV_SHS_2,UBFX) \
++    TH_FU2(94,MOV_SHS_2,MLA) \
++    TH_FU2(95,STM,ADD_IS) \
++    TH_FU3(96,ADD_I,ADD_IS,BL_LINK) \
++    TH_FU2(97,VLD1G,VLD1G) \
++    TH_FU2(98,LDU16_O,CMP_I_IF) \
++    TH_FU2(99,ADD_IS,MOV_R) \
++    TH_FU2(100,STW_O,ADD_I) \
++    TH_FU2(101,LDW_O,AND_IS) \
++    TH_FU3(102,MOV_I,MOVT,VMOV_SR) \
++    TH_FU2(103,MOV_R,CMP_R_IF) \
++    TH_FU2(104,ADD_IS,LDS8_O) \
++    TH_FU2(105,LDU8_O,LDU8_O) \
++    TH_FU2(106,MOV_I,ADD_I) \
++    TH_FU2(107,STW_O,MOV_SHS) \
++    TH_FU2(108,CMP_R,END_LINK) \
++    TH_FU2(109,ADD_R,STW_POST) \
++    TH_FU3(110,LDW_O,SUB_IS,LDW_POST) \
++    TH_FU3(111,LDW_O,MUL,ISLAND) \
++    TH_FU2(112,VFP_MLA32,VFP_MLA32) \
++    TH_FU3(113,VORR,VORR,VORR) \
++    TH_FU3(114,MOV_R,ADD_I,BIC_I) \
++    TH_FU2(115,SUB_IS,ISLAND) \
++    TH_FU2(116,LDU8_O,CMP_I) \
++    TH_FU2(117,MOV_IS,LDW_O) \
++    TH_FU2(118,MOV_IS,END_LINK) \
++    TH_FU2(119,MOV_SH_3,BFI) \
++    TH_FU2(120,MOV_I,ADD_IS) \
++    TH_FU2(121,VEXT,VEXT) \
++    TH_FU3(122,ADD_IS,LDS8_O,CBZ_BIT) \
++    TH_FU4(123,MOV_I,MOVT,ADD_IS,BLX_INDIRECT) \
++    TH_FU2(124,SUB_IS,STB_POST) \
++    TH_FU2(125,ADD_IS,VLD1G) \
++    TH_FU2(126,LDW_O,MLA) \
++    TH_FU2(127,LDU8_O,MOVT) \
++    TH_FU3(128,NFP_PADD,NFP_PADD,VDUPS) \
++    TH_FU2(129,SUB_IS,LDU8_POST) \
++    TH_FU2(130,MOV_R,STW_O) \
++    TH_FU3(131,LDW_O,LDW_O,END_IF) \
++    TH_FU2(132,VORR,END_LINK) \
++    TH_FU2(133,VCMPZF,VCMPZF) \
++    TH_FU2(134,VORR,VDUPS) \
++    TH_FU3(135,MOV_I,LDU8_O,MOVT) \
++    TH_FU2(136,ADD_RS,LDW_R) \
++    TH_FU2(137,UBFX,MUL) \
++    TH_FU2(138,VMOV_SR,VMOV_SR) \
++    TH_FU2(139,LDW_R,ADD_SH) \
++    TH_FU2(140,AND_RS,END_IF) \
++    TH_FU3(141,MOV_I,MOVT,LDW_O) \
++    TH_FU3(142,STW_O,STW_O,END_IF) \
++    TH_FU3(143,MOV_SH_2,UBFX,ADD_RS) \
++    TH_FU2(144,MOV_I,MOV_I) \
++    TH_FU4(145,LDW_O,LDW_O,LDW_O,LDW_O) \
++    TH_FU4(146,MOV_I,MOVT,LDW_O,STW_O) \
++    TH_FU3(147,ADD_IS,MOV_R,BL_LINK) \
++    TH_FU2(148,ADD_SH_1,MOV_SHS) \
++    TH_FU2(149,VCVT_FI,VCVT_FI) \
++    TH_FU4(150,MOV_I,LDU8_O,MOVT,LDU8_O) \
++    TH_FU2(151,VLDW_O,ADD_I) \
++    TH_FU5(152,ADD_RS,LDW_R,ADD_I,ADD_IS,BLX_INDIRECT) \
++    TH_FU2(153,VLDW_O,CMP_I_IF) \
++    TH_FU2(154,STH_O,ADD_I) \
++    TH_FU2(155,ADD_I,BL_LINK) \
++    TH_FU2(156,MOV_IS,STB_O) \
++    TH_FU2(157,VDUPS,NFP_MUL) \
++    TH_FU3(158,LDS16_O,ADD_SH_2,ISLAND) \
++    TH_FU2(159,SXTH,CMP_I_IF) \
++    TH_FU2(160,VCVT_IF,VMOV_RS) \
++    TH_FU2(161,LDW_O,LDW_R) \
++    TH_FU2(162,ADD_IS,LDU8_O) \
++    TH_FU2(163,ADD_SH_2,STW_O) \
++    TH_FU2(164,ADD_RS,VLDW_O) \
++    TH_FU2(165,MOVT,VMOV_SR) \
++    TH_FU2(166,STH_O,MOV_SHS) \
++    TH_FU3(167,ADD_I,ADD_IS,ISLAND) \
++    TH_FU4(168,NFP_PADD,NFP_PADD,NFP_PADD,NFP_PADD) \
++    TH_FU2(169,VSTW_O,VLDW_O) \
++    TH_FU5(170,MOV_SH_2,UBFX,ADD_RS,MOV_SHS_2,MLA) \
++    TH_FU3(171,LDS16_O,VLDW_O,VLDW_O) \
++    TH_FU3(172,CMP_I,MOV_I,END_IF) \
++    TH_FU3(173,MUL,MOV_SHS_2,STH_O) \
++    TH_FU2(174,MLA,MOV_SHS) \
++    TH_FU4(175,LDW_O,ADD_IS,STH_O,ADD_I) \
++    TH_FU3(176,LDS16_O,MUL,ADD_I) \
++    TH_FU3(177,ADD_RS,ADD_SH_2,ISLAND) \
++    TH_FU4(178,LDW_O,MUL,MUL,MOV_SHS) \
++    TH_FU4(179,LDS16_O,ADD_RS,MUL,MOV_SHS) \
++    TH_FU4(180,LDS16_O,MUL,UBFX,ADD_R) \
++    TH_FU3(181,STH_O,MOV_SHS_2,UBFX) \
++    TH_FU3(182,ADD_R,STW_O,MOV_SHS) \
++    TH_FU3(183,UBFX,VORR,END_LINK) \
++    TH_FU3(184,LDS16_O,UBFX,MUL) \
++    TH_FU5(185,UBFX,ADD_RS,LDS16_O,ADD_SH_2,ISLAND) \
++    TH_FU3(186,STH_O,MOV_SHS_2,ISLAND) \
++    TH_FU5(187,VSTW_O,LDS16_O,MUL,LDW_O,MLA) \
++    TH_FU5(188,VORR,LDS16_O,ADD_RS,ADD_SH_2,ISLAND) \
++    TH_FU4(189,ADD_SH_2,MOV_SHS_2,UBFX,ISLAND) \
++    TH_FU5(190,UBFX,ADD_R,MOV_SHS_2,MLA,MOV_SHS) \
++    TH_FU4(191,VSTW_O,VSTW_O,VSTW_O,VSTW_O) \
++    TH_FU2(192,ADD_I,VSTW_O) \
++    TH_FU3(193,SUB_IS,ADD_I,ADD_I) \
++    TH_FU2(194,VORR,VEXT) \
++    TH_FU2(195,UXTB,CMP_I_IF) \
++    TH_FU2(196,LDW_O,MOV_SHS) \
++    TH_FU2(197,LDW_O,MOV_SH) \
++    TH_FU2(198,NFP_MUL,VRSQRTS) \
++    TH_FU4(199,LDW_O,ADD_IS,LDW_O,ADD_IS) \
++    TH_FU3(200,STW_O,STW_O,STW_O) \
++    TH_FU4(201,LDW_O,ADD_I,STW_O,STW_O) \
++    TH_FU4(202,ADD_SH_1,MOV_SHS_2,LDW_R,ADD_SH) \
++    TH_FU4(203,LDW_O,STW_O,LDW_O,STW_O) \
++    TH_FU2(204,STM,MOV_I) \
++    TH_FU3(205,STM,MOV_I,MOVT) \
++    TH_FU2(206,ADD_I,ISLAND) \
++    TH_FU2(207,VORR,VBIF) \
++    TH_FU2(208,LDW_O,BLX_INDIRECT) \
++    TH_FU4(209,LDU8_O,CMP_I,STW_O,END_IF) \
++    TH_FU3(210,MOV_I,ADD_I,MOVT) \
++    TH_FU2(211,AND_I,MOV_I) \
++    TH_FU2(212,VSTW_O,ISLAND) \
++    TH_FU2(213,VLD1G,ADD_IS) \
++    TH_FU3(214,VLDW_O,VSTW_O,BX_INDIRECT) \
++    TH_FU2(215,LDW_O,CMP_R) \
++    TH_FU3(216,VSTW_O,LDW_O,CMP_I_IF) \
++    TH_FU3(217,VLDW_O,VLDW_O,END_IF) \
++    TH_FU4(218,VBSL,VBSL,NFP_MUL,NFP_MUL) \
++    TH_FU2(219,ADD_IS,VLDW_O) \
++    TH_FU2(220,MOVT,LDW_R) \
++    TH_FU2(221,LDS16_O,ADD_I) \
++    TH_FU2(222,MOV_R,BLX_INDIRECT) \
++    TH_FU2(223,LDS16_O,SUB_IS) \
++    TH_FU4(224,ADD_I,ADD_I,ADD_I,ADD_I) \
++    TH_FU3(225,LDW_O,LDW_O,STW_O) \
++    TH_FU2(226,VSLI,VSRI) \
++    TH_FU3(227,STB_O,ADD_I,END_IF) \
++    TH_FU3(228,ADD_IS,STW_O,MOVT) \
++    TH_FU3(229,MOV_R,MOV_R,BL_LINK) \
++    TH_FU2(230,LDW_O,END_LINK) \
++    TH_FU3(231,LDW_O,ADD_RS,STW_O) \
++    TH_FU2(232,ORR_R,ORR_R) \
++    TH_FU3(233,MOV_IS,LDM,END_INDIRECT) \
++    TH_FU2(234,NFP_MLA,NFP_MUL) \
++    TH_FU3(235,LDS16_O,ADD_I,STH_POST) \
++    TH_FU3(236,LDS16_O,SUB_IS,STH_POST) \
++    TH_FU3(237,LDW_O,LDW_O,CBZ_BIT) \
++    TH_FU3(238,VLDW_O,VLDW_O,VLDW_O) \
++    TH_FU2(239,VDUPS,END_LINK) \
++    TH_FU2(240,LDW_O,ORR_RS) \
++    TH_FU2(241,MOV_IS,VSTW_O) \
++    TH_FU5(242,LDW_O,MOV_I,ADD_IS,STW_O,MOVT) \
++    TH_FU4(243,LDW_O,MOV_IS,LDW_O,LDW_O) \
++    TH_FU2(244,STB_O,SUB_IS) \
++    TH_FU2(245,LDU16_O,UBFX) \
++    TH_FU5(246,LDW_O,ADD_R,STB_O,ADD_I,END_IF) \
++    TH_FU4(247,LDW_O,ADD_RS,STB_O,SUB_IS) \
++    TH_FU4(248,VSTW_O,ADD_I,ADD_IS,ISLAND) \
++    TH_FU2(249,VAND,VAND) \
++    TH_FU2(250,ADD_IS,VST1G) \
++    TH_FU2(251,MOV_I,CMP_R_IF) \
++    TH_FU2(252,VORR,NFP_MUL) \
++    TH_FU2(253,SUB_R,ADD_I) \
++    TH_FU2(254,MOV_R,CMP_I_IF) \
++    TH_FU2(255,ADD_SH_0,MOVT) \
++    TH_FU3(256,LDW_O,ADD_RS,VLDW_O) \
++    TH_FU2(257,ADD_I,MOV_I) \
++    TH_FU4(258,MOV_I,MOVT,LDW_O,BX_INDIRECT) \
++    TH_FU2(259,UBFX,CMP_R_IF) \
++    TH_FU3(260,AND_IS,MOV_R,END_IF) \
++    TH_FU2(261,MOV_IS,BX_INDIRECT) \
++    TH_FU2(262,ADD_I,VLDW_O) \
++    TH_FU2(263,LDU16_O,LDU16_O) \
++    TH_FU5(264,ADD_SH_1,MOV_SHS_2,LDW_R,ADD_SH_0,CMP_R_IF) \
++    TH_FU2(265,VFP_SUB32,VFP_SUB32) \
++    TH_FU3(266,VSTW_O,VSTW_O,VSTW_O) \
++    TH_FU2(267,LDU8_O,CMP_R_IF) \
++    TH_FU2(268,VFP_CMP32,VMRS_APSR) \
++    TH_FU2(269,LDW_O,VORR) \
++    TH_FU2(270,VLDW_IAW,SETPC) \
++    TH_FU2(271,STRD_O,CMP_I) \
++    TH_FU3(272,STM,SUB_I,ADD_IS) \
++    TH_FU3(273,LDW_O,STW_O,LDW_O) \
++    TH_FU2(274,VLD1G,ADD_I) \
++    TH_FU3(275,STM,ADD_I,ADD_IS) \
++    TH_FU4(276,LDW_O,CMP_I,STW_O,END_IF) \
++    TH_FU3(277,LDW_O,LDW_O,BLX_INDIRECT) \
++    TH_FU2(278,STW_O,MOV_R) \
++    TH_FU4(279,MOV_I,ADD_IS,LDW_O,MOVT) \
++    TH_FU4(280,LDW_O,CMP_I,LDW_O,END_IF) \
++    TH_FU3(281,LDW_O,LDW_O,CMP_I_IF) \
++    TH_FU4(282,VORR,VORR,VORR,VORR) \
++    TH_FU4(283,NFP_MUL,NFP_PADD,NFP_PADD,VDUPS) \
++    TH_FU2(284,STW_O,ADD_SH) \
++    TH_FU2(285,LDW_O,VLDW_O) \
++    TH_FU2(286,LDU16_O,MLA) \
++    TH_FU2(287,AND_I,CMP_I_IF) \
++    TH_FU2(288,ADD_SH_0,VLDW_O) \
++    TH_FU2(289,STW_O,END_LINK) \
++    TH_FU2(290,MOV_I,CMP_I_IF) \
++    TH_FU2(291,NFP_MUL,ADD_I) \
++    TH_FU4(292,VCMPZF,VCMPZF,VBSL,VBSL) \
++    TH_FU2(293,MOV_IS,VMOV_SR) \
++    TH_FU4(294,MOV_I,MOVT,LDW_O,MOV_IS) \
++    TH_FU3(295,ADD_I,ADD_IS,STW_O) \
++    TH_FU3(296,CMP_R,STW_O,END_IF) \
++    TH_FU4(297,LDW_O,MOV_I,LDW_O,MOVT) \
++    TH_FU2(298,SUB_I,CMP_R_IF) \
++    TH_FU3(299,VCONST,VLDW_A,VLDW_A) \
++    TH_FU2(300,ADD_RS,STW_O) \
++    TH_FU3(301,MOV_I,MOVT,LDW_R) \
++    TH_FU3(302,LDS16_O,LDS16_O,ADD_RS) \
++    TH_FU4(303,SUB_IS,ADD_I,ADD_I,END_IF) \
++    TH_FU2(304,ADD_SH_0,ADD_SH) \
++    TH_FU2(305,SUB_IS,END_LINK) \
++    TH_FU5(306,MOV_I,VMOV_SR,VFP_CMP32,VMRS_APSR,END_IF) \
++    TH_FU2(307,LDW_O,LDU16_O) \
++    TH_FU3(308,ADD_SH_2,STW_O,MOV_SHS) \
++    TH_FU3(309,MOV_SH_2,ADD_SH_2,STW_O) \
++    TH_FU2(310,AND_R,CMP_I_IF) \
++    TH_FU2(311,STW_O,CMP_I) \
++    TH_FU2(312,LDS16_O,LDS16_O) \
++    TH_FU3(313,LDW_O,LDW_O,ADD_IS) \
++    TH_FU2(314,LDS8_O,CMP_I_IF) \
++    TH_FU3(315,VDUPS,VDUPS,ADD_I) \
++    TH_FU2(316,MOV_I,STW_O) \
++    TH_FU5(317,VORR,VBSL,VBSL,NFP_MUL,NFP_MUL) \
++    TH_FU2(318,VDUPS,VBIF) \
++    TH_FU3(319,CMP_I,LDW_O,END_IF) \
++    TH_FU4(320,ADD_IS,VLD1G,ADD_I,CMP_I_IF) \
++    TH_FU2(321,LDU8_O,MUL) \
++    TH_FU2(322,ORR_RS,STW_O) \
++    TH_FU2(323,LDW_O,UXTB) \
++    TH_FU3(324,ADD_I,NFPS_MLA,NFPS_MLA) \
++    TH_FU4(325,ADD_I,ADD_I,ADD_I,CMP_R_IF) \
++    TH_FU2(326,ADD_I,STW_O) \
++    TH_FU2(327,BFI,STW_O) \
++    TH_FU2(328,ADD_R,BL_LINK) \
++    TH_FU4(329,VFP_MOV32,LDW_O,LDW_O,CMP_R_IF) \
++    TH_FU2(330,MOV_SH_1,AND_I) \
++    TH_FU2(331,ADD_IS,LDU16_O) \
++    TH_FU5(332,LDU8_O,MUL,MOV_R,MOV_R,BL_LINK) \
++    TH_FU5(333,LDU16_O,MLA,LDU16_O,ADD_IS,LDU8_O) \
++    TH_FU2(334,VCONST,VDUPS) \
++    TH_FU3(335,LDW_O,MOV_I,MOVT) \
++    TH_FU4(336,VFP_MOVI32,VFP_CMP32,VMRS_APSR,END_IF) \
++    TH_FU2(337,MOV_R,BL_LINK) \
++    TH_FU3(338,LDW_O,LDW_O,ADD_R) \
++    TH_FU2(339,ADD_IS,END_IF) \
++    TH_FU2(340,MOV_I,LDW_R) \
++    TH_FU4(341,LDW_O,ADD_IS,LDW_O,MOVT) \
++    TH_FU2(342,ADD_I,BX_INDIRECT) \
++    TH_FU3(343,LDW_O,STW_O,STW_O) \
++    TH_FU4(344,VSTW_O,VSTW_O,VLDW_O,VLDW_O) \
++    TH_FU2(345,SUB_I,END_IF) \
++    TH_FU4(346,VFP_MUL32,VFP_MUL32,VFP_MUL32,VFP_MUL32) \
++    TH_FU3(347,VLDW_A,VLDW_A,END_LINK) \
++    TH_FU4(348,VLDW_O,VFP_CMP32,VMRS_APSR,END_IF) \
++    TH_FU2(349,MOV_I,VFP_MOV32) \
++    TH_FU2(350,ADD_R,CMP_R_IF) \
++    TH_FU2(351,VMOV_SR,LDS16_O) \
++    TH_FU5(352,STM,ADD_I,ADD_I,ADD_I,CMP_I_IF) \
++    TH_FU3(353,MOV_I,MOVT,BLX_INDIRECT) \
++    TH_FU2(354,VFP_ADD32,VFP_ADD32) \
++    TH_FU4(355,VDUPS,VDUPS,VDUPS,VDUPS) \
++    TH_FU5(356,STM,SUB_I,MOV_R,ADD_I,BIC_I) \
++    TH_FU2(357,UXTB,UXTB) \
++    TH_FU4(358,LDU16_O,UBFX,SXTH,CMP_I_IF) \
++    TH_FU4(359,LDW_O,ADD_IS,LDW_O,BLX_INDIRECT) \
++    TH_FU2(360,ADD_IS,MOV_IS) \
++    TH_FU5(361,MOV_I,LDW_O,MOVT,MOV_IS,BLX_INDIRECT) \
++    TH_FU2(362,MOV_I,ADD_RS) \
++    TH_FU2(363,RSB_SH_0,ADD_SH) \
++    TH_FU2(364,ORR_RS,END_IF) \
++    TH_FU2(365,VFP_MOV32,ADD_I) \
++    TH_FU2(366,VFP_MOVI32,VFP_ADD32) \
++    TH_FU4(367,VLDW_O,VSTW_O,VLDW_O,VSTW_O) \
++    TH_FU2(368,VFP_MOV32,BL_LINK) \
++    TH_FU2(369,LDS8_O,CMP_I) \
++    TH_FU2(370,UBFX,MLA) \
++    TH_FU2(371,SUB_IS,ADD_I) \
++    TH_FU3(372,LDS8_O,AND_IS,END_IF) \
++    TH_FU5(373,RSB_I,SUB_R,ADD_I,SXTH,CMP_I_IF) \
++    TH_FU4(374,CMP_R,STW_O,STW_O,END_IF) \
++    TH_FU3(375,STW_O,ADD_I,STW_O) \
++    TH_FU2(376,MOVT,ADD_I) \
++    TH_FU5(377,STM,ADD_I,ADD_IS,MOV_R,END_IF) \
++    TH_FU2(378,VEXT,VORR) \
++    TH_FU3(379,MOV_R,ADD_I,CMP_R_IF) \
++    TH_FU2(380,VLD1G,ISLAND) \
++    TH_FU2(381,VORR,MOVT) \
++    TH_FU4(382,ADD_IS,ADD_I,LDM,END_INDIRECT) \
++    TH_FU3(383,MOV_I,ADD_SH_0,MOVT) \
++    TH_FU3(384,CMP_R,MOV_I,END_IF) \
++    TH_FU4(385,LDW_O,ADD_IS,STW_O,END_LINK) \
++    TH_FU5(386,MOV_I,MOVT,LDW_O,MOV_IS,MLA) \
++    TH_FU2(387,STM,BL_LINK) \
++    TH_FU4(388,LDS8_O,CMP_I,ADD_I,END_IF) \
++    TH_FU3(389,LDW_O,MOV_IS,STW_O) \
++    TH_FU4(390,VMOV_SR,VFP_CMP32,VMRS_APSR,END_IF) \
++    TH_FU4(391,LDW_O,LDW_O,LDW_O,CMP_R_IF) \
++    TH_FU2(392,LDW_O,VSTW_O) \
++    TH_FU3(393,LDW_O,LDW_O,UBFX) \
++    TH_FU2(394,MOV_I,STB_R) \
++    TH_FU3(395,MOV_R,MOV_R,END_IF) \
++    TH_FU2(396,ADD_SH_0,VLD1G) \
++    TH_FU3(397,NFP_MUL,NFP_MUL,NFP_MUL) \
++    TH_FU2(398,MOV_SHS_0,LDU16_R) \
++    TH_FU2(399,VLDW_O,VFP_MUL32) \
++    TH_FU2(400,ADD_IS,END_LINK) \
++    TH_FU2(401,NFP_MUL,VDUPS) \
++    TH_FU4(402,STM,ADD_IS,LDW_O,MOV_I) \
++    TH_FU2(403,MOV_R,CBZ_BIT) \
++    TH_FU2(404,VLDW_O,ISLAND) \
++    TH_FU5(405,ADD_I,ADD_I,ADD_I,ADD_I,CMP_I_IF) \
++    TH_FU2(406,MOV_IS,CBZ_BIT) \
++    TH_FU2(407,VSTW_O,END_LINK) \
++    TH_FU2(408,LDU16_O,CMP_R_IF) \
++    TH_FU3(409,VLDW_O,VLDW_O,VCMPZF) \
++    TH_FU4(410,VSTW_O,LDW_O,ADD_RS,VLDW_O) \
++    TH_FU3(411,LDW_O,LDW_O,MOV_R) \
++    TH_FU3(412,LDW_O,ADD_IS,BL_LINK) \
++    TH_FU2(413,MOV_I,VFP_MUL32) \
++    TH_FU2(414,LDW_O,BL_LINK) \
++    TH_FU4(415,VFP_MOV32,VFP_MOV32,VFP_MOV32,VFP_MOV32) \
++    TH_FU4(416,LDW_O,STW_O,LDW_O,LDREX) \
++    TH_FU4(417,MOV_R,STW_O,LDW_O,CMP_R_IF) \
++    TH_FU3(418,MOV_I,MOVT,ADD_IS) \
++    TH_FU4(419,MOV_I,MOVT,LDW_O,ADD_RS) \
++    TH_FU5(420,LDW_O,ADD_IS,STW_O,ADD_IS,STW_O) \
++    TH_FU2(421,MOV_I,AND_IS) \
++    TH_FU2(422,MOV_I,MOV_R) \
++    TH_FU2(423,MOV_IS,STH_O) \
++    TH_FU3(424,VORR,VORR,VLDW_O) \
++    TH_FU2(425,MOVT,LDU16_R) \
++    TH_FU4(426,ADD_I,ADD_I,ADD_IS,BL_LINK) \
++    TH_FU2(427,MOV_R,END_LINK) \
++    TH_FU3(428,SXTH,MOVT,LDW_R) \
++    TH_FU5(429,MOV_IS,STW_O,STW_O,STW_O,STW_O) \
++    TH_FU2(430,NFP_MUL,VEXT) \
++    TH_FU2(431,STW_O,AND_IS) \
++    TH_FU5(432,NFP_MUL,NFP_PADD,NFP_PADD,VDUPS,VRSQRTE) \
++    TH_FU3(433,SUB_IS,ADD_I,VST1) \
++    TH_FU2(434,STW_O,CMP_I_IF) \
++    TH_FU2(435,RSB_IS,SHR_LSR) \
++    TH_FU2(436,VSTW_O,BX_INDIRECT) \
++    TH_FU2(437,AND_R,EOR_RS) \
++    TH_FU3(438,SXTH,LDM,END_INDIRECT) \
++    TH_FU5(439,MOV_SHS_0,LDU16_R,AND_R,EOR_RS,STH_R) \
++    TH_FU2(440,ADD_R,ADD_I) \
++    TH_FU2(441,SUB_IS,STREX) \
++    TH_FU4(442,AND_I,MOV_I,CMP_R,END_LINK) \
++    TH_FU2(443,VBIF,VORR) \
++    TH_FU2(444,VCVT_IF,VCVT_IF) \
++    TH_FU4(445,VFP_ADD32,VFP_CMP32,VMRS_APSR,END_IF) \
++    TH_FU2(446,MOV_I,STB_O) \
++    TH_FU4(447,STW_O,STW_O,LDM,END_INDIRECT) \
++    TH_FU4(448,MOV_SH_0,NFP_PADD,NFP_PADD,VDUPS) \
++    TH_FU2(449,MOV_R,BFI) \
++    TH_FU2(450,ADD_IS,BX_INDIRECT) \
++    TH_FU3(451,MOV_IS,VSTW_O,BL_LINK) \
++    TH_FU2(452,LDS8_O,AND_IS) \
++    TH_FU5(453,VFP_MOV32,ADD_I,MOV_IS,VSTW_O,BL_LINK) \
++    TH_FU2(454,RSB_I,ORR_R) \
++    TH_FU2(455,SUB_I,STRD_O) \
++    TH_FU2(456,VMOV_RS,VMOV_RS) \
++    TH_FU2(457,STRD_O,STRD_O) \
++    TH_FU5(458,MOV_I,ADD_I,MOVT,ADD_IS,BLX_INDIRECT) \
++    TH_FU2(459,STM,MOV_R) \
++    TH_FU3(460,VCONST,NFP_PADD,NFP_PADD) \
++    TH_FU3(461,VCVT_IF,VMOV_RS,BX_INDIRECT) \
++    TH_FU2(462,SUB_IS,LDU8_PRE) \
++    TH_FU5(463,VFP_MUL32,VFP_MUL32,VCVT_IF,VMOV_RS,BX_INDIRECT) \
++    TH_FU5(464,MOV_R,BFI,CMP_I,MOV_I,END_IF) \
++    TH_FU3(465,VFP_MOVI32,VFP_ADD32,BL_LINK) \
++    TH_FU4(466,MOV_I,SXTH,MOVT,LDW_R) \
++    TH_FU2(467,SUB_IS,STW_O) \
++    TH_FU2(468,ADD_SH_0,STW_O) \
++    TH_FU3(469,LDW_O,VLDW_O,VLDW_O) \
++    TH_FU2(470,STW_O,LDRD_O) \
++    TH_FU2(471,MOV_R,BX_INDIRECT) \
++    TH_FU4(472,MOV_I,AND_IS,MOVT,LDU16_R) \
++    TH_FU2(473,MOVT,STW_O) \
++    TH_FU5(474,SUB_I,STRD_O,LDW_O,AND_IS,END_IF) \
++    TH_FU5(475,STRD_O,CMP_I,LDW_O,LDW_O,END_IF) \
++    TH_FU4(476,STW_O,STW_O,STW_O,END_IF) \
++    TH_FU3(477,STM,SUB_I,MOV_R) \
++    TH_FU2(478,VCVT_FI,VMOV_SR) \
++    TH_FU5(479,MOV_SHS_2,MOV_I,SXTH,MOVT,LDW_R) \
++    TH_FU2(480,LDU8_R,EOR_RS) \
++    TH_FU2(481,ADD_IS,ADD_I) \
++    TH_FU2(482,NFP_ADD,VDUPS) \
++    TH_FU2(483,VFP_MUL32,VFP_MLA32) \
++    TH_FU3(484,LDU8_R,EOR_RS,STB_R) \
++    TH_FU2(485,STW_O,ADD_IS) \
++    TH_FU5(486,LDW_O,MOV_IS,LDW_O,LDW_O,STH_R) \
++    TH_FU4(487,MOV_IS,SXTH,LDM,END_INDIRECT) \
++    TH_FU3(488,MOV_I,STB_O,MOVT)
++#define TH_FU2(i_,a,b) X(D_FU##i_)
++#define TH_FU3(i_,a,b,c) X(D_FU##i_)
++#define TH_FU4(i_,a,b,c,d) X(D_FU##i_)
++#define TH_FU5(i_,a,b,c,d,e) X(D_FU##i_)
+diff --git a/src/direct_arm_list.inc b/src/direct_arm_list.inc
+index 9e5b0c2..f5ca967 100644
+--- a/src/direct_arm_list.inc
++++ b/src/direct_arm_list.inc
+@@ -42,6 +42,11 @@
+ #else
+ #define TH_DX_EDGES
+ #endif
++#if OPENVITA_CPU_OPT_DIRECT_FUSED
++#include "direct_arm_fused_list.inc"
++#else
++#define TH_FUSED_SEQUENCES
++#endif
+ #define TH_DIRECT_HANDLERS \
+     TH_DX_EDGES X(D_END) X(D_END_LINK) X(D_SEAM) X(D_SEAM_LINK) X(D_ISLAND) X(D_ISLAND_RET) X(D_MOVT) \
+     TH_DXL(AND) TH_DXL(ORR) TH_DXL(EOR) TH_DXL(BIC) TH_DXL(ORN) TH_DXL(MOV) TH_DXL(MVN) \
+@@ -61,7 +66,7 @@
+     X(D_NFP_ADD) X(D_NFP_SUB) X(D_NFP_MUL) X(D_NFP_MLA) X(D_NFP_MLS) X(D_NFPS_MUL) X(D_NFPS_MLA) X(D_NFPS_MLS) \
+     X(D_VCONST) X(D_VDUPS) X(D_VEXT) X(D_VSRI) X(D_VSLI) X(D_VTRN) X(D_VMOV_DRR) X(D_VMOV_RRD) \
+     X(D_VAND) X(D_VORR) X(D_VEOR) X(D_VBIC) X(D_VORN) X(D_VBSL) X(D_VBIT) X(D_VBIF) \
+-    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF TH_DX_EXCL
++    X(D_BL) X(D_BX) X(D_BLX) X(D_CBZ) X(D_SETPC) TH_DX_NEON25 TH_DX_LIFT TH_DX_NOLOG TH_DX_SELF TH_DX_EXCL TH_FUSED_SEQUENCES
+ inline uint32_t d_shift(uint32_t v,unsigned type,unsigned amount,uint32_t carry_in,uint32_t& carry_out) {
+     switch(type) {
+     case 0:
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index b807f0b..94c7694 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1212,7 +1212,7 @@ struct __attribute__((may_alias)) DirectEdge {
+     uint64_t stop_key = 0;
+     uint64_t location = 0;
+     uint32_t pc = 0;
+-    uint64_t spare = 0;
++    const void* h = nullptr;
+ };
+ static_assert(sizeof(DirectEdge) == 4 * sizeof(DirectOp));
+ static_assert(sizeof(DirectExitSlot) <= 4 * sizeof(DirectOp));
+@@ -1415,7 +1415,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #define D_ROOM() ((void)0)
+ #endif
+ #if OPENVITA_CPU_OPT_DIRECT_TARGET_CACHE
+-    if(!target_cache&&target_cache_default())target_cache.reset(new TargetSlot[target_slots]);
++    if(!target_cache&&target_cache_default())target_cache.reset(zero_pages<TargetSlot>(target_slots));
+     TargetSlot* const d_tc=target_cache.get();
+     bool d_tc_fill=false;
+ #endif
+@@ -1541,6 +1541,7 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #undef D_TAKE_EDGE
+ #undef D_EDGES
+ #endif
++#undef D_TAIL
+ #if OPENVITA_CPU_OPT_CHAIN_ENTRY && !OPENVITA_CPU_OPT_DIRECT_TRACE && !OPENVITA_CPU_DIRECT_SELFCHECK && !OPENVITA_CPU_DIAGNOSTIC_DIRECT_PROFILE && !OPENVITA_CPU_OPT_DIRECT_PRECISE
+     d_fast_entry:
+         if(fe_snapshot) {

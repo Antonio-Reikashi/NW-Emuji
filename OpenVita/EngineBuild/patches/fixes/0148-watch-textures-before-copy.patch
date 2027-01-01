@@ -1,0 +1,34 @@
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index 90fbcc9..8c3420b 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -796,14 +796,6 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         }
+     }
+     if (upload) {
+-        if (export_textures && !importing_texture)
+-            export_select(gxm_texture);
+-
+-        if (importing_texture)
+-            import_upload_texture();
+-        else
+-            upload_texture(gxm_texture, mem);
+-
+         if (!info->use_hash && reuse_content) {
+             info->dirty = false;
+             add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
+@@ -815,6 +807,14 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+             });
+         }
+ 
++        if (export_textures && !importing_texture)
++            export_select(gxm_texture);
++
++        if (importing_texture)
++            import_upload_texture();
++        else
++            upload_texture(gxm_texture, mem);
++
+         upload_done();
+         if (export_textures && !importing_texture)
+             export_done();

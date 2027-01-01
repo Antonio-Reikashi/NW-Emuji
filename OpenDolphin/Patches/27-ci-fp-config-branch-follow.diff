@@ -1,0 +1,376 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index d0cce42acb..f50378c271 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -35,6 +35,10 @@ CachedInterpreter::CachedInterpreter(Core::System& system) : JitBase(system), m_
+ 
+ CachedInterpreter::~CachedInterpreter() = default;
+ 
++#if NW_CI_FP && NW_CI_FP_CONFIG
++void NWSetFPConfig(bool fprf, bool exceptions, bool div_exceptions);
++#endif
++
+ bool CachedInterpreter::Init()
+ {
+   if (!CheckValidity())
+@@ -46,6 +50,19 @@ bool CachedInterpreter::Init()
+   ResetFreeMemoryRanges();
+ 
+   jo.enableBlocklink = NW_CI_BLOCKLINK != 0;
++#if NW_CI_FP && NW_CI_FP_CONFIG
++  NWSetFPConfig(m_fprf, m_enable_float_exceptions, m_enable_div_by_zero_exceptions);
++#endif
++#if NW_CI_BRANCH_FOLLOW
++  {
++    static const bool follow = [] {
++      const char* e = getenv("NW_FOLLOW");
++      return !(e && e[0] == '0');
++    }();
++    if (follow)
++      analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
++  }
++#endif
+ 
+   if (!m_block_cache.Init())
+     return false;
+@@ -277,6 +294,14 @@ s32 CachedInterpreter::WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
+   return sizeof(AnyCallback) + sizeof(operands);
+ }
+ 
++s32 CachedInterpreter::NWFollowLink(PowerPC::PowerPCState& ppc_state,
++                                    const WriteBrokenBlockNPCOperands& operands)
++{
++  const auto& [link] = operands;
++  LR(ppc_state) = link;
++  return sizeof(AnyCallback) + sizeof(operands);
++}
++
+ s32 CachedInterpreter::CheckFPU(PowerPC::PowerPCState& ppc_state, const CheckHaltOperands& operands)
+ {
+   const auto& [power_pc, current_pc, downcount] = operands;
+@@ -564,6 +589,14 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+     if (HandleFunctionHooking(js.compilerPC))
+       break;
+ 
++#if NW_CI_BRANCH_FOLLOW
++    if (!op.skip && op.branchAction == PPCAnalyst::BranchAction::Follow)
++    {
++      if (op.inst.LK)
++        WriteT<CallbackCast(NWFollowLink)>({op.address + 4});
++      continue;
++    }
++#endif
+     if (!op.skip)
+     {
+ #if NW_CI_HISTO
+@@ -684,6 +717,9 @@ void CachedInterpreter::ClearCache()
+   ClearCodeSpace();
+   ResetFreeMemoryRanges();
+   RefreshConfig();
++#if NW_CI_FP && NW_CI_FP_CONFIG
++  NWSetFPConfig(m_fprf, m_enable_float_exceptions, m_enable_div_by_zero_exceptions);
++#endif
+   Host_JitCacheInvalidation();
+ }
+ 
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+index 7bfde95d05..bca6369463 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -173,6 +173,9 @@ private:
+   static s32 HLEFunction(std::ostream& stream, const HLEFunctionOperands& operands);
+   static s32 WriteBrokenBlockNPC(PowerPC::PowerPCState& ppc_state,
+                                  const WriteBrokenBlockNPCOperands& operands);
++  static s32 NWFollowLink(PowerPC::PowerPCState& ppc_state,
++                          const WriteBrokenBlockNPCOperands& operands);
++  static s32 NWFollowLink(std::ostream& stream, const WriteBrokenBlockNPCOperands& operands);
+   static s32 WriteBrokenBlockNPC(std::ostream& stream, const WriteBrokenBlockNPCOperands& operands);
+   static s32 CheckFPU(PowerPC::PowerPCState& ppc_state, const CheckHaltOperands& operands);
+   static s32 CheckFPU(std::ostream& stream, const CheckHaltOperands& operands);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
+index 665329729e..495ce619e8 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_Disassembler.cpp
+@@ -60,6 +60,13 @@ s32 CachedInterpreter::HLEFunction(std::ostream& stream, const HLEFunctionOperan
+   return sizeof(AnyCallback) + sizeof(operands);
+ }
+ 
++s32 CachedInterpreter::NWFollowLink(std::ostream& stream, const WriteBrokenBlockNPCOperands& operands)
++{
++  const auto& [link] = operands;
++  fmt::println(stream, "NWFollowLink(lr=0x{:08x})", link);
++  return sizeof(AnyCallback) + sizeof(operands);
++}
++
+ s32 CachedInterpreter::WriteBrokenBlockNPC(std::ostream& stream,
+                                            const WriteBrokenBlockNPCOperands& operands)
+ {
+@@ -111,6 +118,7 @@ std::size_t CachedInterpreter::Disassemble(const JitBlock& block, std::ostream&
+       LOOKUP_KV(CachedInterpreter::InterpretAndCheckExceptions<true>),
+       LOOKUP_KV(CachedInterpreter::HLEFunction),
+       LOOKUP_KV(CachedInterpreter::WriteBrokenBlockNPC),
++      LOOKUP_KV(CachedInterpreter::NWFollowLink),
+       LOOKUP_KV(CachedInterpreter::CheckFPU),
+       LOOKUP_KV(CachedInterpreter::CheckBreakpoint),
+       LOOKUP_KV(CachedInterpreter::CheckIdle),
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+index 083d8d6e58..de55f3e3df 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.cpp
+@@ -30,6 +30,22 @@ bool g_nw_fp_enabled = [] {
+   return true;
+ }();
+ 
++#if NW_CI_FP_CONFIG
++bool g_nw_fprf = true, g_nw_fp_exceptions = true, g_nw_fp_div_exceptions = true;
++void NWSetFPConfig(bool fprf, bool exceptions, bool div_exceptions)
++{
++  static const bool full = [] {
++    const char* e = getenv("NW_FPCFG");
++    return e && e[0] == '0';
++  }();
++  if (full)
++    fprf = exceptions = div_exceptions = true;
++  g_nw_fprf = fprf;
++  g_nw_fp_exceptions = exceptions;
++  g_nw_fp_div_exceptions = div_exceptions;
++}
++#endif
++
+ namespace
+ {
+ using PowerPC::PowerPCState;
+@@ -43,6 +59,10 @@ struct FpOp
+ 
+ inline void NWFPRFSingle(PowerPCState& ps, float fvalue)
+ {
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fprf)
++    return;
++#endif
+   const u32 ivalue = std::bit_cast<u32>(fvalue);
+   const u32 sign = ivalue & Common::FLOAT_SIGN;
+   const u32 exp = ivalue & Common::FLOAT_EXP;
+@@ -55,6 +75,10 @@ inline void NWFPRFSingle(PowerPCState& ps, float fvalue)
+ }
+ inline void NWFPRFDouble(PowerPCState& ps, double dvalue)
+ {
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fprf)
++    return;
++#endif
+   const u64 ivalue = std::bit_cast<u64>(dvalue);
+   const u64 sign = ivalue & Common::DOUBLE_SIGN;
+   const u64 exp = ivalue & Common::DOUBLE_EXP;
+@@ -66,6 +90,39 @@ inline void NWFPRFDouble(PowerPCState& ps, double dvalue)
+   ps.fpscr.FPRF = Common::ClassifyDouble(dvalue);
+ }
+ 
++inline void NWSetFPException(PowerPCState& ps, u32 mask)
++{
++#if NW_CI_FP_CONFIG
++  if (!(g_nw_fp_exceptions || (mask == FPSCR_ZX && g_nw_fp_div_exceptions)))
++    return;
++#endif
++  SetFPException(ps, mask);
++}
++inline void NWClearFIFR(PowerPCState& ps)
++{
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fp_exceptions && !g_nw_fp_div_exceptions)
++    return;
++#endif
++  ps.fpscr.ClearFIFR();
++}
++inline void NWClearFI(PowerPCState& ps)
++{
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fp_exceptions)
++    return;
++#endif
++  ps.fpscr.FI = 0;
++}
++inline void NWClearFR(PowerPCState& ps)
++{
++#if NW_CI_FP_CONFIG
++  if (!g_nw_fp_exceptions)
++    return;
++#endif
++  ps.fpscr.FR = 0;
++}
++
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc"
+ 
+ }
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+index 255c385897..a594d629c6 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter_NWFP.inc
+@@ -49,8 +49,8 @@ s32 NWFp_fmulsx(PowerPCState& ppc_state, const FpOp& o)
+     const float result = ForceSingle(ppc_state.fpscr, product.value);
+ 
+     ppc_state.ps[o.d].Fill(result);
+-    ppc_state.fpscr.FI = 0;
+-    ppc_state.fpscr.FR = 0;
++    NWClearFI(ppc_state);
++    NWClearFR(ppc_state);
+     NWFPRFSingle(ppc_state, result);
+   }
+ 
+@@ -74,7 +74,7 @@ s32 NWFp_fmaddsx(PowerPCState& ppc_state, const FpOp& o)
+ 
+     ppc_state.ps[o.d].Fill(result);
+     ppc_state.fpscr.FI = product.value != result;
+-    ppc_state.fpscr.FR = 0;
++    NWClearFR(ppc_state);
+     NWFPRFSingle(ppc_state, result);
+   }
+ 
+@@ -200,8 +200,8 @@ s32 NWFp_fmulx(PowerPCState& ppc_state, const FpOp& o)
+     const double result = ForceDouble(ppc_state.fpscr, product.value);
+ 
+     ppc_state.ps[o.d].SetPS0(result);
+-    ppc_state.fpscr.FI = 0;
+-    ppc_state.fpscr.FR = 0;
++    NWClearFI(ppc_state);
++    NWClearFR(ppc_state);
+     NWFPRFDouble(ppc_state, result);
+   }
+ 
+@@ -340,16 +340,16 @@ s32 NWFp_fresx(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (b == 0.0)
+   {
+-    SetFPException(ppc_state, FPSCR_ZX);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_ZX);
++    NWClearFIFR(ppc_state);
+ 
+     if (ppc_state.fpscr.ZE == 0)
+       compute_result(b);
+   }
+   else if (Common::IsSNAN(b))
+   {
+-    SetFPException(ppc_state, FPSCR_VXSNAN);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_VXSNAN);
++    NWClearFIFR(ppc_state);
+ 
+     if (ppc_state.fpscr.VE == 0)
+       compute_result(b);
+@@ -357,7 +357,7 @@ s32 NWFp_fresx(PowerPCState& ppc_state, const FpOp& o)
+   else
+   {
+     if (std::isnan(b) || std::isinf(b))
+-      ppc_state.fpscr.ClearFIFR();
++      NWClearFIFR(ppc_state);
+ 
+     compute_result(b);
+   }
+@@ -379,24 +379,24 @@ s32 NWFp_frsqrtex(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (b < 0.0)
+   {
+-    SetFPException(ppc_state, FPSCR_VXSQRT);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_VXSQRT);
++    NWClearFIFR(ppc_state);
+ 
+     if (ppc_state.fpscr.VE == 0)
+       compute_result(b);
+   }
+   else if (b == 0.0)
+   {
+-    SetFPException(ppc_state, FPSCR_ZX);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_ZX);
++    NWClearFIFR(ppc_state);
+ 
+     if (ppc_state.fpscr.ZE == 0)
+       compute_result(b);
+   }
+   else if (Common::IsSNAN(b))
+   {
+-    SetFPException(ppc_state, FPSCR_VXSNAN);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_VXSNAN);
++    NWClearFIFR(ppc_state);
+ 
+     if (ppc_state.fpscr.VE == 0)
+       compute_result(b);
+@@ -404,7 +404,7 @@ s32 NWFp_frsqrtex(PowerPCState& ppc_state, const FpOp& o)
+   else
+   {
+     if (std::isnan(b) || std::isinf(b))
+-      ppc_state.fpscr.ClearFIFR();
++      NWClearFIFR(ppc_state);
+ 
+     compute_result(b);
+   }
+@@ -828,15 +828,15 @@ s32 NWFp_ps_res(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (a == 0.0 || b == 0.0)
+   {
+-    SetFPException(ppc_state, FPSCR_ZX);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_ZX);
++    NWClearFIFR(ppc_state);
+   }
+ 
+   if (std::isnan(a) || std::isinf(a) || std::isnan(b) || std::isinf(b))
+-    ppc_state.fpscr.ClearFIFR();
++    NWClearFIFR(ppc_state);
+ 
+   if (Common::IsSNAN(a) || Common::IsSNAN(b))
+-    SetFPException(ppc_state, FPSCR_VXSNAN);
++    NWSetFPException(ppc_state, FPSCR_VXSNAN);
+ 
+   const double ps0 = Common::ApproximateReciprocal(a);
+   const double ps1 = Common::ApproximateReciprocal(b);
+@@ -856,21 +856,21 @@ s32 NWFp_ps_rsqrte(PowerPCState& ppc_state, const FpOp& o)
+ 
+   if (ps0 == 0.0 || ps1 == 0.0)
+   {
+-    SetFPException(ppc_state, FPSCR_ZX);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_ZX);
++    NWClearFIFR(ppc_state);
+   }
+ 
+   if (ps0 < 0.0 || ps1 < 0.0)
+   {
+-    SetFPException(ppc_state, FPSCR_VXSQRT);
+-    ppc_state.fpscr.ClearFIFR();
++    NWSetFPException(ppc_state, FPSCR_VXSQRT);
++    NWClearFIFR(ppc_state);
+   }
+ 
+   if (std::isnan(ps0) || std::isinf(ps0) || std::isnan(ps1) || std::isinf(ps1))
+-    ppc_state.fpscr.ClearFIFR();
++    NWClearFIFR(ppc_state);
+ 
+   if (Common::IsSNAN(ps0) || Common::IsSNAN(ps1))
+-    SetFPException(ppc_state, FPSCR_VXSNAN);
++    NWSetFPException(ppc_state, FPSCR_VXSNAN);
+ 
+   const float dst_ps0 = ForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps0));
+   const float dst_ps1 = ForceSingle(ppc_state.fpscr, Common::ApproximateReciprocalSquareRoot(ps1));
+diff --git a/Source/Core/Core/PowerPC/NWSprintConfig.h b/Source/Core/Core/PowerPC/NWSprintConfig.h
+index 451780f169..ff0fa8b1bf 100644
+--- a/Source/Core/Core/PowerPC/NWSprintConfig.h
++++ b/Source/Core/Core/PowerPC/NWSprintConfig.h
+@@ -8,6 +8,14 @@
+ #define NW_CI_FAST_MEM1 1
+ #endif
+ 
++#ifndef NW_CI_BRANCH_FOLLOW
++#define NW_CI_BRANCH_FOLLOW 1
++#endif
++
++#ifndef NW_CI_FP_CONFIG
++#define NW_CI_FP_CONFIG 1
++#endif
++
+ #ifndef NW_CI_THREADED
+ #define NW_CI_THREADED 1
+ #endif

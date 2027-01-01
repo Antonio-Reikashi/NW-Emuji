@@ -1,0 +1,59 @@
+--- a/Source/Core/VideoCommon/CommandProcessor.h
++++ b/Source/Core/VideoCommon/CommandProcessor.h
+@@ -24,6 +24,7 @@
+ 
+ namespace CommandProcessor
+ {
++extern bool g_nw_cp_status_skip_same;
+ struct SCPFifoStruct
+ {
+   // fifo registers
+--- a/Source/Core/VideoCommon/CommandProcessor.cpp
++++ b/Source/Core/VideoCommon/CommandProcessor.cpp
+@@ -4,6 +4,7 @@
+ #include "VideoCommon/CommandProcessor.h"
+ 
+ #include <atomic>
++#include <cstdlib>
+ #include <fmt/format.h>
+ 
+ #include "Common/Assert.h"
+@@ -22,6 +23,11 @@
+ 
+ namespace CommandProcessor
+ {
++bool g_nw_cp_status_skip_same = [] {
++  const char* value = std::getenv("NW_CP_STATUS_SKIP_SAME");
++  return !value || value[0] != '0';
++}();
++
+ static bool IsOnThread(const Core::System& system)
+ {
+   return system.IsDualCoreMode();
+@@ -476,12 +482,20 @@
+   }
+ 
+   // overflow & underflow check
+-  m_fifo.bFF_HiWatermark.store(
+-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > m_fifo.CPHiWatermark),
+-      std::memory_order_relaxed);
+-  m_fifo.bFF_LoWatermark.store(
+-      (m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark),
+-      std::memory_order_relaxed);
++  const u32 hi_watermark =
++      m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) > m_fifo.CPHiWatermark;
++  const u32 lo_watermark =
++      m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) < m_fifo.CPLoWatermark;
++  if (!g_nw_cp_status_skip_same ||
++      m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != hi_watermark)
++  {
++    m_fifo.bFF_HiWatermark.store(hi_watermark, std::memory_order_relaxed);
++  }
++  if (!g_nw_cp_status_skip_same ||
++      m_fifo.bFF_LoWatermark.load(std::memory_order_relaxed) != lo_watermark)
++  {
++    m_fifo.bFF_LoWatermark.store(lo_watermark, std::memory_order_relaxed);
++  }
+ 
+   bool bpInt = m_fifo.bFF_Breakpoint.load(std::memory_order_relaxed) &&
+                m_fifo.bFF_BPInt.load(std::memory_order_relaxed);

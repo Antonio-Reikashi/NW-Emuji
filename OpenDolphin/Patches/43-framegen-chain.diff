@@ -1,0 +1,156 @@
+--- a/Source/Core/VideoCommon/AbstractGfx.h
++++ b/Source/Core/VideoCommon/AbstractGfx.h
+@@ -125,6 +125,7 @@
+   }
+   virtual void PresentDeferredBackbuffer(double min_interval) { PresentBackbufferAfter(min_interval); }
+   virtual void CountNextPresent() {}
++  virtual void PlanFrameInterpolation(int images, double period, bool generated) {}
+   virtual void NoteFrameInterpolationShown(int game, int generated) {}
+   virtual bool FrameInterpolationSuspended() const { return false; }
+   struct FrameInterpolationTimes
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -1164,6 +1164,16 @@
+     phase = std::clamp(static_cast<float>(1.0 - InterpolationPeriod() / interval), 0.3f, 0.7f);
+   }
+   *in_between = g_gfx->InterpolateFrame(m_xfb_entry->texture.get(), m_xfb_rect, phase);
++  if (m_interp_engaged && interval > 0.0)
++  {
++    const long slots = std::lround(m_interp_interval / InterpolationPeriod());
++    g_gfx->PlanFrameInterpolation(static_cast<int>(std::clamp(slots, *in_between ? 2L : 1L, 4L)),
++                                  InterpolationPeriod(), *in_between != nullptr);
++  }
++  else
++  {
++    g_gfx->PlanFrameInterpolation(-1, InterpolationPeriod(), false);
++  }
+   m_interp_shown_frames += *in_between ? 2 : 1;
+   g_gfx->NoteFrameInterpolationShown(1, *in_between ? 1 : 0);
+ 
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.h
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.h
+@@ -78,6 +78,7 @@
+   bool BindDeferredBackbuffer(const ClearColor& clear_color) override;
+   void PresentDeferredBackbuffer(double min_interval) override;
+   void CountNextPresent() override { m_count_next_present = true; }
++  void PlanFrameInterpolation(int images, double period, bool generated) override;
+   void NoteFrameInterpolationShown(int game, int generated) override;
+   bool FrameInterpolationSuspended() const override;
+ 
+@@ -109,6 +110,8 @@
+   bool m_interpolation_unavailable = false;
+   bool m_deferred_bound = false;
+   bool m_count_next_present = false;
++  double m_present_at = 0, m_present_planned = 0, m_real_at = 0, m_real_planned = 0, m_planned_at = 0;
++  double m_plan_period = 1.0 / 60.0;
+ 
+   struct Upscale;
+   std::unique_ptr<Upscale> m_upscale;
+--- a/Source/Core/VideoBackends/Metal/MTLGfx.mm
++++ b/Source/Core/VideoBackends/Metal/MTLGfx.mm
+@@ -25,6 +25,7 @@
+ 
+ #ifdef NW_FRAMEGEN
+ #include "NWFrameInterpolator.h"
++#include "NWFrameTimeline.h"
+ #include "NWFrameUpscaler.h"
+ #endif
+ 
+@@ -39,6 +40,7 @@
+ #ifdef NW_FRAMEGEN
+   NWFrameInterpolator interpolator;
+   NWDeferredPresent deferred;
++  std::shared_ptr<NWPresentChain> chain = std::make_shared<NWPresentChain>();
+ #endif
+   std::unique_ptr<AbstractTexture> output;
+   std::shared_ptr<Times> times = std::make_shared<Times>();
+@@ -522,6 +524,13 @@
+ #ifdef NW_FRAMEGEN
+       if (std::exchange(m_count_next_present, false))
+         NWFrameInterpolator::WatchDisplayed(m_drawable);
++      if (m_interpolation && m_present_at > 0 && CACurrentMediaTime() - m_planned_at < 0.05)
++      {
++        NWFrameInterpolator::PresentAt(g_state_tracker->GetRenderCmdBuf(), m_drawable, m_present_at,
++                                       m_interpolation->chain, m_present_planned);
++        m_present_at = 0;
++      }
++      else
+ #endif
+       if (g_ActiveConfig.iUsePresentDrawable == TriState::On ||
+           (g_ActiveConfig.iUsePresentDrawable == TriState::Auto && g_ActiveConfig.bVSyncActive))
+@@ -588,7 +597,13 @@
+       g_state_tracker->EndRenderPass();
+       g_state_tracker->FlushEncoders();
+       m_backbuffer->UpdateBackbufferTexture(nullptr);
+-      m_interpolation->deferred.Schedule(g_queue, m_layer, min_interval * 0.67, min_interval);
++      if (m_real_at > 0 && CACurrentMediaTime() - m_planned_at < 0.05)
++        m_interpolation->deferred.ScheduleAt(
++            g_queue, m_layer, std::max(0.0, m_real_at - CACurrentMediaTime() - 0.5 * m_plan_period),
++            m_real_at, m_interpolation->chain, m_real_planned);
++      else
++        m_interpolation->deferred.Schedule(g_queue, m_layer, min_interval * 0.67, min_interval);
++      m_real_at = 0;
+     }
+     return;
+   }
+@@ -596,6 +611,34 @@
+   PresentBackbufferAfter(min_interval);
+ }
+ 
++void Metal::Gfx::PlanFrameInterpolation(int images, double period, bool generated)
++{
++#ifdef NW_FRAMEGEN
++  m_present_at = m_present_planned = m_real_at = m_real_planned = 0;
++  if (!m_interpolation)
++    return;
++  if (images <= 0 || !(period > 0))
++  {
++    if (images < 0)
++      m_interpolation->chain->Reset();
++    return;
++  }
++  const double now = CACurrentMediaTime();
++  const NWPresentChain::Plan plan = m_interpolation->chain->Next(now, images, period);
++  if (!(plan.first > 0))
++    return;
++  m_planned_at = now;
++  m_plan_period = period;
++  m_present_planned = plan.first;
++  m_present_at = m_interpolation->chain->Target(plan.first);
++  if (generated)
++  {
++    m_real_planned = plan.first + period;
++    m_real_at = m_interpolation->chain->Target(m_real_planned);
++  }
++#endif
++}
++
+ void Metal::Gfx::NoteFrameInterpolationShown(int game, int generated)
+ {
+ #ifdef NW_FRAMEGEN
+@@ -690,7 +733,11 @@
+ {
+ #ifdef NW_FRAMEGEN
+   if (m_interpolation)
++  {
+     m_interpolation->interpolator.Reset();
++    m_interpolation->chain->Reset();
++  }
++  m_present_at = m_real_at = 0;
+ #endif
+ }
+ 
+--- a/Source/Core/VideoBackends/Metal/CMakeLists.txt
++++ b/Source/Core/VideoBackends/Metal/CMakeLists.txt
+@@ -51,6 +51,11 @@
+     "${NW_FRAMEGEN_DIR}/NWFrameUpscaler.mm")
+   set_source_files_properties("${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm" "${NW_FRAMEGEN_DIR}/NWFrameUpscaler.mm"
+     PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++  set_source_files_properties("${NW_FRAMEGEN_DIR}/NWFrameInterpolator.mm" PROPERTIES COMPILE_DEFINITIONS NW_FRAMEGEN_SYSTEM)
+   target_include_directories(videometal PRIVATE "${NW_FRAMEGEN_DIR}")
+   target_compile_definitions(videometal PRIVATE NW_FRAMEGEN=1)
++  find_library(VIDEOTOOLBOX_LIBRARY VideoToolbox)
++  find_library(COREVIDEO_LIBRARY CoreVideo)
++  find_library(COREMEDIA_LIBRARY CoreMedia)
++  target_link_libraries(videometal PRIVATE ${VIDEOTOOLBOX_LIBRARY} ${COREVIDEO_LIBRARY} ${COREMEDIA_LIBRARY})
+ endif()

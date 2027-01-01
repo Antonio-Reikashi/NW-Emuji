@@ -1,0 +1,29 @@
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index 9f5fdaf..979a6ca 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -396,6 +396,7 @@ void PipelineCache::save_pipeline_cache() {
+         {
+             const std::lock_guard lock(warm->mutex);
+             for(auto &[module,code]:warm->modules){
++                if(warm->stored.count(module))continue;
+                 const auto hash=sha256(code.data(),code.size());
+                 const auto path=state.shaders_path/"pipeline-spirv"/(hex_string(hash)+".spv");
+                 bool valid=false;
+@@ -405,6 +406,7 @@ void PipelineCache::save_pipeline_cache() {
+                     if(in.read(reinterpret_cast<char*>(old.data()),length)) valid=sha256(old.data(),old.size())==hash;
+                 }
+                 if(!valid) nwvita::graphics::atomic_write(path,code);
++                warm->stored.insert(module);
+             }
+         }
+         nwvita::graphics::save(state.shaders_path / "pipeline-keys-v1.dat",warm->version(state),keys);
+@@ -452,7 +454,7 @@ void PipelineCache::cleanup() {
+ 
+     std::set<vk::Pipeline> owned;
+     for (auto &[hash, pipeline] : pipelines) if(pipeline) owned.insert(pipeline);
+-    {const std::lock_guard lock(warm->mutex);for(auto &[key,p]:warm->ready) if(p) owned.insert(p);warm->ready.clear();warm->used.clear();warm->modules.clear();warm->passes.clear();}
++    {const std::lock_guard lock(warm->mutex);for(auto &[key,p]:warm->ready) if(p) owned.insert(p);warm->ready.clear();warm->used.clear();warm->modules.clear();warm->stored.clear();warm->passes.clear();}
+     for(auto p:owned) state.device.destroy(p);
+     pipelines.clear();
+ 

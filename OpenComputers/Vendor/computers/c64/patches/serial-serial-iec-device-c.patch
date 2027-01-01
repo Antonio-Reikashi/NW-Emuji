@@ -1,0 +1,31 @@
+--- a/vice/src/serial/serial-iec-device.c
++++ b/vice/src/serial/serial-iec-device.c
+@@ -738,6 +738,28 @@
+                     iec->state = P_PRE1;
+                 }
+                 break;
++        }
++    }
++}
++
++int nw64_iec_device(unsigned int unit, uint8_t bytes[22], CLOCK *timeout, int restore)
++{
++    serial_iec_device_state_t *d = &serial_iec_device_state[unit];
++    uint8_t *fields[6] = { &d->byte, &d->state, &d->flags, &d->primary, &d->secondary, &d->secondary_prev };
++    int i;
++
++    for (i = 0; i < 22; i++) {
++        uint8_t *field = i < 6 ? fields[i] : &d->st[i - 6];
++        if (restore) {
++            *field = bytes[i];
++        } else {
++            bytes[i] = *field;
+         }
+     }
++    if (restore) {
++        d->timeout = *timeout;
++    } else {
++        *timeout = d->timeout;
++    }
++    return d->enabled;
+ }

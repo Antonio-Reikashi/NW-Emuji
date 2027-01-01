@@ -1,0 +1,23 @@
+diff --git a/src/vita3k_cpu.cpp b/src/vita3k_cpu.cpp
+index 74a7197040..2f55170066 100644
+--- a/src/vita3k_cpu.cpp
++++ b/src/vita3k_cpu.cpp
+@@ -212,7 +212,7 @@ public:
+                 const bool batch=!step&&!log_code;
+                 if(batch&&return_pc)engine.stop_at=official_cpu::Engine::StopAt{return_pc&~1u,bool(return_pc&1)};
+                 else engine.stop_at.reset();
+-                const size_t completed=engine.run(batch?64:1,step);
++                const size_t completed=engine.run(batch?run_batch_blocks:1,step);
+ #else
+                 const size_t completed=engine.run(1,step);
+ #endif
+@@ -280,6 +280,9 @@ private:
+ #endif
+     official_cpu::Engine engine;
+     std::mutex mutex;
++#if OPENVITA_CPU_OPT_RUN_BATCH
++    static constexpr size_t run_batch_blocks=512;
++#endif
+ #if OPENVITA_CPU_OPT_LOCKFREE_RAM
+     struct Reservation {
+         bool valid=false;

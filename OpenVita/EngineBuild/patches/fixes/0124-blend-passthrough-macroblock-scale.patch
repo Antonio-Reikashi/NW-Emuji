@@ -1,0 +1,65 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/types.h b/vita3k/renderer/include/renderer/vulkan/types.h
+index 04b7e13182..bd27d4444a 100644
+--- a/vita3k/renderer/include/renderer/vulkan/types.h
++++ b/vita3k/renderer/include/renderer/vulkan/types.h
+@@ -435,6 +435,7 @@ struct VKContext : public renderer::Context {
+ struct VKRenderTarget : public renderer::RenderTarget {
+     vk::Device device;
+     uint16_t guest_width, guest_height;
++    float macroblock_scale = 1.0f;
+     uint16_t width;
+     uint16_t height;
+     vkutil::Image color;
+diff --git a/vita3k/renderer/src/vulkan/context.cpp b/vita3k/renderer/src/vulkan/context.cpp
+index 02657cf87d..e0b888645f 100644
+--- a/vita3k/renderer/src/vulkan/context.cpp
++++ b/vita3k/renderer/src/vulkan/context.cpp
+@@ -141,9 +141,12 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
+     context.scissor.offset.y=int(context.scissor.offset.y*ratio);
+     context.scissor.extent.width=uint32_t(context.scissor.extent.width*ratio);
+     context.scissor.extent.height=uint32_t(context.scissor.extent.height*ratio);
+-    const float target_ratio=scale/(float(rt->width)/rt->guest_width);
+-    rt->macroblock_width=uint16_t(rt->macroblock_width*target_ratio);
+-    rt->macroblock_height=uint16_t(rt->macroblock_height*target_ratio);
++    if(scale!=rt->macroblock_scale) {
++        const float target_ratio=scale/rt->macroblock_scale;
++        rt->macroblock_width=uint16_t(rt->macroblock_width*target_ratio);
++        rt->macroblock_height=uint16_t(rt->macroblock_height*target_ratio);
++        rt->macroblock_scale=scale;
++    }
+     nwvita::graphics::effective_resolution=scale;
+     rt->width=static_cast<uint16_t>(rt->guest_width*scale);
+     rt->height=static_cast<uint16_t>(rt->guest_height*scale);
+diff --git a/vita3k/renderer/src/vulkan/creation.cpp b/vita3k/renderer/src/vulkan/creation.cpp
+index 9881a500bc..b109a3ba2b 100644
+--- a/vita3k/renderer/src/vulkan/creation.cpp
++++ b/vita3k/renderer/src/vulkan/creation.cpp
+@@ -167,6 +167,7 @@ VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &p
+     , color(static_cast<uint32_t>(params.width * state.res_multiplier), static_cast<uint32_t>(params.height * state.res_multiplier), vk::Format::eR8G8B8A8Unorm)
+     , depthstencil(static_cast<uint32_t>(params.width * state.res_multiplier), static_cast<uint32_t>(params.height * state.res_multiplier), state.deep_stencil_use) {
+     guest_width=params.width;guest_height=params.height;
++    macroblock_scale=state.res_multiplier;
+     width = static_cast<uint32_t>(params.width * state.res_multiplier);
+     height = static_cast<uint32_t>(params.height * state.res_multiplier);
+ 
+@@ -301,13 +302,15 @@ bool create(std::unique_ptr<FragmentProgram> &fp, VKState &state, const SceGxmPr
+         if (blend->colorMask & SCE_GXM_COLOR_MASK_A)
+             color_mask |= vk::ColorComponentFlagBits::eA;
+ 
++        const bool blend_rgb = blend->colorFunc != SCE_GXM_BLEND_FUNC_NONE;
++        const bool blend_alpha = blend->alphaFunc != SCE_GXM_BLEND_FUNC_NONE;
+         fp_vk->blending = vk::PipelineColorBlendAttachmentState{
+-            .blendEnable = (blend->colorFunc != SCE_GXM_BLEND_FUNC_NONE) || (blend->alphaFunc != SCE_GXM_BLEND_FUNC_NONE),
+-            .srcColorBlendFactor = translate_blend_factor(blend->colorSrc),
+-            .dstColorBlendFactor = translate_blend_factor(blend->colorDst),
++            .blendEnable = blend_rgb || blend_alpha,
++            .srcColorBlendFactor = blend_rgb ? translate_blend_factor(blend->colorSrc) : vk::BlendFactor::eOne,
++            .dstColorBlendFactor = blend_rgb ? translate_blend_factor(blend->colorDst) : vk::BlendFactor::eZero,
+             .colorBlendOp = translate_blend_func(blend->colorFunc),
+-            .srcAlphaBlendFactor = translate_blend_factor(blend->alphaSrc),
+-            .dstAlphaBlendFactor = translate_blend_factor(blend->alphaDst),
++            .srcAlphaBlendFactor = blend_alpha ? translate_blend_factor(blend->alphaSrc) : vk::BlendFactor::eOne,
++            .dstAlphaBlendFactor = blend_alpha ? translate_blend_factor(blend->alphaDst) : vk::BlendFactor::eZero,
+             .alphaBlendOp = translate_blend_func(blend->alphaFunc),
+             .colorWriteMask = color_mask
+         };

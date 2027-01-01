@@ -1,0 +1,98 @@
+--- a/vice/src/resid/sid.h
++++ b/vice/src/resid/sid.h
+@@ -98,6 +98,95 @@
+   // 16-bit input (EXT IN).
+   void input(short sample);
+ 
++  template <class V> void visit(V& v)
++  {
++    static const int all = -1;
++    for (int i = 0; i < 3; i++) {
++      WaveformGenerator& w = voice[i].wave;
++      EnvelopeGenerator& e = voice[i].envelope;
++      v.item(w.accumulator, 0xffffff);
++      v.item(w.msb_rising, 1);
++      v.item(w.freq, 0xffff);
++      v.item(w.pw, 0xfff);
++      v.item(w.shift_register, 0x7fffff);
++      v.item(w.shift_register_reset, all);
++      v.item(w.shift_pipeline, all);
++      v.item(w.ring_msb_mask, 0xffffff);
++      v.item(w.no_noise, 0xffff);
++      v.item(w.noise_output, 0xffff);
++      v.item(w.no_noise_or_noise_output, 0xffff);
++      v.item(w.no_pulse, 0xffff);
++      v.item(w.pulse_output, 0xffff);
++      v.item(w.waveform, 0xf);
++      v.item(w.tri_saw_pipeline, 0xfff);
++      v.item(w.osc3, 0xfff);
++      v.item(w.test, 0xff);
++      v.item(w.ring_mod, 0xff);
++      v.item(w.sync, 0xff);
++      v.item(w.waveform_output, 0xfff);
++      v.item(w.floating_output_ttl, all);
++      w.wave = WaveformGenerator::model_wave[w.sid_model][w.waveform & 0x7];
++      v.item(e.rate_counter, 0xffff);
++      v.item(e.rate_period, 0xffff);
++      v.item(e.exponential_counter, 0xff);
++      v.item(e.exponential_counter_period, 0xff);
++      v.item(e.new_exponential_counter_period, 0xff);
++      v.item(e.envelope_counter, 0xff);
++      v.item(e.env3, 0xff);
++      v.item(e.envelope_pipeline, all);
++      v.item(e.exponential_pipeline, all);
++      v.item(e.state_pipeline, all);
++      v.item(e.hold_zero, 1);
++      v.item(e.reset_rate_counter, 1);
++      v.item(e.attack, 0xf);
++      v.item(e.decay, 0xf);
++      v.item(e.sustain, 0xf);
++      v.item(e.release, 0xf);
++      v.item(e.gate, 0xff);
++      v.item(e.state, 3);
++      v.item(e.next_state, 3);
++    }
++    v.item(filter.fc, 0x7ff);
++    v.item(filter.res, 0xf);
++    v.item(filter.filt, 0xf);
++    v.item(filter.mode, 0xf0);
++    v.item(filter.vol, 0xf);
++    v.item(filter.Vhp, all);
++    v.item(filter.Vbp, all);
++    v.item(filter.Vbp_x, all);
++    v.item(filter.Vbp_vc, all);
++    v.item(filter.Vlp, all);
++    v.item(filter.Vlp_x, all);
++    v.item(filter.Vlp_vc, all);
++    v.item(filter.ve, all);
++    v.item(filter.v3, all);
++    v.item(filter.v2, all);
++    v.item(filter.v1, all);
++    v.item(filter.rnd.index, 0x3ff);
++    filter.set_w0();
++    filter.set_sum_mix();
++    v.item(extfilt.Vlp, all);
++    v.item(extfilt.Vhp, all);
++    v.item(bus_value, 0xff);
++    v.item(bus_value_ttl, all);
++    v.item(write_pipeline, 1);
++    v.item(write_address, 0x1f);
++    v.item(sample_offset, all);
++    v.item(sample_index, RINGMASK);
++    v.item(sample_prev, 0xffff);
++    v.item(sample_now, 0xffff);
++    if (sample_offset < -cycles_per_sample - (2 << FIXP_SHIFT) || sample_offset > cycles_per_sample + (1 << FIXP_SHIFT)) {
++      sample_offset = 0;
++    }
++    if (sample) {
++      for (int i = 0; i < fir_N + 2; i++) {
++        int at = (sample_index - 1 - i) & RINGMASK;
++        v.item(sample[at], 0xffff);
++        sample[at + RINGSIZE] = sample[at];
++      }
++    }
++  }
++
+   // 16-bit output (AUDIO OUT).
+   int output();
+ 

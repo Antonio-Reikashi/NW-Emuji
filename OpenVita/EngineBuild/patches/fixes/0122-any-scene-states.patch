@@ -1,0 +1,3566 @@
+diff --git a/vita3k/gxm/include/gxm/snapshot.h b/vita3k/gxm/include/gxm/snapshot.h
+new file mode 100644
+index 0000000000..0ef4a564e8
+--- /dev/null
++++ b/vita3k/gxm/include/gxm/snapshot.h
+@@ -0,0 +1,37 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct EmuEnvState;
++
++namespace gxm::snapshot {
++
++std::string check_save(EmuEnvState &emuenv);
++std::vector<uint8_t> save(EmuEnvState &emuenv);
++
++std::string check_load(EmuEnvState &emuenv, const std::vector<uint8_t> &bytes);
++
++void release(EmuEnvState &emuenv);
++
++std::string restore(EmuEnvState &emuenv, const std::vector<uint8_t> &bytes);
++
++}
+diff --git a/vita3k/gxm/include/gxm/state.h b/vita3k/gxm/include/gxm/state.h
+index c9e8ffa3f6..3dfe01df22 100644
+--- a/vita3k/gxm/include/gxm/state.h
++++ b/vita3k/gxm/include/gxm/state.h
+@@ -55,6 +55,22 @@ struct MemoryMapInfo {
+     std::uint32_t perm;
+ };
+ 
++enum class GxmHostObject : uint32_t {
++    context = 1,
++    deferred_context,
++    render_target,
++    sync_object,
++    shader_patcher,
++    vertex_program,
++    fragment_program,
++    registered_program,
++};
++
++struct GxmHostObjectInfo {
++    uint32_t size = 0;
++    GxmHostObject kind{};
++};
++
+ struct GxmState {
+     SceGxmInitializeParams params;
+ 
+@@ -82,10 +98,10 @@ struct GxmState {
+     std::unordered_map<SceGxmRenderTarget *, Address> render_targets;
+ 
+     std::mutex host_objects_mutex;
+-    std::map<Address, uint32_t> host_objects;
+-    void track_host_object(Address address, uint32_t size) {
++    std::map<Address, GxmHostObjectInfo> host_objects;
++    void track_host_object(Address address, uint32_t size, GxmHostObject kind) {
+         const std::lock_guard<std::mutex> lock(host_objects_mutex);
+-        host_objects[address] = size;
++        host_objects[address] = { size, kind };
+     }
+     void untrack_host_object(Address address) {
+         const std::lock_guard<std::mutex> lock(host_objects_mutex);
+diff --git a/vita3k/kernel/CMakeLists.txt b/vita3k/kernel/CMakeLists.txt
+index 2cc3e52bae..588fc7d147 100644
+--- a/vita3k/kernel/CMakeLists.txt
++++ b/vita3k/kernel/CMakeLists.txt
+@@ -29,6 +29,9 @@ add_library(
+ target_include_directories(kernel PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../emuenv/include)
+ target_link_libraries(kernel PUBLIC rtc cpu mem util nids)
+ target_link_libraries(kernel PRIVATE SDL3::SDL3 miniz vita-toolchain)
++if(APPLE)
++	target_link_libraries(kernel PRIVATE compression)
++endif()
+ if(TRACY_ENABLE_ON_CORE_COMPONENTS)
+ 	target_link_libraries(kernel PRIVATE tracy)
+ endif()
+diff --git a/vita3k/kernel/include/kernel/snapshot.h b/vita3k/kernel/include/kernel/snapshot.h
+index 417f10afc3..abb583114a 100644
+--- a/vita3k/kernel/include/kernel/snapshot.h
++++ b/vita3k/kernel/include/kernel/snapshot.h
+@@ -18,6 +18,7 @@
+ #pragma once
+ 
+ #include <mem/util.h>
++#include <util/types.h>
+ 
+ #include <chrono>
+ #include <cstdint>
+@@ -156,11 +157,16 @@ constexpr uint32_t KERNEL_TAG = make_tag("KERN");
+ struct KernelSnapshot {
+     static std::string check_safe_point(KernelState &kernel, std::chrono::milliseconds settle);
+ 
+-    static void save(KernelState &kernel, MemState &mem, const std::vector<snapshot::KeepRange> &keep, snapshot::Writer &out);
++    static void save(KernelState &kernel, MemState &mem, const std::vector<snapshot::KeepRange> &keep, const std::vector<SceUID> &host_threads, snapshot::Writer &out);
+ 
+-    static std::string check_shape(KernelState &kernel, MemState &mem, snapshot::Reader &in, size_t first);
++    static std::string check(KernelState &kernel, MemState &mem, snapshot::Reader &in, size_t first, const std::vector<snapshot::KeepRange> &pinned);
+ 
+     static std::string rewind_waits(KernelState &kernel, std::chrono::milliseconds settle);
+ 
+-    static std::string load(KernelState &kernel, MemState &mem, const std::vector<snapshot::KeepRange> &keep, snapshot::Reader &in, size_t first, int64_t vblank_shift);
++    static std::string retire(KernelState &kernel, const std::vector<SceUID> &host_threads, std::chrono::milliseconds settle);
++
++    static std::string load(KernelState &kernel, MemState &mem, const std::vector<snapshot::KeepRange> &keep, const std::vector<snapshot::KeepRange> &pinned, snapshot::Reader &in, size_t first, int64_t vblank_shift);
++
++private:
++    struct ObjectCodec;
+ };
+diff --git a/vita3k/kernel/include/kernel/state.h b/vita3k/kernel/include/kernel/state.h
+index 849750e144..87a13e16f6 100644
+--- a/vita3k/kernel/include/kernel/state.h
++++ b/vita3k/kernel/include/kernel/state.h
+@@ -189,6 +189,7 @@ struct KernelState {
+     // Creates a dormant thread with these creation arguments, attr without
+     // SCE_KERNEL_THREAD_ATTR_USER, or returns null
+     ThreadStateRef create_thread(MemState &mem, const char *name, Ptr<const void> entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
++    ThreadStateRef restore_thread(MemState &mem, SceUID id, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, Address stack, Address tls);
+ 
+     ThreadStateRef get_thread(SceUID thread_id);
+ 
+@@ -224,6 +225,8 @@ struct KernelState {
+     SceKernelModuleInfo *find_module_by_addr(Address address);
+ 
+ private:
++    ThreadStateRef make_thread(MemState &mem, SceUID id, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, Address stack, Address tls);
++
+     std::atomic<uint32_t> next_uid{ 1 };
+     std::atomic<bool> threads_paused{ false };
+     bool threads_suspended = false;
+diff --git a/vita3k/kernel/include/kernel/sync_primitives.h b/vita3k/kernel/include/kernel/sync_primitives.h
+index c65d4d11b9..6334c3101e 100644
+--- a/vita3k/kernel/include/kernel/sync_primitives.h
++++ b/vita3k/kernel/include/kernel/sync_primitives.h
+@@ -166,6 +166,21 @@ public:
+     // base of a running timer, or returns UNKNOWN_TIMER_ID if it was deleted.
+     SceInt32 timer_info(SceKernelTimerInfo &info);
+ 
++    struct Counts {
++        uint64_t count;
++        uint64_t schedule;
++        uint64_t interval;
++        uint8_t started;
++        uint8_t armed;
++        uint8_t repeat;
++        uint8_t pulse;
++        uint8_t queued;
++        uint8_t reserved[3];
++    };
++    Counts counts() const;
++    // must be held.
++    void set_counts(const Counts &counts);
++
+ private:
+     // Fires an event still due by cutoff, then rearms a repeating event.
+     void expire(uint64_t cutoff);
+diff --git a/vita3k/kernel/include/kernel/thread/thread_state.h b/vita3k/kernel/include/kernel/thread/thread_state.h
+index 3f82d77c8b..ef709c570f 100644
+--- a/vita3k/kernel/include/kernel/thread/thread_state.h
++++ b/vita3k/kernel/include/kernel/thread/thread_state.h
+@@ -66,8 +66,7 @@ struct ThreadState final : public WithUidClass<Waitable, UidClass::thread>, publ
+ private:
+     friend class Ref<ThreadState>;
+ 
+-    // A dormant thread with its stack and TLS, which runs on cpu
+-    ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
++    ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, Address restored_stack = 0, Address restored_tls = 0);
+ 
+ public:
+     // Fixed when the thread is created
+@@ -77,8 +76,8 @@ public:
+     const SceUInt32 thread_attr;
+     // The stack size, a whole number of pages
+     const int stack_size;
+-    const Block stack;
+-    const Block tls;
++    Block stack;
++    Block tls;
+     // The pointer is fixed. The registers are only touched by the thread itself, or while
+     // something holds it.
+     const CPUStatePtr cpu;
+@@ -238,6 +237,7 @@ public:
+ 
+ private:
+     friend class Waitable;
++    friend class Condvar;
+     friend struct KernelSnapshot;
+ 
+     WaitRequest request;
+@@ -344,6 +344,15 @@ private:
+     WaitTarget wait_target;
+     // The result the next wait() returns, set by the first wake() or callback notify
+     std::optional<SceInt32> wait_result;
++    Deadline wait_deadline = Deadline::max();
++    std::optional<SceUInt32> resume_wait_left;
++    enum class ConditionResume : uint8_t {
++        none,
++        signal,
++        relock,
++    };
++    ConditionResume condition_resume = ConditionResume::none;
++    Address import_sp = 0;
+     // A sceKernelSendSignal is pending for this thread.
+     bool signal_pending = false;
+ 
+diff --git a/vita3k/kernel/src/kernel.cpp b/vita3k/kernel/src/kernel.cpp
+index b6e6e2d2ca..736330a130 100644
+--- a/vita3k/kernel/src/kernel.cpp
++++ b/vita3k/kernel/src/kernel.cpp
+@@ -203,7 +203,14 @@ ThreadStateRef KernelState::get_thread(SceUID thread_id) {
+ }
+ 
+ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<const void> entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
+-    const SceUID id = get_next_uid();
++    return make_thread(mem, get_next_uid(), name, entry_point.address(), init_priority, affinity_mask, stack_size, attr, 0, 0);
++}
++
++ThreadStateRef KernelState::restore_thread(MemState &mem, SceUID id, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, Address stack, Address tls) {
++    return make_thread(mem, id, name, entry_point, init_priority, affinity_mask, stack_size, attr, stack, tls);
++}
++
++ThreadStateRef KernelState::make_thread(MemState &mem, SceUID id, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, Address stack, Address tls) {
+     int core_num = corenum_allocator.new_corenum();
+     if (core_num < 0) {
+         LOG_ERROR("Out of core number to allocate, use 0");
+@@ -216,7 +223,7 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<c
+     cpu->return_pc = halt_instruction.get() | arm::THUMB_BIT;
+     cpu->set_log_code(debugger.watch_code);
+     cpu->set_log_mem(debugger.watch_memory);
+-    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, entry_point.address(), init_priority, affinity_mask, stack_size, attr);
++    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, entry_point, init_priority, affinity_mask, stack_size, attr, stack, tls);
+ 
+     {
+         const std::lock_guard<std::mutex> lock(mutex);
+diff --git a/vita3k/kernel/src/snapshot.cpp b/vita3k/kernel/src/snapshot.cpp
+index 02f54263eb..3e74a1951e 100644
+--- a/vita3k/kernel/src/snapshot.cpp
++++ b/vita3k/kernel/src/snapshot.cpp
+@@ -30,8 +30,15 @@
+ #include <fmt/format.h>
+ #include <miniz.h>
+ 
++#ifdef __APPLE__
++#include <compression.h>
++#endif
++
+ #include <algorithm>
++#include <atomic>
+ #include <map>
++#include <optional>
++#include <thread>
+ 
+ using namespace snapshot;
+ 
+@@ -40,6 +47,21 @@ namespace {
+ constexpr uint32_t PAGE = KiB(4);
+ constexpr uint32_t PAGE_COUNT = uint32_t(GiB(4) / PAGE);
+ 
++constexpr uint32_t MEMORY_VERSION = 3;
++constexpr uint32_t PIECE = MiB(1);
++enum class Codec : uint32_t {
++    deflate = 1,
++    lz4 = 2,
++};
++#ifdef __APPLE__
++constexpr Codec CODEC = Codec::lz4;
++#else
++constexpr Codec CODEC = Codec::deflate;
++#endif
++constexpr uint32_t KERNEL_VERSION = 2;
++constexpr uint32_t THREADS_VERSION = 3;
++constexpr uint32_t OBJECTS_VERSION = 3;
++
+ enum class Phase : uint8_t {
+     dormant,
+     started,
+@@ -47,6 +69,12 @@ enum class Phase : uint8_t {
+     deleted,
+ };
+ 
++enum ThreadFlags : uint8_t {
++    FIOS_OVERLAYS_DISABLED = 1,
++    DELETE_ON_EXIT = 2,
++    HOST_THREAD = 4,
++};
++
+ struct ThreadRecord {
+     SceUID id;
+     Address entry_point;
+@@ -56,7 +84,7 @@ struct ThreadRecord {
+     Phase phase;
+     uint8_t signal_pending;
+     uint8_t callback_pending;
+-    uint8_t reserved;
++    uint8_t flags;
+     uint32_t wait_type;
+     SceUID wait_id;
+     int32_t priority;
+@@ -67,6 +95,12 @@ struct ThreadRecord {
+     uint32_t tpidruro;
+     CPUContext context;
+     DisplayWaitBases display_waits;
++    uint32_t timed;
++    uint32_t timeout_left;
++    uint32_t attr;
++    int32_t init_priority;
++    int32_t init_affinity_mask;
++    char name[SCE_UID_NAMELEN + 1];
+ };
+ 
+ struct ObjectHeader {
+@@ -74,6 +108,8 @@ struct ObjectHeader {
+     uint32_t uid_class;
+     uint8_t kernel_table;
+     uint8_t reserved[3];
++    uint32_t attr;
++    char name[SCE_UID_NAMELEN + 1];
+ };
+ 
+ struct MemoryRun {
+@@ -81,6 +117,22 @@ struct MemoryRun {
+     uint32_t pages;
+ };
+ 
++struct Registration {
++    SceUID callback;
++    SceUID notify_id;
++};
++
++struct ObjectRecord {
++    ObjectHeader header{};
++    int32_t a = 0, b = 0, c = 0, d = 0;
++    uint32_t e = 0;
++    uint64_t user_data = 0;
++    Timer::Counts counts{};
++    Callback::Notification pending{};
++    std::vector<std::byte> buffer;
++    std::vector<Registration> registrations;
++};
++
+ bool restartable(uint32_t wait_type) {
+     switch (wait_type & ~SCE_KERNEL_WAITTYPE_CB_BIT) {
+     case SCE_KERNEL_WAITTYPE_DELAY:
+@@ -93,6 +145,10 @@ bool restartable(uint32_t wait_type) {
+     case SCE_KERNEL_WAITTYPE_EVENT:
+     case SCE_KERNEL_WAITTYPE_MSG_PIPE:
+     case SCE_KERNEL_WAITTYPE_LW_MUTEX:
++    case SCE_KERNEL_WAITTYPE_COND_SIGNAL:
++    case SCE_KERNEL_WAITTYPE_COND_MUTEX:
++    case SCE_KERNEL_WAITTYPE_LW_COND_SIGNAL:
++    case SCE_KERNEL_WAITTYPE_LW_COND_LW_MUTEX:
+         return true;
+     default:
+         return false;
+@@ -115,6 +171,10 @@ std::vector<MemoryRun> allocated_blocks(MemState &mem) {
+     return blocks;
+ }
+ 
++bool overlaps(Address a, uint64_t a_size, Address b, uint64_t b_size) {
++    return uint64_t(a) < uint64_t(b) + b_size && uint64_t(b) < uint64_t(a) + a_size;
++}
++
+ std::vector<std::pair<Address, uint32_t>> outside_keep(Address address, uint32_t size, const std::vector<KeepRange> &keep) {
+     std::vector<std::pair<Address, uint32_t>> parts;
+     uint64_t at = address;
+@@ -154,54 +214,550 @@ void release_protection(MemState &mem, Address address, uint32_t size) {
+     }
+ }
+ 
+-std::vector<ThreadStateRef> all_threads(KernelState &kernel, const std::map<SceUID, ThreadStateRef> &threads, std::mutex &mutex) {
++void release_all_protection(MemState &mem) {
++    const std::lock_guard<std::mutex> lock(mem.protect_mutex);
++    for (auto it = mem.protect_tree.begin(); it != mem.protect_tree.end(); it = mem.protect_tree.erase(it)) {
++        for (auto &[_, block] : it->second.blocks)
++            block.callback(0, true);
++        unprotect_inner(mem, it->first, it->second.size);
++    }
++}
++
++std::vector<ThreadStateRef> all_threads(KernelState &kernel) {
+     std::vector<ThreadStateRef> list;
+-    const std::lock_guard<std::mutex> lock(mutex);
+-    for (const auto &[_, thread] : threads)
++    const std::lock_guard<std::mutex> lock(kernel.mutex);
++    for (const auto &[_, thread] : kernel.threads)
+         list.push_back(thread);
+     return list;
+ }
+ 
++ThreadStateRef thread_by_id(KernelState &kernel, SceUID id) {
++    const std::lock_guard<std::mutex> lock(kernel.mutex);
++    const auto it = kernel.threads.find(id);
++    return it == kernel.threads.end() ? ThreadStateRef{} : it->second;
++}
++
++bool contains(const std::vector<SceUID> &ids, SceUID id) {
++    return std::ranges::find(ids, id) != ids.end();
++}
++
+ uint32_t class_value(UidClass c) {
+     return static_cast<uint32_t>(c);
+ }
+ 
++template <typename Fn>
++void for_each_object_in(const KernelObjects &objects, Fn fn) {
++    objects.for_each<Semaphore>(fn);
++    objects.for_each<EventFlag>(fn);
++    objects.for_each<HeavyMutex>(fn);
++    objects.for_each<LwMutex>(fn);
++    objects.for_each<HeavyCond>(fn);
++    objects.for_each<LwCond>(fn);
++    objects.for_each<RWLock>(fn);
++    objects.for_each<SimpleEvent>(fn);
++    objects.for_each<Timer>(fn);
++    objects.for_each<MsgPipe>(fn);
++    objects.for_each<Callback>(fn);
++    objects.for_each<ThreadEventHandler>(fn);
++}
++
+ template <typename Fn>
+ void for_each_object(KernelState &kernel, Fn fn) {
+-    const KernelObjects *tables[] = { &kernel.objects, &kernel.kernel_objects };
+-    for (uint8_t table = 0; table < 2; ++table) {
+-        const KernelObjects &objects = *tables[table];
+-        objects.for_each<Semaphore>([&](Semaphore &o) { fn(table, o); });
+-        objects.for_each<EventFlag>([&](EventFlag &o) { fn(table, o); });
+-        objects.for_each<HeavyMutex>([&](HeavyMutex &o) { fn(table, o); });
+-        objects.for_each<LwMutex>([&](LwMutex &o) { fn(table, o); });
+-        objects.for_each<HeavyCond>([&](HeavyCond &o) { fn(table, o); });
+-        objects.for_each<LwCond>([&](LwCond &o) { fn(table, o); });
+-        objects.for_each<RWLock>([&](RWLock &o) { fn(table, o); });
+-        objects.for_each<SimpleEvent>([&](SimpleEvent &o) { fn(table, o); });
+-        objects.for_each<Timer>([&](Timer &o) { fn(table, o); });
+-        objects.for_each<MsgPipe>([&](MsgPipe &o) { fn(table, o); });
+-        objects.for_each<Callback>([&](Callback &o) { fn(table, o); });
+-        objects.for_each<ThreadEventHandler>([&](ThreadEventHandler &o) { fn(table, o); });
++    for_each_object_in(kernel.objects, [&](auto &o) { fn(uint8_t(0), o); });
++    for_each_object_in(kernel.kernel_objects, [&](auto &o) { fn(uint8_t(1), o); });
++}
++
++void copy_name(char (&target)[SCE_UID_NAMELEN + 1], const char *source) {
++    std::memset(target, 0, sizeof(target));
++    std::strncpy(target, source, SCE_UID_NAMELEN);
++}
++
++std::string name_of(const char *name) {
++    return std::string(name, strnlen(name, SCE_UID_NAMELEN));
++}
++
++template <typename Fn>
++void in_parallel(size_t count, Fn fn) {
++    const size_t workers = std::min<size_t>(count, std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 4));
++    std::atomic<size_t> next{ 0 };
++    const auto work = [&] {
++        for (size_t i = next++; i < count; i = next++)
++            fn(i);
++    };
++    std::vector<std::thread> threads;
++    for (size_t i = 1; i < workers; ++i)
++        threads.emplace_back(work);
++    work();
++    for (std::thread &thread : threads)
++        thread.join();
++}
++
++size_t pack_piece(const uint8_t *source, size_t size, uint8_t *dest) {
++#ifdef __APPLE__
++    if (CODEC == Codec::lz4)
++        return compression_encode_buffer(dest, size - 1, source, size, nullptr, COMPRESSION_LZ4_RAW);
++#endif
++    mz_ulong packed_size = mz_ulong(size - 1);
++    return mz_compress2(dest, &packed_size, source, mz_ulong(size), MZ_BEST_SPEED) == MZ_OK ? packed_size : 0;
++}
++
++bool unpack_piece(Codec codec, const uint8_t *source, size_t packed_size, uint8_t *dest, size_t size) {
++    if (packed_size == size) {
++        std::memcpy(dest, source, size);
++        return true;
++    }
++    switch (codec) {
++    case Codec::lz4:
++#ifdef __APPLE__
++        return compression_decode_buffer(dest, size, source, packed_size, nullptr, COMPRESSION_LZ4_RAW) == size;
++#else
++        return false;
++#endif
++    case Codec::deflate: {
++        mz_ulong raw_size = mz_ulong(size);
++        return mz_uncompress(dest, &raw_size, source, mz_ulong(packed_size)) == MZ_OK && raw_size == size;
++    }
+     }
++    return false;
+ }
+ 
+-Ref<KernelObject> find_object(KernelState &kernel, uint8_t table, SceUID uid) {
+-    return table == 0 ? kernel.objects.find(uid) : kernel.kernel_objects.find(uid);
++std::vector<std::vector<uint8_t>> pack_pieces(const std::vector<uint8_t> &raw) {
++    std::vector<std::vector<uint8_t>> pieces((raw.size() + PIECE - 1) / PIECE);
++    in_parallel(pieces.size(), [&](size_t i) {
++        const size_t size = std::min<size_t>(PIECE, raw.size() - i * PIECE);
++        const uint8_t *source = raw.data() + i * PIECE;
++        pieces[i].resize(std::max<size_t>(size, mz_compressBound(mz_ulong(size))));
++        const size_t packed_size = pack_piece(source, size, pieces[i].data());
++        if (packed_size == 0)
++            pieces[i].assign(source, source + size);
++        else
++            pieces[i].resize(packed_size);
++    });
++    return pieces;
+ }
+ 
++struct PackedBlock {
++    MemoryRun block{};
++    std::vector<std::pair<const uint8_t *, uint32_t>> pieces;
++};
++
++bool read_block(Reader &in, PackedBlock &packed) {
++    std::string name;
++    uint32_t count = 0;
++    if (!in.get(packed.block.address) || !in.get(packed.block.pages) || !in.get_string(name) || !in.get(count)
++        || uint64_t(count) * PIECE < uint64_t(packed.block.pages) * PAGE || count > PAGE_COUNT)
++        return false;
++    packed.pieces.clear();
++    for (uint32_t i = 0; i < count; ++i) {
++        uint32_t size = 0;
++        if (!in.get(size))
++            return false;
++        const uint8_t *data = in.view(size);
++        if (!data)
++            return false;
++        packed.pieces.emplace_back(data, size);
++    }
++    return true;
+ }
+ 
++bool unpack_block(Codec codec, const PackedBlock &packed, std::vector<uint8_t> &raw) {
++    raw.resize(size_t(packed.block.pages) * PAGE);
++    std::atomic<bool> failed{ false };
++    in_parallel(packed.pieces.size(), [&](size_t i) {
++        const size_t size = std::min<size_t>(PIECE, raw.size() - i * PIECE);
++        if (!unpack_piece(codec, packed.pieces[i].first, packed.pieces[i].second, raw.data() + i * PIECE, size))
++            failed = true;
++    });
++    return !failed;
++}
++
++}
++
++struct KernelSnapshot::ObjectCodec {
++    static void put_registrations(Writer &out, Event &event) {
++        uint32_t count = 0;
++        for ([[maybe_unused]] const CallbackRegistration &registration : event.registrations)
++            ++count;
++        out.put(count);
++        for (const CallbackRegistration &registration : event.registrations) {
++            out.put(registration.callback->uid);
++            out.put(registration.notify_id);
++        }
++    }
++
++    template <typename T>
++    static void save(KernelState &kernel, Writer &out, uint8_t table, T &object, std::string &refused) {
++        ObjectHeader header{};
++        header.uid = object.uid;
++        header.uid_class = class_value(object.get_uid_class());
++        header.kernel_table = table;
++        copy_name(header.name, object.name);
++        if constexpr (std::is_same_v<T, Callback>) {
++            out.put(header);
++            out.put(object.thread_id);
++            out.put(object.cb_func.address());
++            out.put(object.userdata.address());
++            if (const ThreadStateRef owner = thread_by_id(kernel, object.thread_id)) {
++                const std::lock_guard<std::mutex> lock(owner->thread_mutex);
++                out.put(object.pending);
++            } else {
++                out.put(object.pending);
++            }
++        } else if constexpr (std::is_same_v<T, ThreadEventHandler>) {
++            out.put(header);
++            out.put(object.target);
++            out.put(object.mask);
++            out.put(object.handler);
++            out.put(object.common);
++        } else {
++            const auto guard = object.lock();
++            header.attr = object.attr;
++            out.put(header);
++            if constexpr (std::is_same_v<T, Semaphore>) {
++                out.put(object.init_val);
++                out.put(object.max);
++                out.put(object.val);
++            } else if constexpr (std::is_same_v<T, EventFlag>) {
++                out.put(object.init_pattern);
++                out.put(object.flags);
++                out.put(object.holder ? object.holder->id : SceUID(0));
++                out.put(object.holds);
++            } else if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
++                out.put(object.init_count);
++                out.put(object.ceiling);
++                out.put(object.lock_count);
++                out.put(object.owner);
++                out.put(object.workarea.address());
++            } else if constexpr (std::is_same_v<T, HeavyCond>) {
++                out.put(object.associated_mutex->uid);
++                out.put(Address(0));
++            } else if constexpr (std::is_same_v<T, LwCond>) {
++                out.put(object.associated_mutex->uid);
++                out.put(object.workarea.address());
++            } else if constexpr (std::is_same_v<T, RWLock>) {
++                out.put(object.lock_count);
++                out.put(object.write_owner ? object.write_owner->id : SceUID(0));
++            } else if constexpr (std::is_same_v<T, SimpleEvent> || std::is_same_v<T, Timer> || std::is_same_v<T, MsgPipe>) {
++                if (!object.watchers.empty())
++                    refused = fmt::format("event {:#x} is in a multiple event wait", object.uid);
++                out.put(object.pattern);
++                out.put(object.last_user_data);
++                if constexpr (std::is_same_v<T, Timer>)
++                    out.put(object.counts());
++                if constexpr (std::is_same_v<T, MsgPipe>) {
++                    if (object.head_partial)
++                        refused = fmt::format("message pipe {:#x} is in a partial transfer", object.uid);
++                    out.put(object.capacity);
++                    out.put(object.write_pos);
++                    out.put(object.read_pos);
++                    out.put(object.held);
++                    out.bytes(object.buffer.get(), object.capacity);
++                }
++                put_registrations(out, object);
++            }
++        }
++    }
++
++    static bool get_registrations(Reader &in, ObjectRecord &record) {
++        uint32_t count = 0;
++        if (!in.get(count) || count > 4096)
++            return false;
++        record.registrations.resize(count);
++        for (Registration &registration : record.registrations) {
++            if (!in.get(registration.callback) || !in.get(registration.notify_id))
++                return false;
++        }
++        return true;
++    }
++
++    static bool read(Reader &in, ObjectRecord &r) {
++        if (!in.get(r.header))
++            return false;
++        switch (static_cast<UidClass>(r.header.uid_class)) {
++        case UidClass::callback: {
++            Address fn = 0, data = 0;
++            const bool ok = in.get(r.a) && in.get(fn) && in.get(data) && in.get(r.pending);
++            r.b = int32_t(fn);
++            r.c = int32_t(data);
++            return ok;
++        }
++        case UidClass::thread_event: {
++            Address handler = 0, common = 0;
++            const bool ok = in.get(r.a) && in.get(r.e) && in.get(handler) && in.get(common);
++            r.b = int32_t(handler);
++            r.c = int32_t(common);
++            return ok;
++        }
++        case UidClass::semaphore:
++            return in.get(r.a) && in.get(r.b) && in.get(r.c);
++        case UidClass::event_flag:
++            return in.get(r.e) && in.get(r.a) && in.get(r.b) && in.get(r.c);
++        case UidClass::mutex:
++        case UidClass::lw_mutex:
++            return in.get(r.a) && in.get(r.b) && in.get(r.c) && in.get(r.d) && in.get(r.e);
++        case UidClass::cond:
++        case UidClass::lw_cond:
++            return in.get(r.a) && in.get(r.e);
++        case UidClass::rw_lock:
++            return in.get(r.a) && in.get(r.b);
++        case UidClass::simple_event:
++        case UidClass::timer:
++        case UidClass::msg_pipe: {
++            if (!in.get(r.e) || !in.get(r.user_data))
++                return false;
++            if (static_cast<UidClass>(r.header.uid_class) == UidClass::timer && !in.get(r.counts))
++                return false;
++            if (static_cast<UidClass>(r.header.uid_class) == UidClass::msg_pipe) {
++                SceSize capacity = 0;
++                if (!in.get(capacity) || capacity > MiB(64) || !in.get(r.a) || !in.get(r.b) || !in.get(r.c))
++                    return false;
++                r.d = int32_t(capacity);
++                r.buffer.resize(capacity);
++                if (!in.bytes(r.buffer.data(), capacity))
++                    return false;
++            }
++            return get_registrations(in, r);
++        }
++        default:
++            return false;
++        }
++    }
++
++    static std::string restore(KernelState &kernel, const ObjectRecord &r, KernelObject &found) {
++        switch (static_cast<UidClass>(r.header.uid_class)) {
++        case UidClass::semaphore: {
++            Semaphore &object = static_cast<Semaphore &>(found);
++            const auto guard = object.lock();
++            object.val = r.c;
++            return {};
++        }
++        case UidClass::event_flag: {
++            EventFlag &object = static_cast<EventFlag &>(found);
++            const ThreadStateRef holder = r.b ? thread_by_id(kernel, r.b) : ThreadStateRef{};
++            const auto guard = object.lock();
++            object.flags = SceUInt32(r.a);
++            if (holder && r.c > 0) {
++                object.set_holder(*holder);
++                object.holds = r.c;
++            }
++            return {};
++        }
++        case UidClass::mutex:
++        case UidClass::lw_mutex: {
++            Mutex &object = static_cast<Mutex &>(found);
++            const ThreadStateRef owner = r.d ? thread_by_id(kernel, r.d) : ThreadStateRef{};
++            if (r.d && !owner)
++                return fmt::format("mutex {:#x} belongs to thread {:#x}, which the state doesn't have", r.header.uid, r.d);
++            const auto guard = object.lock();
++            if (owner)
++                object.set_owner(*owner);
++            object.lock_count = r.c;
++            return {};
++        }
++        case UidClass::rw_lock: {
++            RWLock &object = static_cast<RWLock &>(found);
++            const ThreadStateRef writer = r.b ? thread_by_id(kernel, r.b) : ThreadStateRef{};
++            const auto guard = object.lock();
++            if (writer)
++                object.set_write_owner(*writer);
++            object.lock_count = r.a;
++            return {};
++        }
++        case UidClass::simple_event:
++        case UidClass::timer:
++        case UidClass::msg_pipe: {
++            Event &object = static_cast<Event &>(found);
++            {
++                const auto guard = object.lock();
++                object.pattern = r.e;
++                object.last_user_data = r.user_data;
++                if (r.header.uid_class == class_value(UidClass::msg_pipe)) {
++                    MsgPipe &pipe = static_cast<MsgPipe &>(found);
++                    if (SceSize(r.d) != pipe.capacity)
++                        return fmt::format("message pipe {:#x} has another size", r.header.uid);
++                    std::memcpy(pipe.buffer.get(), r.buffer.data(), pipe.capacity);
++                    pipe.write_pos = SceSize(r.a);
++                    pipe.read_pos = SceSize(r.b);
++                    pipe.held = SceSize(r.c);
++                    pipe.waiting_side = MsgPipe::Side::none;
++                    pipe.side_count = 0;
++                    pipe.head_partial = false;
++                }
++                if (r.header.uid_class == class_value(UidClass::timer))
++                    static_cast<Timer &>(found).set_counts(r.counts);
++                while (!object.registrations.empty())
++                    object.registrations.remove(*object.registrations.begin());
++            }
++            for (const Registration &registration : r.registrations) {
++                const Ref<Callback> callback = kernel.objects.find<Callback>(registration.callback);
++                if (!callback)
++                    return fmt::format("event {:#x} has callback {:#x} registered, which the state doesn't have", r.header.uid, registration.callback);
++                object.register_callback(kernel, callback, registration.notify_id);
++            }
++            return {};
++        }
++        default:
++            return {};
++        }
++    }
++
++    static std::string make(KernelState &kernel, const ObjectRecord &r) {
++        const char *name = r.header.name;
++        const SceUInt32 attr = r.header.attr;
++        Ref<KernelObject> made;
++        switch (static_cast<UidClass>(r.header.uid_class)) {
++        case UidClass::semaphore:
++            made = Ref<Semaphore>::make(attr, name, r.a, r.b);
++            break;
++        case UidClass::event_flag:
++            made = Ref<EventFlag>::make(attr, name, r.e);
++            break;
++        case UidClass::mutex:
++            made = Ref<HeavyMutex>::make(attr, name, r.a, ThreadStateRef{}, r.b);
++            break;
++        case UidClass::lw_mutex:
++            made = Ref<LwMutex>::make(attr, name, r.a, ThreadStateRef{}, r.b, Ptr<SceKernelLwMutexWork>(r.e));
++            break;
++        case UidClass::cond:
++        case UidClass::lw_cond: {
++            const bool lightweight = r.header.uid_class == class_value(UidClass::lw_cond);
++            const Ref<KernelObject> mutex = kernel.objects.find(r.a);
++            const MutexRef associated = lightweight ? MutexRef(ref_cast<LwMutex>(mutex)) : MutexRef(ref_cast<HeavyMutex>(mutex));
++            if (!associated)
++                return fmt::format("condition {:#x} has mutex {:#x}, which the state doesn't have", r.header.uid, r.a);
++            if (lightweight)
++                made = Ref<LwCond>::make(attr, name, associated, Ptr<SceKernelLwCondWork>(r.e));
++            else
++                made = Ref<HeavyCond>::make(attr, name, associated);
++            break;
++        }
++        case UidClass::rw_lock:
++            made = Ref<RWLock>::make(attr, name);
++            break;
++        case UidClass::simple_event:
++            made = Ref<SimpleEvent>::make(attr, name, 0u, SceUID(0));
++            break;
++        case UidClass::timer:
++            made = Ref<Timer>::make(kernel.timers, attr, name, SceUID(0));
++            break;
++        case UidClass::msg_pipe:
++            made = Ref<MsgPipe>::make(attr, name, SceSize(r.d), SceUID(0));
++            break;
++        case UidClass::callback: {
++            const ThreadStateRef owner = thread_by_id(kernel, r.a);
++            if (!owner)
++                return fmt::format("callback {:#x} belongs to thread {:#x}, which the state doesn't have", r.header.uid, r.a);
++            const Ref<Callback> callback = Ref<Callback>::make(r.a, name, Ptr<SceKernelCallbackFunction>(Address(r.b)), Ptr<void>(Address(r.c)));
++            {
++                const std::lock_guard<std::mutex> lock(owner->thread_mutex);
++                callback->pending = r.pending;
++                owner->callbacks.push_back(callback);
++            }
++            kernel.objects.add(callback, r.header.uid);
++            return {};
++        }
++        case UidClass::thread_event: {
++            const Ref<ThreadEventHandler> handler = Ref<ThreadEventHandler>::make(name, r.a, r.e, Address(r.b), Address(r.c));
++            {
++                const std::lock_guard<std::mutex> lock(kernel.thread_event_handlers_mutex);
++                kernel.thread_event_handlers.push_back(handler);
++            }
++            kernel.objects.add(handler, r.header.uid);
++            return {};
++        }
++        default:
++            return fmt::format("kernel object {:#x} has class {}, which states don't cover", r.header.uid, r.header.uid_class);
++        }
++        kernel.objects.add(made, r.header.uid);
++        return {};
++    }
++
++    static void drop(KernelState &kernel, KernelObject &object) {
++        const SceUID uid = object.uid;
++        switch (object.get_uid_class()) {
++        case UidClass::semaphore: kernel.objects.remove<Semaphore>(uid, 0); break;
++        case UidClass::event_flag: kernel.objects.remove<EventFlag>(uid, 0); break;
++        case UidClass::mutex: kernel.objects.remove<HeavyMutex>(uid, 0); break;
++        case UidClass::lw_mutex: kernel.objects.remove<LwMutex>(uid, 0); break;
++        case UidClass::cond: kernel.objects.remove<HeavyCond>(uid, 0); break;
++        case UidClass::lw_cond: kernel.objects.remove<LwCond>(uid, 0); break;
++        case UidClass::rw_lock: kernel.objects.remove<RWLock>(uid, 0); break;
++        case UidClass::simple_event:
++        case UidClass::timer:
++        case UidClass::msg_pipe: {
++            Event &event = static_cast<Event &>(object);
++            {
++                const auto guard = event.lock();
++                while (!event.registrations.empty())
++                    event.registrations.remove(*event.registrations.begin());
++                if (object.get_uid_class() == UidClass::timer)
++                    static_cast<Timer &>(object).timers.disarm(static_cast<Timer &>(object));
++            }
++            if (object.get_uid_class() == UidClass::timer)
++                kernel.objects.remove<Timer>(uid, 0);
++            else if (object.get_uid_class() == UidClass::simple_event)
++                kernel.objects.remove<SimpleEvent>(uid, 0);
++            else
++                kernel.objects.remove<MsgPipe>(uid, 0);
++            break;
++        }
++        case UidClass::callback: {
++            Callback &callback = static_cast<Callback &>(object);
++            if (const ThreadStateRef owner = thread_by_id(kernel, callback.thread_id)) {
++                const std::lock_guard<std::mutex> lock(owner->thread_mutex);
++                owner->close_callback(callback);
++            } else {
++                kernel.objects.remove<Callback>(uid, 0);
++            }
++            break;
++        }
++        case UidClass::thread_event: {
++            ThreadEventHandler &handler = static_cast<ThreadEventHandler &>(object);
++            {
++                const std::lock_guard<std::mutex> lock(kernel.thread_event_handlers_mutex);
++                if (handler.linked())
++                    kernel.thread_event_handlers.remove(handler);
++            }
++            kernel.objects.remove<ThreadEventHandler>(uid, 0);
++            break;
++        }
++        default:
++            break;
++        }
++    }
++
++    static void clear_holders(KernelState &kernel) {
++        for_each_object(kernel, [&](uint8_t, auto &object) {
++            using T = std::remove_cvref_t<decltype(object)>;
++            if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
++                const auto guard = object.lock();
++                object.clear_owner();
++                object.lock_count = 0;
++            } else if constexpr (std::is_same_v<T, EventFlag>) {
++                const auto guard = object.lock();
++                object.clear_holder();
++                object.holds = 0;
++            } else if constexpr (std::is_same_v<T, RWLock>) {
++                const auto guard = object.lock();
++                object.clear_write_owner();
++                object.lock_count = 0;
++            }
++        });
++    }
++};
++
+ std::string KernelSnapshot::check_safe_point(KernelState &kernel, std::chrono::milliseconds settle) {
+     if (!kernel.is_threads_paused())
+         return "the threads are not paused";
+     const auto deadline = std::chrono::steady_clock::now() + settle;
+-    for (const ThreadStateRef &thread : all_threads(kernel, kernel.threads, kernel.mutex)) {
++    for (const ThreadStateRef &thread : all_threads(kernel)) {
+         ThreadState &t = *thread;
+         std::unique_lock<std::mutex> lock(t.thread_mutex);
+-        t.cv.wait_until(lock, deadline, [&] {
+-            return t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted || (!t.runs() && !t.host_waiting);
+-        });
++        const auto settled = [&] {
++            return t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted
++                || (!t.runs() && !t.host_waiting && !(t.status == ThreadStatus::waiting && t.wait_over()));
++        };
++        t.cv.wait_until(lock, deadline, settled);
+         if (t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted)
+             continue;
+         if (t.runs())
+@@ -215,6 +771,8 @@ std::string KernelSnapshot::check_safe_point(KernelState &kernel, std::chrono::m
+         if (t.vm_suspend_count > 0 || t.exiting())
+             return fmt::format("thread {:#x} is suspended or ending", t.id);
+         if (t.status == ThreadStatus::waiting) {
++            if (t.wait_over())
++                return fmt::format("thread {:#x} is leaving its wait", t.id);
+             if (!restartable(t.wait_target.type))
+                 return fmt::format("thread {:#x} waits with type {:#x}", t.id, t.wait_target.type);
+             const CPUContext ctx = t.cpu->get_context();
+@@ -226,37 +784,39 @@ std::string KernelSnapshot::check_safe_point(KernelState &kernel, std::chrono::m
+     return {};
+ }
+ 
+-void KernelSnapshot::save(KernelState &kernel, MemState &mem, const std::vector<KeepRange> &keep, Writer &out) {
++void KernelSnapshot::save(KernelState &kernel, MemState &mem, const std::vector<KeepRange> &keep, const std::vector<SceUID> &host_threads, Writer &out) {
+     {
+-        const size_t mark = out.begin(MEMORY_TAG, 1);
++        const size_t mark = out.begin(MEMORY_TAG, MEMORY_VERSION);
+         const std::vector<MemoryRun> blocks = allocated_blocks(mem);
++        out.put(CODEC);
+         out.put(static_cast<uint32_t>(blocks.size()));
+-        std::vector<uint8_t> raw, packed;
++        std::vector<uint8_t> raw;
+         for (const MemoryRun &block : blocks) {
+             const uint32_t size = block.pages * PAGE;
+             raw.assign(size, 0);
+             for (const auto &[at, n] : outside_keep(block.address, size, keep))
+                 copy_out(mem, at, n, raw.data() + (at - block.address));
+-            mz_ulong packed_size = mz_compressBound(size);
+-            packed.resize(packed_size);
+-            if (mz_compress2(packed.data(), &packed_size, raw.data(), size, MZ_BEST_SPEED) != MZ_OK)
+-                throw std::runtime_error("memory compression failed");
++            const std::vector<std::vector<uint8_t>> pieces = pack_pieces(raw);
+             out.put(block.address);
+             out.put(block.pages);
+             out.put_string("");
+-            out.put(static_cast<uint32_t>(packed_size));
+-            out.bytes(packed.data(), packed_size);
++            out.put(static_cast<uint32_t>(pieces.size()));
++            for (const std::vector<uint8_t> &piece : pieces) {
++                out.put(static_cast<uint32_t>(piece.size()));
++                out.bytes(piece.data(), piece.size());
++            }
+         }
+         out.end(mark);
+     }
+     {
+-        const size_t mark = out.begin(KERNEL_TAG, 1);
++        const size_t mark = out.begin(KERNEL_TAG, KERNEL_VERSION);
+         out.put(kernel.next_uid.load());
++        out.put(kernel.process_time());
+         out.end(mark);
+     }
+     {
+-        const size_t mark = out.begin(THREADS_TAG, 1);
+-        const std::vector<ThreadStateRef> threads = all_threads(kernel, kernel.threads, kernel.mutex);
++        const size_t mark = out.begin(THREADS_TAG, THREADS_VERSION);
++        const std::vector<ThreadStateRef> threads = all_threads(kernel);
+         out.put(static_cast<uint32_t>(threads.size()));
+         for (const ThreadStateRef &thread : threads) {
+             ThreadState &t = *thread;
+@@ -272,6 +832,8 @@ void KernelSnapshot::save(KernelState &kernel, MemState &mem, const std::vector<
+                                                                                                             : Phase::started;
+             r.signal_pending = t.signal_pending;
+             r.callback_pending = t.callback_pending;
++            r.flags = (t.fios_application_overlays_disabled ? FIOS_OVERLAYS_DISABLED : 0) | (t.delete_on_exit ? DELETE_ON_EXIT : 0)
++                | (contains(host_threads, t.id) ? HOST_THREAD : 0);
+             r.wait_type = t.wait_target.type;
+             r.wait_id = t.wait_target.id;
+             r.priority = t.priority;
+@@ -281,63 +843,29 @@ void KernelSnapshot::save(KernelState &kernel, MemState &mem, const std::vector<
+             r.change_cpu_count = t.change_cpu_count;
+             r.tpidruro = t.cpu->get_tpidruro();
+             r.context = t.cpu->get_context();
++            if (r.phase == Phase::waiting)
++                r.context.set_sp(t.import_sp);
+             r.display_waits = t.display_waits;
++            if (r.phase == Phase::waiting && t.wait_deadline != Deadline::max()) {
++                r.timed = 1;
++                r.timeout_left = time_left_until(t.wait_deadline);
++            }
++            r.attr = t.thread_attr;
++            r.init_priority = t.init_priority;
++            r.init_affinity_mask = t.init_affinity_mask;
++            copy_name(r.name, t.name);
+             out.put(r);
+         }
+         out.end(mark);
+     }
+     {
+-        const size_t mark = out.begin(OBJECTS_TAG, 1);
++        const size_t mark = out.begin(OBJECTS_TAG, OBJECTS_VERSION);
+         Writer body;
+         uint32_t count = 0;
+         std::string refused;
+         for_each_object(kernel, [&](uint8_t table, auto &object) {
+-            using T = std::remove_cvref_t<decltype(object)>;
+             ++count;
+-            ObjectHeader header{};
+-            header.uid = object.uid;
+-            header.uid_class = class_value(object.get_uid_class());
+-            header.kernel_table = table;
+-            body.put(header);
+-            if constexpr (std::is_same_v<T, Callback>) {
+-                const ThreadStateRef owner = kernel.get_thread(object.thread_id);
+-                std::unique_lock<std::mutex> lock;
+-                if (owner)
+-                    lock = std::unique_lock<std::mutex>(owner->thread_mutex);
+-                body.put(object.pending);
+-            } else if constexpr (std::is_same_v<T, ThreadEventHandler>) {
+-            } else {
+-                const auto guard = object.lock();
+-                if constexpr (std::is_same_v<T, Semaphore>) {
+-                    body.put(object.val);
+-                } else if constexpr (std::is_same_v<T, EventFlag>) {
+-                    body.put(object.flags);
+-                    body.put(object.holder ? object.holder->id : SceUID(0));
+-                    body.put(object.holds);
+-                } else if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
+-                    body.put(object.lock_count);
+-                    body.put(object.owner);
+-                } else if constexpr (std::is_same_v<T, RWLock>) {
+-                    body.put(object.lock_count);
+-                    body.put(object.write_owner ? object.write_owner->id : SceUID(0));
+-                } else if constexpr (std::is_same_v<T, SimpleEvent> || std::is_same_v<T, Timer> || std::is_same_v<T, MsgPipe>) {
+-                    body.put(object.pattern);
+-                    body.put(object.last_user_data);
+-                    if constexpr (std::is_same_v<T, Timer>) {
+-                        if (object.is_started || object.armed)
+-                            refused = fmt::format("timer {:#x} is running", object.uid);
+-                    }
+-                    if constexpr (std::is_same_v<T, MsgPipe>) {
+-                        if (object.head_partial)
+-                            refused = fmt::format("message pipe {:#x} is in a partial transfer", object.uid);
+-                        body.put(object.capacity);
+-                        body.put(object.write_pos);
+-                        body.put(object.read_pos);
+-                        body.put(object.held);
+-                        body.bytes(object.buffer.get(), object.capacity);
+-                    }
+-                }
+-            }
++            ObjectCodec::save(kernel, body, table, object, refused);
+         });
+         if (!refused.empty())
+             throw std::runtime_error(refused);
+@@ -347,57 +875,93 @@ void KernelSnapshot::save(KernelState &kernel, MemState &mem, const std::vector<
+     }
+ }
+ 
+-std::string KernelSnapshot::check_shape(KernelState &kernel, MemState &mem, Reader &in, size_t first) {
+-    uint32_t version = 0;
+-    if (!in.section(MEMORY_TAG, version, first) || version != 1)
+-        return "no memory section";
+-    uint32_t count = 0;
+-    in.get(count);
+-    const std::vector<MemoryRun> live = allocated_blocks(mem);
+-    if (count != live.size())
+-        return fmt::format("{} memory blocks saved, {} allocated now", count, live.size());
++namespace {
++
++bool known_codec(Codec codec) {
++#ifdef __APPLE__
++    return codec == Codec::deflate || codec == Codec::lz4;
++#else
++    return codec == Codec::deflate;
++#endif
++}
++
++bool read_layout(Reader &in, size_t first, std::vector<MemoryRun> &blocks) {
++    uint32_t version = 0, count = 0;
++    Codec codec{};
++    if (!in.section(MEMORY_TAG, version, first) || version != MEMORY_VERSION || !in.get(codec) || !known_codec(codec) || !in.get(count))
++        return false;
++    PackedBlock packed;
+     for (uint32_t i = 0; i < count; ++i) {
+-        MemoryRun block{};
+-        std::string name;
+-        uint32_t packed = 0;
+-        if (!in.get(block.address) || !in.get(block.pages) || !in.get_string(name) || !in.get(packed) || !in.view(packed))
+-            return "damaged memory section";
+-        if (block.address != live[i].address || block.pages != live[i].pages)
+-            return fmt::format("memory block {:#x} ({} pages) is not allocated the same way now", block.address, block.pages);
++        if (!read_block(in, packed))
++            return false;
++        blocks.push_back(packed.block);
+     }
++    return true;
++}
+ 
+-    if (!in.section(THREADS_TAG, version, first) || version != 1 || !in.get(count))
+-        return "no thread section";
+-    const std::vector<ThreadStateRef> threads = all_threads(kernel, kernel.threads, kernel.mutex);
+-    if (count != threads.size())
+-        return fmt::format("{} threads saved, {} now", count, threads.size());
++std::optional<MemoryRun> block_at(const std::vector<MemoryRun> &blocks, Address address) {
++    for (const MemoryRun &block : blocks)
++        if (address >= block.address && uint64_t(address) < uint64_t(block.address) + uint64_t(block.pages) * PAGE)
++            return block;
++    return std::nullopt;
++}
++
++std::vector<MemoryRun> pinned_blocks(const std::vector<MemoryRun> &live, const std::vector<KeepRange> &pinned) {
++    std::vector<MemoryRun> blocks;
++    for (const KeepRange &range : pinned) {
++        if (const std::optional<MemoryRun> block = block_at(live, range.address)) {
++            if (std::ranges::none_of(blocks, [&](const MemoryRun &b) { return b.address == block->address; }))
++                blocks.push_back(*block);
++        }
++    }
++    return blocks;
++}
++
++bool same_block(const MemoryRun &a, const MemoryRun &b) {
++    return a.address == b.address && a.pages == b.pages;
++}
++
++}
++
++std::string KernelSnapshot::check(KernelState &kernel, MemState &mem, Reader &in, size_t first, const std::vector<KeepRange> &pinned) {
++    std::vector<MemoryRun> saved;
++    if (!read_layout(in, first, saved))
++        return "no memory section of this version";
++    const std::vector<MemoryRun> live = allocated_blocks(mem);
++    for (const MemoryRun &block : pinned_blocks(live, pinned)) {
++        for (const MemoryRun &other : saved) {
++            if (!same_block(block, other) && overlaps(block.address, uint64_t(block.pages) * PAGE, other.address, uint64_t(other.pages) * PAGE))
++                return fmt::format("memory block {:#x} holds code loaded since, where the state has other memory", block.address);
++        }
++    }
++    uint32_t version = 0, count = 0;
++    if (!in.section(KERNEL_TAG, version, first) || version != KERNEL_VERSION)
++        return "no kernel section of this version";
++    if (!in.section(THREADS_TAG, version, first) || version != THREADS_VERSION || !in.get(count))
++        return "no thread section of this version";
+     for (uint32_t i = 0; i < count; ++i) {
+         ThreadRecord r{};
+         if (!in.get(r))
+             return "damaged thread section";
+-        ThreadState &t = *threads[i];
+-        const std::lock_guard<std::mutex> lock(t.thread_mutex);
+-        if (r.id != t.id || r.entry_point != t.entry_point || r.stack != t.stack.get() || r.stack_size != t.stack_size || r.tls != t.tls.get())
+-            return fmt::format("thread {:#x} is not the same thread now", r.id);
+-        const bool saved_ran = r.phase == Phase::started || r.phase == Phase::waiting;
+-        const bool runs_now = t.status == ThreadStatus::running || t.status == ThreadStatus::waiting;
+-        if (saved_ran != runs_now || (r.phase == Phase::deleted) != (t.status == ThreadStatus::deleted))
+-            return fmt::format("thread {:#x} has started or ended since", r.id);
+     }
+-
+-    if (!in.section(OBJECTS_TAG, version, first) || version != 1 || !in.get(count))
+-        return "no object section";
+-    uint32_t live_count = 0;
+-    for_each_object(kernel, [&](uint8_t, auto &) { ++live_count; });
+-    if (count != live_count)
+-        return fmt::format("{} kernel objects saved, {} now", count, live_count);
++    if (!in.finished())
++        return "damaged thread section";
++    if (!in.section(OBJECTS_TAG, version, first) || version != OBJECTS_VERSION || !in.get(count))
++        return "no object section of this version";
++    for (uint32_t i = 0; i < count; ++i) {
++        ObjectRecord r;
++        if (!ObjectCodec::read(in, r))
++            return "damaged object section";
++    }
++    if (!in.finished())
++        return "damaged object section";
+     return {};
+ }
+ 
+ std::string KernelSnapshot::rewind_waits(KernelState &kernel, std::chrono::milliseconds settle) {
+     if (!kernel.is_threads_paused())
+         return "the threads are not paused";
+-    const std::vector<ThreadStateRef> threads = all_threads(kernel, kernel.threads, kernel.mutex);
++    const std::vector<ThreadStateRef> threads = all_threads(kernel);
+     for (const ThreadStateRef &thread : threads) {
+         ThreadState &t = *thread;
+         const std::lock_guard<std::mutex> lock(t.thread_mutex);
+@@ -420,28 +984,79 @@ std::string KernelSnapshot::rewind_waits(KernelState &kernel, std::chrono::milli
+     return {};
+ }
+ 
+-std::string KernelSnapshot::load(KernelState &kernel, MemState &mem, const std::vector<KeepRange> &keep, Reader &in, size_t first, int64_t vblank_shift) {
++std::string KernelSnapshot::retire(KernelState &kernel, const std::vector<SceUID> &host_threads, std::chrono::milliseconds settle) {
++    ObjectCodec::clear_holders(kernel);
++
++    std::vector<SceUID> ending;
++    for (const ThreadStateRef &thread : all_threads(kernel)) {
++        if (contains(host_threads, thread->id))
++            continue;
++        {
++            const std::lock_guard<std::mutex> lock(thread->thread_mutex);
++            thread->stack.release();
++            thread->tls.release();
++        }
++        thread->remove();
++        ending.push_back(thread->id);
++    }
++    {
++        std::unique_lock<std::mutex> lock(kernel.mutex);
++        const bool gone = kernel.thread_deleted_cond.wait_until(lock, std::chrono::steady_clock::now() + settle, [&] {
++            return std::ranges::none_of(ending, [&](SceUID id) { return kernel.threads.contains(id); });
++        });
++        if (!gone)
++            return "a thread of the game didn't end";
++    }
++
++    std::vector<Ref<KernelObject>> objects;
++    for_each_object_in(kernel.objects, [&](auto &object) { objects.push_back(Ref<KernelObject>::from(object)); });
++    std::ranges::stable_partition(objects, [](const Ref<KernelObject> &o) {
++        return o->get_uid_class() == UidClass::cond || o->get_uid_class() == UidClass::lw_cond;
++    });
++    for (const Ref<KernelObject> &object : objects)
++        ObjectCodec::drop(kernel, *object);
++    return {};
++}
++
++std::string KernelSnapshot::load(KernelState &kernel, MemState &mem, const std::vector<KeepRange> &keep, const std::vector<KeepRange> &pinned, Reader &in, size_t first, int64_t vblank_shift) {
+     uint32_t version = 0, count = 0;
+ 
+-    if (!in.section(MEMORY_TAG, version, first) || !in.get(count))
++    std::vector<MemoryRun> saved;
++    if (!read_layout(in, first, saved))
++        return "no memory section";
++    release_all_protection(mem);
++    {
++        const std::vector<MemoryRun> live = allocated_blocks(mem);
++        const std::vector<MemoryRun> keep_allocated = pinned_blocks(live, pinned);
++        for (const MemoryRun &block : live) {
++            if (std::ranges::any_of(saved, [&](const MemoryRun &b) { return same_block(b, block); }))
++                continue;
++            if (std::ranges::any_of(keep_allocated, [&](const MemoryRun &b) { return same_block(b, block); }))
++                continue;
++            release_protection(mem, block.address, block.pages * PAGE);
++            kernel.invalidate_jit_cache(block.address, block.pages * PAGE);
++            free(mem, block.address);
++        }
++        for (const MemoryRun &block : saved) {
++            if (std::ranges::any_of(live, [&](const MemoryRun &b) { return same_block(b, block); }))
++                continue;
++            if (!try_alloc_at(mem, block.address, block.pages * PAGE, "state"))
++                return fmt::format("memory block {:#x} ({} pages) could not be allocated", block.address, block.pages);
++        }
++    }
++
++    Codec codec{};
++    if (!in.section(MEMORY_TAG, version, first) || !in.get(codec) || !in.get(count))
+         return "no memory section";
+     std::vector<uint8_t> raw;
+     std::vector<std::pair<Address, uint32_t>> changed;
++    PackedBlock packed;
+     for (uint32_t i = 0; i < count; ++i) {
+-        MemoryRun block{};
+-        std::string name;
+-        uint32_t packed_size = 0;
+-        in.get(block.address);
+-        in.get(block.pages);
+-        in.get_string(name);
+-        in.get(packed_size);
+-        const uint8_t *packed = in.view(packed_size);
+-        if (!packed)
++        if (!read_block(in, packed))
+             return "damaged memory section";
++        const MemoryRun &block = packed.block;
+         const uint32_t size = block.pages * PAGE;
+-        raw.resize(size);
+-        mz_ulong raw_size = size;
+-        if (mz_uncompress(raw.data(), &raw_size, packed, packed_size) != MZ_OK || raw_size != size)
++        if (!unpack_block(codec, packed, raw))
+             return fmt::format("memory block {:#x} doesn't unpack", block.address);
+         for (const auto &[at, n] : outside_keep(block.address, size, keep)) {
+             Address address = at;
+@@ -468,136 +1083,26 @@ std::string KernelSnapshot::load(KernelState &kernel, MemState &mem, const std::
+     if (!in.section(KERNEL_TAG, version, first))
+         return "no kernel section";
+     uint32_t next_uid = 0;
++    uint64_t process_time = 0;
+     in.get(next_uid);
+-
+-    if (!in.section(OBJECTS_TAG, version, first) || !in.get(count))
+-        return "no object section";
+-    const auto thread_by_id = [&](SceUID id) -> ThreadStateRef {
+-        const std::lock_guard<std::mutex> lock(kernel.mutex);
+-        const auto it = kernel.threads.find(id);
+-        return it == kernel.threads.end() ? ThreadStateRef{} : it->second;
+-    };
+-    for_each_object(kernel, [&](uint8_t, auto &object) {
+-        using T = std::remove_cvref_t<decltype(object)>;
+-        if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
+-            const auto guard = object.lock();
+-            object.clear_owner();
+-            object.lock_count = 0;
+-        } else if constexpr (std::is_same_v<T, EventFlag>) {
+-            const auto guard = object.lock();
+-            object.clear_holder();
+-            object.holds = 0;
+-        } else if constexpr (std::is_same_v<T, RWLock>) {
+-            const auto guard = object.lock();
+-            object.clear_write_owner();
+-            object.lock_count = 0;
+-        }
+-    });
+-    std::string problem;
+-    for (uint32_t i = 0; i < count && problem.empty(); ++i) {
+-        ObjectHeader header{};
+-        if (!in.get(header))
+-            return "damaged object section";
+-        const Ref<KernelObject> found = find_object(kernel, header.kernel_table, header.uid);
+-        if (!found || class_value(found->get_uid_class()) != header.uid_class)
+-            return fmt::format("kernel object {:#x} is not the same object now", header.uid);
+-        const auto restore = [&]<typename T>(T &object) {
+-            if constexpr (std::is_same_v<T, Callback>) {
+-                Callback::Notification pending{};
+-                in.get(pending);
+-                if (const ThreadStateRef owner = thread_by_id(object.thread_id)) {
+-                    const std::lock_guard<std::mutex> lock(owner->thread_mutex);
+-                    object.pending = pending;
+-                }
+-            } else if constexpr (std::is_same_v<T, Semaphore>) {
+-                const auto guard = object.lock();
+-                in.get(object.val);
+-            } else if constexpr (std::is_same_v<T, EventFlag>) {
+-                SceUInt32 flags = 0;
+-                SceUID holder = 0;
+-                int holds = 0;
+-                in.get(flags);
+-                in.get(holder);
+-                in.get(holds);
+-                const ThreadStateRef thread = holder ? thread_by_id(holder) : ThreadStateRef{};
+-                const auto guard = object.lock();
+-                object.flags = flags;
+-                if (thread && holds > 0) {
+-                    object.set_holder(*thread);
+-                    object.holds = holds;
+-                }
+-            } else if constexpr (std::is_same_v<T, HeavyMutex> || std::is_same_v<T, LwMutex>) {
+-                SceInt32 lock_count = 0;
+-                SceUID owner = 0;
+-                in.get(lock_count);
+-                in.get(owner);
+-                const ThreadStateRef thread = owner ? thread_by_id(owner) : ThreadStateRef{};
+-                if (owner && !thread) {
+-                    problem = fmt::format("mutex {:#x} belongs to a thread that is gone", object.uid);
+-                    return;
+-                }
+-                const auto guard = object.lock();
+-                if (thread)
+-                    object.set_owner(*thread);
+-                object.lock_count = lock_count;
+-            } else if constexpr (std::is_same_v<T, RWLock>) {
+-                SceInt32 lock_count = 0;
+-                SceUID writer = 0;
+-                in.get(lock_count);
+-                in.get(writer);
+-                const ThreadStateRef thread = writer ? thread_by_id(writer) : ThreadStateRef{};
+-                const auto guard = object.lock();
+-                if (thread)
+-                    object.set_write_owner(*thread);
+-                object.lock_count = lock_count;
+-            } else if constexpr (std::is_same_v<T, SimpleEvent> || std::is_same_v<T, Timer> || std::is_same_v<T, MsgPipe>) {
+-                const auto guard = object.lock();
+-                in.get(object.pattern);
+-                in.get(object.last_user_data);
+-                if constexpr (std::is_same_v<T, MsgPipe>) {
+-                    SceSize capacity = 0;
+-                    in.get(capacity);
+-                    if (capacity != object.capacity) {
+-                        problem = fmt::format("message pipe {:#x} has another size now", object.uid);
+-                        return;
+-                    }
+-                    in.get(object.write_pos);
+-                    in.get(object.read_pos);
+-                    in.get(object.held);
+-                    in.bytes(object.buffer.get(), capacity);
+-                    object.waiting_side = MsgPipe::Side::none;
+-                    object.side_count = 0;
+-                    object.head_partial = false;
+-                }
+-            }
+-        };
+-        switch (static_cast<UidClass>(header.uid_class)) {
+-        case UidClass::semaphore: restore(*ref_cast<Semaphore>(found)); break;
+-        case UidClass::event_flag: restore(*ref_cast<EventFlag>(found)); break;
+-        case UidClass::mutex: restore(*ref_cast<HeavyMutex>(found)); break;
+-        case UidClass::lw_mutex: restore(*ref_cast<LwMutex>(found)); break;
+-        case UidClass::rw_lock: restore(*ref_cast<RWLock>(found)); break;
+-        case UidClass::simple_event: restore(*ref_cast<SimpleEvent>(found)); break;
+-        case UidClass::timer: restore(*ref_cast<Timer>(found)); break;
+-        case UidClass::msg_pipe: restore(*ref_cast<MsgPipe>(found)); break;
+-        case UidClass::callback: restore(*ref_cast<Callback>(found)); break;
+-        default: break;
+-        }
+-        if (!in.ok())
+-            return "damaged object section";
+-    }
+-    if (!problem.empty())
+-        return problem;
++    in.get(process_time);
++    kernel.process_start = GuestClock::microseconds() - process_time;
+ 
+     if (!in.section(THREADS_TAG, version, first) || !in.get(count))
+         return "no thread section";
+-    for (uint32_t i = 0; i < count; ++i) {
+-        ThreadRecord r{};
++    std::vector<ThreadRecord> records(count);
++    for (ThreadRecord &r : records) {
+         if (!in.get(r))
+             return "damaged thread section";
+-        const ThreadStateRef thread = thread_by_id(r.id);
++    }
++    for (const ThreadRecord &r : records) {
++        if ((r.flags & HOST_THREAD) || r.phase == Phase::deleted)
++            continue;
++        if (thread_by_id(kernel, r.id))
++            return fmt::format("thread {:#x} still exists", r.id);
++        const ThreadStateRef thread = kernel.restore_thread(mem, r.id, name_of(r.name).c_str(), r.entry_point, r.init_priority, r.init_affinity_mask, r.stack_size, r.attr, r.stack, r.tls);
+         if (!thread)
+-            return fmt::format("thread {:#x} is gone", r.id);
++            return fmt::format("thread {:#x} could not be made again", r.id);
+         ThreadState &t = *thread;
+         const std::lock_guard<std::mutex> lock(t.thread_mutex);
+         t.signal_pending = r.signal_pending;
+@@ -605,19 +1110,83 @@ std::string KernelSnapshot::load(KernelState &kernel, MemState &mem, const std::
+         t.returned_value = r.returned_value;
+         t.last_cpu = r.last_cpu;
+         t.change_cpu_count = r.change_cpu_count;
+-        if (t.status == ThreadStatus::dormant || t.status == ThreadStatus::deleted)
+-            continue;
++        t.fios_application_overlays_disabled = r.flags & FIOS_OVERLAYS_DISABLED;
++        t.delete_on_exit = r.flags & DELETE_ON_EXIT;
+         t.priority = r.priority;
+         t.affinity_mask = r.affinity_mask;
+-        CPUContext ctx = r.context;
+-        if (r.phase == Phase::waiting)
+-            ctx.set_pc(ctx.get_pc() - arm::ARM_INSTRUCTION_SIZE);
+-        t.cpu->set_context(ctx);
+         t.cpu->set_tpidruro(r.tpidruro);
+-        t.cpu->clear_exclusive();
+         t.display_waits = r.display_waits;
+         for (uint64_t &base : t.display_waits.bases)
+             base = uint64_t(int64_t(base) + vblank_shift);
++        if (r.phase == Phase::dormant) {
++            t.cpu->set_context(r.context);
++            continue;
++        }
++        CPUContext ctx = r.context;
++        if (r.phase == Phase::waiting) {
++            ctx.set_pc(ctx.get_pc() - arm::ARM_INSTRUCTION_SIZE);
++            const uint32_t kind = r.wait_type & ~SCE_KERNEL_WAITTYPE_CB_BIT;
++            const bool kernel_object_wait = kind != SCE_KERNEL_WAITTYPE_DELAY && kind != SCE_KERNEL_WAITTYPE_SIGNAL;
++            t.resume_wait_left = r.timed && kernel_object_wait ? std::optional<SceUInt32>(r.timeout_left) : std::nullopt;
++            switch (kind) {
++            case SCE_KERNEL_WAITTYPE_COND_SIGNAL:
++            case SCE_KERNEL_WAITTYPE_LW_COND_SIGNAL:
++                t.condition_resume = ThreadState::ConditionResume::signal;
++                break;
++            case SCE_KERNEL_WAITTYPE_COND_MUTEX:
++            case SCE_KERNEL_WAITTYPE_LW_COND_LW_MUTEX:
++                t.condition_resume = ThreadState::ConditionResume::relock;
++                break;
++            default:
++                break;
++            }
++        }
++        t.cpu->set_context(ctx);
++        t.cpu->clear_exclusive();
++        t.update_status(ThreadStatus::running);
++    }
++
++    if (!in.section(OBJECTS_TAG, version, first) || !in.get(count))
++        return "no object section";
++    std::vector<ObjectRecord> objects(count);
++    for (ObjectRecord &r : objects) {
++        if (!ObjectCodec::read(in, r))
++            return "damaged object section";
++    }
++    const auto in_first_pass = [](const ObjectRecord &r) {
++        switch (static_cast<UidClass>(r.header.uid_class)) {
++        case UidClass::cond:
++        case UidClass::lw_cond:
++            return false;
++        default:
++            return true;
++        }
++    };
++    for (int pass = 0; pass < 2; ++pass) {
++        for (const ObjectRecord &r : objects) {
++            if (r.header.kernel_table || in_first_pass(r) != (pass == 0))
++                continue;
++            if (kernel.objects.find(r.header.uid))
++                return fmt::format("kernel object {:#x} still exists", r.header.uid);
++            if (std::string why = ObjectCodec::make(kernel, r); !why.empty())
++                return why;
++        }
++    }
++    for (const ObjectRecord &r : objects) {
++        Ref<KernelObject> found = r.header.kernel_table ? kernel.kernel_objects.find(r.header.uid) : kernel.objects.find(r.header.uid);
++        if (r.header.kernel_table && (!found || class_value(found->get_uid_class()) != r.header.uid_class || name_of(r.header.name) != name_of(found->name))) {
++            found = nullptr;
++            for_each_object_in(kernel.kernel_objects, [&](auto &object) {
++                if (!found && class_value(object.get_uid_class()) == r.header.uid_class && name_of(r.header.name) == name_of(object.name))
++                    found = Ref<KernelObject>::from(object);
++            });
++            if (!found)
++                continue;
++        }
++        if (!found || class_value(found->get_uid_class()) != r.header.uid_class)
++            return fmt::format("kernel object {:#x} was not made again", r.header.uid);
++        if (std::string why = ObjectCodec::restore(kernel, r, *found); !why.empty())
++            return why;
+     }
+ 
+     kernel.next_uid.store(next_uid);
+diff --git a/vita3k/kernel/src/sync_primitives.cpp b/vita3k/kernel/src/sync_primitives.cpp
+index 855c6d75ff..08274887f2 100644
+--- a/vita3k/kernel/src/sync_primitives.cpp
++++ b/vita3k/kernel/src/sync_primitives.cpp
+@@ -23,6 +23,7 @@
+ #include <util/log.h>
+ 
+ #include <algorithm>
++#include <utility>
+ #include <cassert>
+ #include <optional>
+ 
+@@ -118,6 +119,9 @@ SceInt32 Waitable::wait(std::unique_lock<std::mutex> &lock, ThreadState &thread,
+     if (callbacks && thread.has_pending_callbacks())
+         return SCE_KERNEL_ERROR_NOTIFY_CALLBACK;
+     queue(thread, request);
++    if (const std::optional<SceUInt32> left = std::exchange(thread.resume_wait_left, std::nullopt); left && deadline != Deadline::max())
++        deadline = Deadline::clock::now() + std::chrono::microseconds(*left);
++    thread.wait_deadline = deadline;
+     const WaitTarget target{ type, uid };
+     SceInt32 result;
+     // Ignore stray wakeups, like one left over from an earlier wait
+@@ -127,6 +131,7 @@ SceInt32 Waitable::wait(std::unique_lock<std::mutex> &lock, ThreadState &thread,
+         lock.lock();
+     } while (!thread.ender_result && result == SCE_KERNEL_OK);
+     writeback_timeout(timeout, deadline);
++    thread.wait_deadline = Deadline::max();
+     // A waker's result wins, it already handed over what the waiter waits for, unless the thread is
+     // ending. Read once, since a wait in the callbacks below may reuse it.
+     if (const std::optional<SceInt32> ended = thread.ender_result; ended && result != SCE_KERNEL_ERROR_THREAD_STOPPED) {
+@@ -769,6 +774,37 @@ uint64_t Timer::count() const {
+     return is_started ? timer_clock() - base : stopped_count;
+ }
+ 
++Timer::Counts Timer::counts() const {
++    Counts saved{};
++    saved.count = count();
++    saved.schedule = schedule;
++    saved.interval = event_interval;
++    saved.started = is_started;
++    saved.armed = armed;
++    saved.repeat = is_repeat;
++    saved.pulse = is_pulse;
++    saved.queued = linked();
++    return saved;
++}
++
++void Timer::set_counts(const Counts &saved) {
++    timers.disarm(*this);
++    is_started = saved.started;
++    armed = saved.armed;
++    is_repeat = saved.repeat;
++    is_pulse = saved.pulse;
++    schedule = saved.schedule;
++    event_interval = saved.interval;
++    const uint64_t now = timer_clock();
++    if (is_started) {
++        base = now - saved.count;
++        if (armed && saved.queued)
++            timers.arm(*this, now + (schedule > saved.count ? schedule - saved.count : 0));
++    } else {
++        stopped_count = saved.count;
++    }
++}
++
+ SceInt32 Timer::get_time(uint64_t &time) const {
+     const auto guard = lock();
+     if (!guard)
+@@ -1508,14 +1544,17 @@ SceInt32 Condvar::wait(MemState &mem, ThreadState &thread, SceUInt32 *timeout, b
+     if (!guard)
+         return lightweight() ? SCE_KERNEL_ERROR_UNKNOWN_LW_COND_ID : SCE_KERNEL_ERROR_UNKNOWN_COND_ID;
+ 
+-    if (const SceInt32 error = associated_mutex->release(mem, thread, 1))
+-        return error;
++    const auto resume = std::exchange(thread.condition_resume, ThreadState::ConditionResume::none);
++    if (resume == ThreadState::ConditionResume::none) {
++        if (const SceInt32 error = associated_mutex->release(mem, thread, 1))
++            return error;
++    }
+ 
+     // Condition waits have nothing to take, they only wait for a signal
+     const SceUInt32 type = wait_type(lightweight() ? SCE_KERNEL_WAITTYPE_LW_COND_SIGNAL : SCE_KERNEL_WAITTYPE_COND_SIGNAL, callbacks);
+     const Deadline deadline = deadline_from(timeout);
+-    SceInt32 r;
+-    while (true) {
++    SceInt32 r = SCE_KERNEL_OK;
++    while (resume != ThreadState::ConditionResume::relock) {
+         r = run_wait_callbacks(guard, thread, callbacks);
+         if (r != SCE_KERNEL_OK)
+             break;
+diff --git a/vita3k/kernel/src/thread.cpp b/vita3k/kernel/src/thread.cpp
+index 1f802775ad..93fcec06c9 100644
+--- a/vita3k/kernel/src/thread.cpp
++++ b/vita3k/kernel/src/thread.cpp
+@@ -65,14 +65,20 @@ static void fill_unkept_vfp(CPUContext &ctx) {
+     }
+ }
+ 
+-ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr)
++static Block thread_block(MemState &mem, uint32_t size, const std::string &name, Address restored) {
++    if (!restored)
++        return alloc_block(mem, size, name.c_str());
++    return Block(restored, [&mem](Address address) { free(mem, address); });
++}
++
++ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr, Address restored_stack, Address restored_tls)
+     : WithUidClass(SCE_KERNEL_ATTR_TH_FIFO, name)
+     , id(id)
+     , entry_point(entry_point)
+     , thread_attr(attr | SCE_KERNEL_THREAD_ATTR_USER)
+     , stack_size(align(stack_size, KiB(4)))
+-    , stack(alloc_block(mem, this->stack_size, fmt::format("Stack for thread {} (#{})", name, id).c_str()))
+-    , tls(alloc_block(mem, SCE_KERNEL_TLS_SIZE + kernel.tls_msize, fmt::format("TLS for thread {} (#{})", name, id).c_str()))
++    , stack(thread_block(mem, this->stack_size, fmt::format("Stack for thread {} (#{})", name, id), restored_stack))
++    , tls(thread_block(mem, SCE_KERNEL_TLS_SIZE + kernel.tls_msize, fmt::format("TLS for thread {} (#{})", name, id), restored_tls))
+     , cpu(std::move(cpu))
+     , init_priority(created_priority(init_priority))
+     , init_affinity_mask(affinity_mask)
+@@ -81,6 +87,8 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
+     , priority(this->init_priority)
+     , affinity_mask(affinity_mask) {
+     uid = id;
++    if (restored_stack)
++        return;
+     memset(stack.get_ptr<void>().get(mem), 0xcc, this->stack_size);
+     memset(tls.get_ptr<void>().get(mem), 0, SCE_KERNEL_TLS_SIZE + kernel.tls_msize);
+ 
+@@ -323,6 +331,7 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
+         // the abort handler, then the debugger's hold
+         switch (exit.kind) {
+         case GuestExit::Kind::import:
++            import_sp = cpu->get_sp();
+             cpu->write_call_result(kernel.call_import(*cpu, exit.value, id));
+             cpu->clear_exclusive();
+             start_deferred_callback();
+diff --git a/vita3k/mem/include/mem/block.h b/vita3k/mem/include/mem/block.h
+index 39ef61fa4f..ddf4d94814 100644
+--- a/vita3k/mem/include/mem/block.h
++++ b/vita3k/mem/include/mem/block.h
+@@ -69,6 +69,11 @@ public:
+         return addr;
+     }
+ 
++    Address release() {
++        deleter = nullptr;
++        return addr;
++    }
++
+     template <class T>
+     Ptr<T> get_ptr() const {
+         return Ptr<T>(addr);
+diff --git a/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp b/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
+index 1d351b55ee..f36c3190ba 100644
+--- a/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
++++ b/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
+@@ -21,6 +21,12 @@
+ #include <codec/state.h>
+ #include <kernel/state.h>
+ #include <util/lock_and_find.h>
++#include <kernel/snapshot.h>
++#include <modules/snapshot.h>
++
++#include <array>
++#include <cstring>
++
+ #include <util/tracy.h>
+ 
+ TRACY_MODULE_NAME(SceAudiodecUser);
+@@ -55,6 +61,16 @@ struct AudiodecState {
+     CodecDecodersMap codecs;
+ };
+ 
++struct SceAudiodecInfo;
++struct AudiodecMade {
++    SceAudiodecCodec codec;
++    std::array<uint8_t, 24> info;
++};
++static std::map<SceUID, AudiodecMade> &made_decoders() {
++    static std::map<SceUID, AudiodecMade> made;
++    return made;
++}
++
+ struct SceAudiodecInfoAt9 {
+     uint32_t config_data;
+     uint32_t channels;
+@@ -164,6 +180,11 @@ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiode
+     SceUID handle = emuenv.kernel.get_next_uid();
+     ctrl->handle = handle;
+     state->codecs[codec].insert(handle);
++    {
++        AudiodecMade made{ codec, {} };
++        std::memcpy(made.info.data(), ctrl->info.get(emuenv.mem), std::min(sizeof(made.info), sizeof(SceAudiodecInfo)));
++        made_decoders()[handle] = made;
++    }
+ 
+     switch (codec) {
+     case SCE_AUDIODEC_TYPE_AT9: {
+@@ -318,6 +339,7 @@ EXPORT(int, sceAudiodecDeleteDecoder, SceAudiodecCtrl *ctrl) {
+     const auto state = emuenv.kernel.obj_store.get<AudiodecState>();
+     std::lock_guard<std::mutex> lock(state->mutex);
+     state->decoders.erase(ctrl->handle);
++    made_decoders().erase(ctrl->handle);
+ 
+     // there are at most 4 different codecs, we can afford to look
+     // at all of them (the handle is in one of them)
+@@ -456,3 +478,92 @@ EXPORT(SceInt32, sceAudiodecTermLibrary, SceAudiodecCodec codecType) {
+     state->codecs.erase(codecType);
+     return 0;
+ }
++
++namespace {
++
++module_snapshot::Bytes save_decoders(EmuEnvState &emuenv) {
++    AudiodecState *state = emuenv.kernel.obj_store.find<AudiodecState>();
++    if (!state)
++        return {};
++    snapshot::Writer out;
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    out.put(static_cast<uint32_t>(state->codecs.size()));
++    for (const auto &[codec, handles] : state->codecs) {
++        out.put(codec);
++        out.put(static_cast<uint32_t>(handles.size()));
++        for (const SceUID handle : handles)
++            out.put(handle);
++    }
++    uint32_t count = 0;
++    for (const auto &[handle, _] : state->decoders)
++        count += made_decoders().contains(handle);
++    out.put(count);
++    for (const auto &[handle, _] : state->decoders) {
++        if (const auto it = made_decoders().find(handle); it != made_decoders().end()) {
++            out.put(handle);
++            out.put(it->second);
++        }
++    }
++    return std::move(out.data);
++}
++
++std::string restore_decoders(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes) {
++    AudiodecState *state = emuenv.kernel.obj_store.find<AudiodecState>();
++    if (!state)
++        return bytes.empty() ? std::string{} : "the audio decoder library is not loaded";
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    state->decoders.clear();
++    state->codecs.clear();
++    made_decoders().clear();
++    if (bytes.empty())
++        return {};
++    snapshot::Reader in(bytes.data(), bytes.size());
++    uint32_t codecs = 0;
++    if (!in.get(codecs) || codecs > 16)
++        return "damaged audio decoder state";
++    for (uint32_t i = 0; i < codecs; ++i) {
++        SceAudiodecCodec codec{};
++        uint32_t count = 0;
++        if (!in.get(codec) || !in.get(count) || count > 4096)
++            return "damaged audio decoder state";
++        CodecDecoders &handles = state->codecs[codec];
++        for (uint32_t j = 0; j < count; ++j) {
++            SceUID handle = 0;
++            if (!in.get(handle))
++                return "damaged audio decoder state";
++            handles.insert(handle);
++        }
++    }
++    uint32_t count = 0;
++    if (!in.get(count) || count > 4096)
++        return "damaged audio decoder state";
++    for (uint32_t i = 0; i < count; ++i) {
++        SceUID handle = 0;
++        AudiodecMade made{};
++        if (!in.get(handle) || !in.get(made))
++            return "damaged audio decoder state";
++        SceAudiodecInfo info{};
++        std::memcpy(&info, made.info.data(), std::min(sizeof(made.info), sizeof(info)));
++        DecoderPtr decoder;
++        switch (made.codec) {
++        case SCE_AUDIODEC_TYPE_AT9:
++            decoder = std::make_shared<Atrac9DecoderState>(info.at9.config_data);
++            break;
++        case SCE_AUDIODEC_TYPE_AAC:
++            decoder = std::make_shared<AacDecoderState>(info.aac.sample_rate, info.aac.channels, info.aac.is_sbr != 0);
++            break;
++        case SCE_AUDIODEC_TYPE_MP3:
++            decoder = std::make_shared<Mp3DecoderState>(info.mp3.channels);
++            break;
++        default:
++            return fmt::format("audio decoder {:#x} has a codec states don't cover", handle);
++        }
++        state->decoders[handle] = decoder;
++        made_decoders()[handle] = made;
++    }
++    return {};
++}
++
++const module_snapshot::Registration audio_decoders("audiodec", save_decoders, restore_decoders);
++
++}
+diff --git a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+index 6a792c6d41..0ddb96a9a1 100644
+--- a/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
++++ b/vita3k/modules/SceAvPlayer/SceAvPlayer.cpp
+@@ -24,6 +24,8 @@
+ #include <kernel/state.h>
+ 
+ #include "player_handles.h"
++#include <kernel/snapshot.h>
++#include <modules/snapshot.h>
+ #include "texture_frames.h"
+ #include <util/log.h>
+ 
+@@ -721,3 +723,91 @@ EXPORT(int, sceAvPlayerStop, SceUID player_handle) {
+     run_event_callback(emuenv, *thread, player_info, SCE_AVPLAYER_STATE_STOP, 0, Ptr<void>(0));
+     return 0;
+ }
++
++namespace {
++
++struct SavedPlayer {
++    int32_t handle;
++    SceAvPlayerMemoryAllocator memory_allocator;
++    SceAvPlayerFileManager file_manager;
++    SceAvPlayerEventManager event_manager;
++    int32_t frame_buffer_count;
++    Address frame_block;
++    uint32_t frame_block_size;
++    uint32_t frame_index;
++    uint8_t auto_start;
++    uint8_t awaiting_source;
++    uint8_t reserved[2];
++};
++
++std::string check_players(EmuEnvState &emuenv) {
++    AvPlayerState *state = emuenv.kernel.obj_store.find<AvPlayerState>();
++    if (!state)
++        return {};
++    bool playing = false;
++    state->for_each([&](int32_t, const PlayerPtr &player) {
++        const auto lock = lock_player(player);
++        if (lock && (!player->player.video_playing.empty() || !player->player.videos_queue.empty()))
++            playing = true;
++    });
++    return playing ? "a movie is playing" : std::string{};
++}
++
++module_snapshot::Bytes save_players(EmuEnvState &emuenv) {
++    AvPlayerState *state = emuenv.kernel.obj_store.find<AvPlayerState>();
++    if (!state)
++        return {};
++    std::vector<SavedPlayer> saved;
++    state->for_each([&](int32_t handle, const PlayerPtr &player) {
++        const auto lock = lock_player(player);
++        if (!lock)
++            return;
++        saved.push_back({ handle, player->memory_allocator, player->file_manager, player->event_manager, player->frame_buffer_count,
++            player->frame_block.address(), player->frame_block_size, player->frame_index, uint8_t(player->player.auto_start), uint8_t(player->awaiting_source), {} });
++    });
++    snapshot::Writer out;
++    out.put(static_cast<uint32_t>(saved.size()));
++    for (const SavedPlayer &player : saved)
++        out.put(player);
++    return std::move(out.data);
++}
++
++std::string restore_players(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes) {
++    AvPlayerState *state = emuenv.kernel.obj_store.find<AvPlayerState>();
++    if (!state)
++        return bytes.empty() ? std::string{} : "the movie player library is not loaded";
++    for (auto &[_, player] : state->take_all()) {
++        const std::lock_guard lock(player->playback_mutex);
++        player->closed = true;
++        player->player.free_video();
++        player->player.videos_queue = {};
++    }
++    if (bytes.empty())
++        return {};
++    snapshot::Reader in(bytes.data(), bytes.size());
++    uint32_t count = 0;
++    if (!in.get(count) || count > 64)
++        return "damaged movie player state";
++    for (uint32_t i = 0; i < count; ++i) {
++        SavedPlayer saved{};
++        if (!in.get(saved))
++            return "damaged movie player state";
++        PlayerPtr player = std::make_shared<PlayerInfoState>();
++        player->player.auto_start = saved.auto_start != 0;
++        player->awaiting_source = saved.awaiting_source != 0;
++        player->last_frame_time = current_time();
++        player->memory_allocator = saved.memory_allocator;
++        player->frame_buffer_count = saved.frame_buffer_count;
++        player->file_manager = saved.file_manager;
++        player->event_manager = saved.event_manager;
++        player->frame_block = Ptr<uint8_t>(saved.frame_block);
++        player->frame_block_size = saved.frame_block_size;
++        player->frame_index = saved.frame_index;
++        state->publish(saved.handle, std::move(player));
++    }
++    return {};
++}
++
++const module_snapshot::Registration movie_players("avplayer", save_players, restore_players, check_players);
++
++}
+diff --git a/vita3k/modules/SceAvPlayer/player_handles.h b/vita3k/modules/SceAvPlayer/player_handles.h
+index 310227491c..7afb1184c2 100644
+--- a/vita3k/modules/SceAvPlayer/player_handles.h
++++ b/vita3k/modules/SceAvPlayer/player_handles.h
+@@ -22,6 +22,18 @@ public:
+         players.emplace(handle, std::move(player));
+     }
+ 
++    template <typename Fn>
++    void for_each(Fn fn) {
++        const std::lock_guard lock(mutex);
++        for (const auto &[handle, player] : players)
++            fn(handle, player);
++    }
++
++    std::map<std::int32_t, PlayerPtr> take_all() {
++        const std::lock_guard lock(mutex);
++        return std::exchange(players, {});
++    }
++
+     PlayerPtr take(std::int32_t handle) {
+         const std::lock_guard lock(mutex);
+         auto entry = players.extract(handle);
+diff --git a/vita3k/modules/SceFiber/SceFiber.cpp b/vita3k/modules/SceFiber/SceFiber.cpp
+index 237d4215af..5161d9d97f 100644
+--- a/vita3k/modules/SceFiber/SceFiber.cpp
++++ b/vita3k/modules/SceFiber/SceFiber.cpp
+@@ -20,6 +20,9 @@
+ #include <cpu/state.h>
+ #include <kernel/state.h>
+ 
++#include <kernel/snapshot.h>
++#include <modules/snapshot.h>
++
+ #include <sstream>
+ #include <util/lock_and_find.h>
+ #include <util/log.h>
+@@ -76,6 +79,7 @@ struct FiberState {
+     std::mutex mutex;
+     std::map<SceUID, SceFiber *> thread_fibers;
+     std::map<SceUID, FiberThreadContext> thread_contexts;
++    std::map<SceFiber *, CPUContext *> fibers;
+ };
+ 
+ LIBRARY_INIT(SceFiber) {
+@@ -147,6 +151,11 @@ static void initialize_fiber(EmuEnvState &emuenv, ThreadState &thread, SceFiber
+     fiber->sizeContext = sizeContext;
+     fiber->cpu = new CPUContext;
+     fiber->status = FiberStatus::INIT;
++    {
++        FiberState &state = *emuenv.kernel.obj_store.get<FiberState>();
++        const std::lock_guard<std::mutex> lock(state.mutex);
++        state.fibers[fiber] = fiber->cpu;
++    }
+     *fiber->cpu = thread.cpu->get_context();
+ 
+     if (addrContext && sizeContext > 0) {
+@@ -280,6 +289,11 @@ EXPORT(SceInt32, sceFiberFinalize, SceFiber *fiber) {
+         return RET_ERROR(SCE_FIBER_ERROR_STATE);
+     }
+ 
++    {
++        FiberState &state = *emuenv.kernel.obj_store.get<FiberState>();
++        const std::lock_guard<std::mutex> lock(state.mutex);
++        state.fibers.erase(fiber);
++    }
+     delete fiber->cpu;
+     fiber->cpu = nullptr;
+     return 0;
+@@ -449,3 +463,79 @@ EXPORT(SceUInt32, sceFiberSwitch, SceFiber *fiber, SceUInt32 argOnRunTo, Ptr<Sce
+ 
+     return fiber->cpu->cpu_registers[0];
+ }
++
++namespace {
++
++module_snapshot::Bytes save_fibers(EmuEnvState &emuenv) {
++    FiberState *state = emuenv.kernel.obj_store.find<FiberState>();
++    if (!state)
++        return {};
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    snapshot::Writer out;
++    out.put(static_cast<uint32_t>(state->fibers.size()));
++    for (const auto &[fiber, registers] : state->fibers) {
++        out.put(Ptr<SceFiber>(fiber, emuenv.mem).address());
++        out.put(*registers);
++    }
++    out.put(static_cast<uint32_t>(state->thread_fibers.size()));
++    for (const auto &[thread, fiber] : state->thread_fibers) {
++        out.put(thread);
++        out.put(fiber ? Ptr<SceFiber>(fiber, emuenv.mem).address() : Address(0));
++    }
++    out.put(static_cast<uint32_t>(state->thread_contexts.size()));
++    for (const auto &[thread, context] : state->thread_contexts) {
++        out.put(thread);
++        out.put(context);
++    }
++    return std::move(out.data);
++}
++
++std::string restore_fibers(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes) {
++    FiberState *state = emuenv.kernel.obj_store.find<FiberState>();
++    if (!state)
++        return bytes.empty() ? std::string{} : "the fiber library is not loaded";
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    for (const auto &[_, registers] : state->fibers)
++        delete registers;
++    state->fibers.clear();
++    state->thread_fibers.clear();
++    state->thread_contexts.clear();
++    if (bytes.empty())
++        return {};
++    snapshot::Reader in(bytes.data(), bytes.size());
++    uint32_t count = 0;
++    if (!in.get(count) || count > 65536)
++        return "damaged fiber state";
++    for (uint32_t i = 0; i < count; ++i) {
++        Address address = 0;
++        CPUContext context{};
++        if (!in.get(address) || !in.get(context))
++            return "damaged fiber state";
++        SceFiber *fiber = Ptr<SceFiber>(address).get(emuenv.mem);
++        fiber->cpu = new CPUContext(context);
++        state->fibers[fiber] = fiber->cpu;
++    }
++    if (!in.get(count) || count > 65536)
++        return "damaged fiber state";
++    for (uint32_t i = 0; i < count; ++i) {
++        SceUID thread = 0;
++        Address fiber = 0;
++        if (!in.get(thread) || !in.get(fiber))
++            return "damaged fiber state";
++        state->thread_fibers[thread] = fiber ? Ptr<SceFiber>(fiber).get(emuenv.mem) : nullptr;
++    }
++    if (!in.get(count) || count > 65536)
++        return "damaged fiber state";
++    for (uint32_t i = 0; i < count; ++i) {
++        SceUID thread = 0;
++        FiberThreadContext context{};
++        if (!in.get(thread) || !in.get(context))
++            return "damaged fiber state";
++        state->thread_contexts[thread] = context;
++    }
++    return {};
++}
++
++const module_snapshot::Registration fibers("fiber", save_fibers, restore_fibers);
++
++}
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+index d732324414..0f5a5ab738 100644
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -31,8 +31,10 @@
+ #include <display/functions.h>
+ #include <display/state.h>
+ #include <gxm/functions.h>
++#include <gxm/snapshot.h>
+ #include <gxm/state.h>
+ #include <gxm/types.h>
++#include <kernel/snapshot.h>
+ #include <kernel/state.h>
+ #include <mem/state.h>
+ 
+@@ -1380,6 +1382,7 @@ struct SceGxmRenderTarget {
+     std::uint16_t height;
+     std::uint16_t scenesPerFrame;
+     SceUID driverMemBlock;
++    SceGxmRenderTargetParams params;
+ };
+ 
+ static int destroy_gxm_render_target(EmuEnvState &emuenv, SceGxmRenderTarget *render_target, const Address render_target_addr, const bool force_backend_destroy) {
+@@ -2008,7 +2011,7 @@ EXPORT(int, sceGxmCreateContext, const SceGxmContextParams *params, Ptr<SceGxmCo
+ 
+     SceGxmContext *ctx = context->get(emuenv.mem);
+     new (ctx) SceGxmContext(emuenv.gxm.callback_lock);
+-    emuenv.gxm.track_host_object(context->address(), sizeof(SceGxmContext));
++    emuenv.gxm.track_host_object(context->address(), sizeof(SceGxmContext), GxmHostObject::context);
+ 
+     ctx->state.fragment_ring_buffer = params->fragmentRingBufferMem;
+     ctx->state.vertex_ring_buffer = params->vertexRingBufferMem;
+@@ -2061,7 +2064,7 @@ EXPORT(int, sceGxmCreateDeferredContext, SceGxmDeferredContextParams *params, Pt
+     *deferredContext = Ptr<SceGxmContext>(align(params->hostMem.address(), 8));
+     SceGxmContext *ctx = deferredContext->get(emuenv.mem);
+     new (ctx) SceGxmContext(emuenv.gxm.callback_lock);
+-    emuenv.gxm.track_host_object(deferredContext->address(), sizeof(SceGxmContext));
++    emuenv.gxm.track_host_object(deferredContext->address(), sizeof(SceGxmContext), GxmHostObject::deferred_context);
+ 
+     ctx->state.vertex_memory_callback = params->vertexCallback;
+     ctx->state.fragment_memory_callback = params->fragmentCallback;
+@@ -2095,7 +2098,7 @@ EXPORT(int, sceGxmCreateRenderTarget, const SceGxmRenderTargetParams *params, Pt
+     if (!*renderTarget) {
+         return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
+     }
+-    emuenv.gxm.track_host_object(renderTarget->address(), sizeof(SceGxmRenderTarget));
++    emuenv.gxm.track_host_object(renderTarget->address(), sizeof(SceGxmRenderTarget), GxmHostObject::render_target);
+ 
+     SceGxmRenderTarget *const rt = renderTarget->get(emuenv.mem);
+     if (!renderer::create_render_target(*emuenv.renderer, rt->renderer, params)) {
+@@ -2103,6 +2106,7 @@ EXPORT(int, sceGxmCreateRenderTarget, const SceGxmRenderTargetParams *params, Pt
+         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
+     }
+ 
++    rt->params = *params;
+     rt->width = params->width;
+     rt->height = params->height;
+     rt->scenesPerFrame = params->scenesPerFrame;
+@@ -4543,6 +4547,18 @@ static Address alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const Sce
+     return *address;
+ }
+ 
++template <typename T>
++static constexpr GxmHostObject host_object_kind() {
++    if constexpr (std::is_same_v<T, SceGxmShaderPatcher>)
++        return GxmHostObject::shader_patcher;
++    else if constexpr (std::is_same_v<T, SceGxmVertexProgram>)
++        return GxmHostObject::vertex_program;
++    else if constexpr (std::is_same_v<T, SceGxmFragmentProgram>)
++        return GxmHostObject::fragment_program;
++    else
++        return GxmHostObject::registered_program;
++}
++
+ template <typename T>
+ static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceGxmShaderPatcherParams &shaderPatcherParams) {
+     const Address address = alloc_callbacked(emuenv, thread_id, shaderPatcherParams, sizeof(T));
+@@ -4552,7 +4568,7 @@ static Ptr<T> alloc_callbacked(EmuEnvState &emuenv, SceUID thread_id, const SceG
+     }
+     T *const memory = ptr.get(emuenv.mem);
+     new (memory) T;
+-    emuenv.gxm.track_host_object(ptr.address(), sizeof(T));
++    emuenv.gxm.track_host_object(ptr.address(), sizeof(T), host_object_kind<T>());
+     return ptr;
+ }
+ 
+@@ -4644,6 +4660,9 @@ EXPORT(int, sceGxmShaderPatcherCreateFragmentProgram, SceGxmShaderPatcher *shade
+     SceGxmFragmentProgram *const fp = fragmentProgram->get(mem);
+     fp->is_maskupdate = false;
+     fp->program = programId->program;
++    fp->has_blend_info = blendInfo != nullptr;
++    if (blendInfo)
++        fp->blend_info = *blendInfo;
+ 
+     if (!renderer::create(fp->renderer_data, *emuenv.renderer, *programId->program.get(mem), blendInfo, emuenv.renderer->gxp_ptr_map)) {
+         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
+@@ -4946,7 +4965,7 @@ EXPORT(int, sceGxmSyncObjectCreate, Ptr<SceGxmSyncObject> *syncObject) {
+     }
+ 
+     renderer::create(syncObject->get(emuenv.mem), *emuenv.renderer);
+-    emuenv.gxm.track_host_object(syncObject->address(), sizeof(SceGxmSyncObject));
++    emuenv.gxm.track_host_object(syncObject->address(), sizeof(SceGxmSyncObject), GxmHostObject::sync_object);
+     {
+         std::lock_guard<std::mutex> lock(emuenv.gxm.sync_objects_mutex);
+         emuenv.gxm.sync_objects.emplace(syncObject->get(emuenv.mem));
+@@ -5817,3 +5836,432 @@ EXPORT(int, sceGxmWaitEvent) {
+     TRACY_FUNC(sceGxmWaitEvent);
+     return UNIMPLEMENTED();
+ }
++
++namespace gxm::snapshot {
++namespace {
++
++using ::snapshot::Reader;
++using ::snapshot::Writer;
++
++constexpr uint32_t VERSION = 1;
++
++static_assert(std::is_trivially_copyable_v<GxmContextState>);
++static_assert(std::is_trivially_copyable_v<renderer::GxmRecordState>);
++
++struct ObjectEntry {
++    Address address = 0;
++    uint32_t size = 0;
++    GxmHostObject kind{};
++};
++
++struct ContextRecord {
++    GxmContextState state;
++    renderer::GxmRecordState record;
++    uint32_t vert_texture_dirty;
++    uint32_t frag_texture_dirty;
++    uint8_t last_precomputed;
++    uint8_t was_vert_default_uniform_reserved;
++    uint8_t was_frag_default_uniform_reserved;
++    uint8_t reserved;
++};
++
++struct SyncRecord {
++    uint32_t current;
++    uint32_t ahead;
++    uint32_t last_display;
++    uint32_t last_operation_global;
++};
++
++struct Saved {
++    SceGxmInitializeParams params{};
++    uint32_t global_timestamp = 0;
++    uint32_t last_display_global = 0;
++    Address notification_region = 0;
++    Address last_immediate_context = 0;
++    std::map<Address, MemoryMapInfo> mapped;
++    struct Object {
++        ObjectEntry entry;
++        ContextRecord context{};
++        SceGxmRenderTargetParams target{};
++        SyncRecord sync{};
++        SceGxmShaderPatcherParams patcher{};
++        std::vector<std::pair<VertexProgramCacheKey, Address>> vertex_cache;
++        std::vector<std::pair<FragmentProgramCacheKey, Address>> fragment_cache;
++        uint32_t reference_count = 0;
++        Address program = 0;
++        uint64_t key_hash = 0;
++        std::vector<SceGxmVertexStream> streams;
++        std::vector<SceGxmVertexAttribute> attributes;
++        uint8_t is_maskupdate = 0;
++        uint8_t has_blend_info = 0;
++        SceGxmBlendInfo blend_info{};
++    };
++    std::vector<Object> objects;
++};
++
++std::vector<ObjectEntry> live_objects(GxmState &gxm) {
++    std::vector<ObjectEntry> objects;
++    const std::lock_guard<std::mutex> lock(gxm.host_objects_mutex);
++    for (const auto &[address, info] : gxm.host_objects)
++        objects.push_back({ address, info.size, info.kind });
++    return objects;
++}
++
++template <typename T>
++void put_vector(Writer &out, const std::vector<T> &values) {
++    static_assert(std::is_trivially_copyable_v<T>);
++    out.put(static_cast<uint32_t>(values.size()));
++    out.bytes(values.data(), values.size() * sizeof(T));
++}
++
++template <typename T>
++bool get_vector(Reader &in, std::vector<T> &values) {
++    uint32_t count = 0;
++    if (!in.get(count) || count > 4096)
++        return false;
++    values.resize(count);
++    return in.bytes(values.data(), count * sizeof(T));
++}
++
++bool read(const std::vector<uint8_t> &bytes, Saved &saved) {
++    Reader in(bytes.data(), bytes.size());
++    uint32_t version = 0, count = 0;
++    if (!in.get(version) || version != VERSION)
++        return false;
++    if (!in.get(saved.params) || !in.get(saved.global_timestamp) || !in.get(saved.last_display_global) || !in.get(saved.notification_region)
++        || !in.get(saved.last_immediate_context) || !in.get(count) || count > 65536)
++        return false;
++    for (uint32_t i = 0; i < count; ++i) {
++        Address key = 0;
++        MemoryMapInfo info{};
++        if (!in.get(key) || !in.get(info))
++            return false;
++        saved.mapped.emplace(key, info);
++    }
++    if (!in.get(count) || count > 1u << 20)
++        return false;
++    saved.objects.resize(count);
++    for (Saved::Object &o : saved.objects) {
++        if (!in.get(o.entry))
++            return false;
++        switch (o.entry.kind) {
++        case GxmHostObject::context:
++            if (!in.get(o.context))
++                return false;
++            break;
++        case GxmHostObject::render_target:
++            if (!in.get(o.target))
++                return false;
++            break;
++        case GxmHostObject::sync_object:
++            if (!in.get(o.sync))
++                return false;
++            break;
++        case GxmHostObject::shader_patcher: {
++            uint32_t n = 0;
++            if (!in.get(o.patcher) || !in.get(n) || n > 1u << 20)
++                return false;
++            o.vertex_cache.resize(n);
++            for (auto &[key, program] : o.vertex_cache)
++                if (!in.get(key) || !in.get(program))
++                    return false;
++            if (!in.get(n) || n > 1u << 20)
++                return false;
++            o.fragment_cache.resize(n);
++            for (auto &[key, program] : o.fragment_cache)
++                if (!in.get(key) || !in.get(program))
++                    return false;
++            break;
++        }
++        case GxmHostObject::vertex_program:
++            if (!in.get(o.reference_count) || !in.get(o.program) || !in.get(o.key_hash) || !get_vector(in, o.streams) || !get_vector(in, o.attributes))
++                return false;
++            break;
++        case GxmHostObject::fragment_program:
++            if (!in.get(o.reference_count) || !in.get(o.program) || !in.get(o.is_maskupdate) || !in.get(o.has_blend_info) || !in.get(o.blend_info))
++                return false;
++            break;
++        case GxmHostObject::registered_program:
++            break;
++        default:
++            return false;
++        }
++    }
++    return in.ok() && in.finished();
++}
++
++void wait_compiles(const std::atomic<uint32_t> &compile_threads_on) {
++    while (compile_threads_on.load(std::memory_order_acquire) > 0)
++        std::this_thread::yield();
++}
++
++void reset_command_ring(EmuEnvState &emuenv, SceGxmContext &context) {
++    destroy_pending_immediate_commands(&context);
++    context.alloc_space = Ptr<uint8_t>();
++    context.make_new_alloc_space(emuenv.kernel, emuenv.mem, 0);
++}
++
++void put_context_state(SceGxmContext &context, const ContextRecord &r) {
++    context.state = r.state;
++    context.renderer->record = r.record;
++    context.is_vert_texture_dirty = gxp::TextureInfo(r.vert_texture_dirty);
++    context.is_frag_texture_dirty = gxp::TextureInfo(r.frag_texture_dirty);
++    context.last_precomputed = r.last_precomputed;
++    context.was_vert_default_uniform_reserved = r.was_vert_default_uniform_reserved;
++    context.was_frag_default_uniform_reserved = r.was_frag_default_uniform_reserved;
++}
++
++}
++
++std::string check_save(EmuEnvState &emuenv) {
++    if (!emuenv.gxm.deferred_contexts.empty())
++        return "the game records GXM command lists, which states don't cover yet";
++    for (const auto &[context, _] : emuenv.gxm.immediate_contexts)
++        if (context->state.active)
++            return "the game is inside a scene";
++    return {};
++}
++
++std::vector<uint8_t> save(EmuEnvState &emuenv) {
++    GxmState &gxm = emuenv.gxm;
++    MemState &mem = emuenv.mem;
++    Writer out;
++    out.put(VERSION);
++    out.put(gxm.params);
++    out.put(gxm.global_timestamp.load());
++    out.put(gxm.last_display_global);
++    out.put(gxm.notification_region.address());
++    out.put(gxm.last_immediate_context);
++    out.put(static_cast<uint32_t>(gxm.memory_mapped_regions.size()));
++    for (const auto &[key, info] : gxm.memory_mapped_regions) {
++        out.put(key);
++        out.put(info);
++    }
++    const std::vector<ObjectEntry> objects = live_objects(gxm);
++    out.put(static_cast<uint32_t>(objects.size()));
++    for (const ObjectEntry &entry : objects) {
++        out.put(entry);
++        switch (entry.kind) {
++        case GxmHostObject::context: {
++            const SceGxmContext &context = *Ptr<SceGxmContext>(entry.address).get(mem);
++            ContextRecord r{};
++            r.state = context.state;
++            r.record = context.renderer->record;
++            r.vert_texture_dirty = uint32_t(context.is_vert_texture_dirty.to_ulong());
++            r.frag_texture_dirty = uint32_t(context.is_frag_texture_dirty.to_ulong());
++            r.last_precomputed = context.last_precomputed;
++            r.was_vert_default_uniform_reserved = context.was_vert_default_uniform_reserved;
++            r.was_frag_default_uniform_reserved = context.was_frag_default_uniform_reserved;
++            out.put(r);
++            break;
++        }
++        case GxmHostObject::render_target:
++            out.put(Ptr<SceGxmRenderTarget>(entry.address).get(mem)->params);
++            break;
++        case GxmHostObject::sync_object: {
++            const SceGxmSyncObject &sync = *Ptr<SceGxmSyncObject>(entry.address).get(mem);
++            SyncRecord r{};
++            r.current = sync.timestamp_current.load();
++            r.ahead = sync.timestamp_ahead.load();
++            r.last_display = sync.last_display.load();
++            r.last_operation_global = sync.last_operation_global;
++            out.put(r);
++            break;
++        }
++        case GxmHostObject::shader_patcher: {
++            const SceGxmShaderPatcher &patcher = *Ptr<SceGxmShaderPatcher>(entry.address).get(mem);
++            out.put(patcher.params);
++            out.put(static_cast<uint32_t>(patcher.vertex_program_cache.size()));
++            for (const auto &[key, program] : patcher.vertex_program_cache) {
++                out.put(key);
++                out.put(program.address());
++            }
++            out.put(static_cast<uint32_t>(patcher.fragment_program_cache.size()));
++            for (const auto &[key, program] : patcher.fragment_program_cache) {
++                out.put(key);
++                out.put(program.address());
++            }
++            break;
++        }
++        case GxmHostObject::vertex_program: {
++            const SceGxmVertexProgram &program = *Ptr<SceGxmVertexProgram>(entry.address).get(mem);
++            out.put(program.reference_count.load());
++            out.put(program.program.address());
++            out.put(program.key_hash);
++            put_vector(out, program.streams);
++            put_vector(out, program.attributes);
++            break;
++        }
++        case GxmHostObject::fragment_program: {
++            const SceGxmFragmentProgram &program = *Ptr<SceGxmFragmentProgram>(entry.address).get(mem);
++            out.put(program.reference_count.load());
++            out.put(program.program.address());
++            out.put(uint8_t(program.is_maskupdate));
++            out.put(uint8_t(program.has_blend_info));
++            out.put(program.blend_info);
++            break;
++        }
++        default:
++            break;
++        }
++    }
++    return std::move(out.data);
++}
++
++std::string check_load(EmuEnvState &emuenv, const std::vector<uint8_t> &bytes) {
++    Saved saved;
++    if (!read(bytes, saved))
++        return "damaged GXM section";
++    if (!emuenv.gxm.deferred_contexts.empty())
++        return "the game records GXM command lists, which states don't cover yet";
++    if (saved.params.displayQueueCallback != emuenv.gxm.params.displayQueueCallback)
++        return "GXM was set up another way";
++    return {};
++}
++
++void release(EmuEnvState &emuenv) {
++    GxmState &gxm = emuenv.gxm;
++    MemState &mem = emuenv.mem;
++    for (const ObjectEntry &entry : live_objects(gxm)) {
++        switch (entry.kind) {
++        case GxmHostObject::context:
++        case GxmHostObject::deferred_context:
++            destroy_gxm_context(emuenv, Ptr<SceGxmContext>(entry.address), false);
++            break;
++        case GxmHostObject::render_target: {
++            SceGxmRenderTarget *target = Ptr<SceGxmRenderTarget>(entry.address).get(mem);
++            renderer::destroy_render_target(*emuenv.renderer, target->renderer);
++            gxm.render_targets.erase(target);
++            target->~SceGxmRenderTarget();
++            break;
++        }
++        case GxmHostObject::sync_object: {
++            SceGxmSyncObject *sync = Ptr<SceGxmSyncObject>(entry.address).get(mem);
++            {
++                const std::lock_guard<std::mutex> lock(gxm.sync_objects_mutex);
++                gxm.sync_objects.erase(sync);
++            }
++            renderer::destroy(sync, *emuenv.renderer);
++            sync->~SceGxmSyncObject();
++            break;
++        }
++        case GxmHostObject::shader_patcher:
++            Ptr<SceGxmShaderPatcher>(entry.address).get(mem)->~SceGxmShaderPatcher();
++            break;
++        case GxmHostObject::vertex_program: {
++            SceGxmVertexProgram *program = Ptr<SceGxmVertexProgram>(entry.address).get(mem);
++            wait_compiles(program->compile_threads_on);
++            program->~SceGxmVertexProgram();
++            break;
++        }
++        case GxmHostObject::fragment_program: {
++            SceGxmFragmentProgram *program = Ptr<SceGxmFragmentProgram>(entry.address).get(mem);
++            wait_compiles(program->compile_threads_on);
++            program->~SceGxmFragmentProgram();
++            break;
++        }
++        case GxmHostObject::registered_program:
++            break;
++        }
++        gxm.untrack_host_object(entry.address);
++    }
++}
++
++std::string restore(EmuEnvState &emuenv, const std::vector<uint8_t> &bytes) {
++    Saved saved;
++    if (!read(bytes, saved))
++        return "damaged GXM section";
++    GxmState &gxm = emuenv.gxm;
++    MemState &mem = emuenv.mem;
++    gxm.global_timestamp = saved.global_timestamp;
++    gxm.last_display_global = saved.last_display_global;
++    gxm.notification_region = Ptr<uint32_t>(saved.notification_region);
++    gxm.memory_mapped_regions = saved.mapped;
++
++    for (const Saved::Object &o : saved.objects) {
++        const Address address = o.entry.address;
++        switch (o.entry.kind) {
++        case GxmHostObject::context: {
++            SceGxmContext *context = new (Ptr<SceGxmContext>(address).get(mem)) SceGxmContext(gxm.callback_lock);
++            if (!renderer::create_context(*emuenv.renderer, context->renderer))
++                return fmt::format("GXM context {:#x} could not be made again", address);
++            KernelState *kernel = &emuenv.kernel;
++            context->renderer->alloc_func = [context, kernel, &mem]() {
++                return context->allocate_new_command(*kernel, mem, 0);
++            };
++            context->renderer->free_func = [context](renderer::Command *cmd) {
++                return context->free_new_command(cmd);
++            };
++            gxm.immediate_contexts.emplace(context, address);
++            put_context_state(*context, o.context);
++            context->state.active = false;
++            reset_command_ring(emuenv, *context);
++            gxmContextStateRestore(*emuenv.renderer, context, true);
++            break;
++        }
++        case GxmHostObject::render_target: {
++            SceGxmRenderTarget *target = Ptr<SceGxmRenderTarget>(address).get(mem);
++            new (target) SceGxmRenderTarget;
++            if (!renderer::create_render_target(*emuenv.renderer, target->renderer, &o.target))
++                return fmt::format("GXM render target {:#x} could not be made again", address);
++            target->params = o.target;
++            target->width = o.target.width;
++            target->height = o.target.height;
++            target->scenesPerFrame = o.target.scenesPerFrame;
++            target->driverMemBlock = o.target.driverMemBlock;
++            gxm.render_targets.emplace(target, address);
++            break;
++        }
++        case GxmHostObject::sync_object: {
++            SceGxmSyncObject *sync = new (Ptr<SceGxmSyncObject>(address).get(mem)) SceGxmSyncObject;
++            renderer::create(sync, *emuenv.renderer);
++            sync->timestamp_current = o.sync.current;
++            sync->timestamp_ahead = o.sync.ahead;
++            sync->last_display = o.sync.last_display;
++            sync->last_operation_global = o.sync.last_operation_global;
++            const std::lock_guard<std::mutex> lock(gxm.sync_objects_mutex);
++            gxm.sync_objects.emplace(sync);
++            break;
++        }
++        case GxmHostObject::shader_patcher: {
++            SceGxmShaderPatcher *patcher = new (Ptr<SceGxmShaderPatcher>(address).get(mem)) SceGxmShaderPatcher;
++            patcher->params = o.patcher;
++            for (const auto &[key, program] : o.vertex_cache)
++                patcher->vertex_program_cache.emplace(key, Ptr<SceGxmVertexProgram>(program));
++            for (const auto &[key, program] : o.fragment_cache)
++                patcher->fragment_program_cache.emplace(key, Ptr<SceGxmFragmentProgram>(program));
++            break;
++        }
++        case GxmHostObject::vertex_program: {
++            SceGxmVertexProgram *program = new (Ptr<SceGxmVertexProgram>(address).get(mem)) SceGxmVertexProgram;
++            program->reference_count = o.reference_count;
++            program->program = Ptr<const SceGxmProgram>(o.program);
++            program->key_hash = o.key_hash;
++            program->streams = o.streams;
++            program->attributes = o.attributes;
++            if (!program->program || !renderer::create(program->renderer_data, *emuenv.renderer, *program->program.get(mem), emuenv.renderer->gxp_ptr_map, program->attributes))
++                return fmt::format("GXM vertex program {:#x} could not be made again", address);
++            break;
++        }
++        case GxmHostObject::fragment_program: {
++            SceGxmFragmentProgram *program = new (Ptr<SceGxmFragmentProgram>(address).get(mem)) SceGxmFragmentProgram;
++            program->reference_count = o.reference_count;
++            program->program = Ptr<const SceGxmProgram>(o.program);
++            program->is_maskupdate = o.is_maskupdate;
++            program->has_blend_info = o.has_blend_info;
++            program->blend_info = o.blend_info;
++            if (!program->program || !renderer::create(program->renderer_data, *emuenv.renderer, *program->program.get(mem), o.has_blend_info ? &o.blend_info : nullptr, emuenv.renderer->gxp_ptr_map))
++                return fmt::format("GXM fragment program {:#x} could not be made again", address);
++            break;
++        }
++        case GxmHostObject::registered_program:
++        case GxmHostObject::deferred_context:
++            break;
++        }
++        gxm.track_host_object(address, o.entry.size, o.entry.kind);
++    }
++    gxm.last_immediate_context = saved.last_immediate_context;
++    return {};
++}
++
++}
+diff --git a/vita3k/modules/SceNetCtl/SceNetCtl.cpp b/vita3k/modules/SceNetCtl/SceNetCtl.cpp
+index 05ca2c4f03..196af3bc21 100644
+--- a/vita3k/modules/SceNetCtl/SceNetCtl.cpp
++++ b/vita3k/modules/SceNetCtl/SceNetCtl.cpp
+@@ -23,6 +23,8 @@
+ 
+ #include <dialog/state.h>
+ #include <kernel/state.h>
++#include <kernel/snapshot.h>
++#include <modules/snapshot.h>
+ #include <net/state.h>
+ #include <net/types.h>
+ #include <packages/sfo.h>
+@@ -783,3 +785,35 @@ EXPORT(void, sceNetCtlTerm) {
+     emuenv.netctl.lastNotifiedAdhocEvent = SCE_NET_CTL_EVENT_TYPE_NONE;
+     emuenv.netctl.adhocPeers.clear();
+ }
++
++namespace {
++
++module_snapshot::Bytes save_netctl(EmuEnvState &emuenv) {
++    NetCtlState &netctl = emuenv.netctl;
++    snapshot::Writer out;
++    const std::lock_guard<std::mutex> lock(netctl.mutex);
++    out.put(uint8_t(netctl.inited));
++    out.put(netctl.callbacks);
++    out.put(netctl.adhocCallbacks);
++    return std::move(out.data);
++}
++
++std::string restore_netctl(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes) {
++    NetCtlState &netctl = emuenv.netctl;
++    uint8_t inited = 0;
++    std::array<SceNetCtlCallback, 8> callbacks{}, adhoc_callbacks{};
++    if (!bytes.empty()) {
++        snapshot::Reader in(bytes.data(), bytes.size());
++        if (!in.get(inited) || !in.get(callbacks) || !in.get(adhoc_callbacks))
++            return "damaged network control state";
++    }
++    const std::lock_guard<std::mutex> lock(netctl.mutex);
++    netctl.inited = inited;
++    netctl.callbacks = callbacks;
++    netctl.adhocCallbacks = adhoc_callbacks;
++    return {};
++}
++
++const module_snapshot::Registration netctl_part("netctl", save_netctl, restore_netctl);
++
++}
+diff --git a/vita3k/modules/SceNpManager/SceNpManager.cpp b/vita3k/modules/SceNpManager/SceNpManager.cpp
+index 25d0a7b640..fd42afc5b8 100644
+--- a/vita3k/modules/SceNpManager/SceNpManager.cpp
++++ b/vita3k/modules/SceNpManager/SceNpManager.cpp
+@@ -21,6 +21,8 @@
+ 
+ #include <io/state.h>
+ #include <kernel/state.h>
++#include <kernel/snapshot.h>
++#include <modules/snapshot.h>
+ #include <np/state.h>
+ #include <util/log.h>
+ 
+@@ -194,3 +196,117 @@ EXPORT(int, sceNpUnregisterServiceStateCallback) {
+     }
+     return 0;
+ }
++
++namespace {
++
++module_snapshot::Bytes save_np(EmuEnvState &emuenv) {
++    NpState &np = emuenv.np;
++    snapshot::Writer out;
++    out.put(uint8_t(np.inited));
++    out.put(np.state_cb_id);
++    out.put(static_cast<uint32_t>(np.cbs.size()));
++    for (const auto &[id, callback] : np.cbs) {
++        out.put(id);
++        out.put(callback);
++    }
++    {
++        const std::lock_guard<std::mutex> lock(np.tus_state.access_mutex);
++        out.put(uint8_t(np.tus_state.inited));
++        out.put(static_cast<uint32_t>(np.tus_state.title_contexts.size()));
++        for (const auto &[id, used] : np.tus_state.title_contexts) {
++            out.put(id);
++            out.put(uint8_t(used));
++        }
++        out.put(static_cast<uint32_t>(np.tus_state.requests.size()));
++        for (const auto &[id, request] : np.tus_state.requests) {
++            out.put(id);
++            out.put(request.title_context_id);
++            out.put(uint8_t(request.result.has_value()));
++            out.put(request.result.value_or(0));
++        }
++    }
++    const std::lock_guard<std::mutex> lock(np.auth_state.access_mutex);
++    out.put(np.auth_state.next_request_id);
++    out.put(static_cast<uint32_t>(np.auth_state.requests.size()));
++    for (const auto &[id, request] : np.auth_state.requests) {
++        out.put(id);
++        out.put(request.ticket_cb);
++        out.put(request.cb_arg);
++        out.put(uint8_t(request.pending));
++    }
++    return std::move(out.data);
++}
++
++std::string restore_np(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes) {
++    NpState &np = emuenv.np;
++    uint8_t np_inited = 0, tus_inited = 0;
++    SceUID state_cb_id = 0;
++    np_callbacks callbacks;
++    std::unordered_map<SceUID, bool> title_contexts;
++    std::unordered_map<SceUID, NpTusRequest> tus_requests;
++    SceInt32 next_auth_request = 1;
++    std::map<SceInt32, NpAuthRequest> auth_requests;
++    if (!bytes.empty()) {
++        snapshot::Reader in(bytes.data(), bytes.size());
++        uint32_t count = 0;
++        if (!in.get(np_inited) || !in.get(state_cb_id) || !in.get(count) || count > 4096)
++            return "damaged NP state";
++        for (uint32_t i = 0; i < count; ++i) {
++            int id = 0;
++            SceNpServiceStateCallback callback{};
++            if (!in.get(id) || !in.get(callback))
++                return "damaged NP state";
++            callbacks.emplace(id, callback);
++        }
++        if (!in.get(tus_inited) || !in.get(count) || count > 4096)
++            return "damaged NP state";
++        for (uint32_t i = 0; i < count; ++i) {
++            SceUID id = 0;
++            uint8_t used = 0;
++            if (!in.get(id) || !in.get(used))
++                return "damaged NP state";
++            title_contexts.emplace(id, used != 0);
++        }
++        if (!in.get(count) || count > 4096)
++            return "damaged NP state";
++        for (uint32_t i = 0; i < count; ++i) {
++            SceUID id = 0;
++            NpTusRequest request;
++            uint8_t has_result = 0;
++            SceInt32 result = 0;
++            if (!in.get(id) || !in.get(request.title_context_id) || !in.get(has_result) || !in.get(result))
++                return "damaged NP state";
++            if (has_result)
++                request.result = result;
++            tus_requests.emplace(id, request);
++        }
++        if (!in.get(next_auth_request) || !in.get(count) || count > 4096)
++            return "damaged NP state";
++        for (uint32_t i = 0; i < count; ++i) {
++            SceInt32 id = 0;
++            NpAuthRequest request;
++            uint8_t pending = 0;
++            if (!in.get(id) || !in.get(request.ticket_cb) || !in.get(request.cb_arg) || !in.get(pending))
++                return "damaged NP state";
++            request.pending = pending != 0;
++            auth_requests.emplace(id, request);
++        }
++    }
++    np.inited = np_inited;
++    np.state_cb_id = state_cb_id;
++    np.cbs = std::move(callbacks);
++    {
++        const std::lock_guard<std::mutex> lock(np.tus_state.access_mutex);
++        np.tus_state.inited = tus_inited;
++        np.tus_state.title_contexts = std::move(title_contexts);
++        np.tus_state.requests = std::move(tus_requests);
++    }
++    const std::lock_guard<std::mutex> lock(np.auth_state.access_mutex);
++    np.auth_state.next_request_id = next_auth_request;
++    np.auth_state.requests = std::move(auth_requests);
++    return {};
++}
++
++const module_snapshot::Registration np_part("np", save_np, restore_np);
++
++}
+diff --git a/vita3k/modules/SceVideodec/SceVideodecUser.cpp b/vita3k/modules/SceVideodec/SceVideodecUser.cpp
+index a724d45f3a..04846ac78a 100644
+--- a/vita3k/modules/SceVideodec/SceVideodecUser.cpp
++++ b/vita3k/modules/SceVideodec/SceVideodecUser.cpp
+@@ -19,6 +19,8 @@
+ #include <NWOfficialRuntimeHooks.h>
+ 
+ #include <codec/state.h>
++#include <kernel/snapshot.h>
++#include <modules/snapshot.h>
+ #include <kernel/state.h>
+ #include <util/lock_and_find.h>
+ 
+@@ -31,6 +33,7 @@ typedef std::map<SceUID, H264DecoderPtr> H264DecoderStates;
+ struct VideodecState {
+     std::mutex mutex;
+     H264DecoderStates decoders;
++    std::map<SceUID, std::pair<uint32_t, uint32_t>> sizes;
+ };
+ 
+ enum {
+@@ -170,6 +173,7 @@ EXPORT(int, sceAvcdecCreateDecoder, uint32_t codec_type, SceAvcdecCtrl *decoder,
+     decoder->handle = handle;
+ 
+     state->decoders[handle] = std::make_shared<H264DecoderState>(query->horizontal, query->vertical);
++    state->sizes[handle] = { query->horizontal, query->vertical };
+ 
+     return 0;
+ }
+@@ -386,6 +390,7 @@ EXPORT(int, sceAvcdecDeleteDecoder, SceAvcdecCtrl *decoder) {
+     const auto state = emuenv.kernel.obj_store.get<VideodecState>();
+     std::lock_guard<std::mutex> lock(state->mutex);
+     state->decoders.erase(decoder->handle);
++    state->sizes.erase(decoder->handle);
+ 
+     return 0;
+ }
+@@ -619,3 +624,52 @@ EXPORT(int, sceVideodecTermLibrary) {
+     emuenv.kernel.obj_store.erase<VideodecState>();
+     return 0;
+ }
++
++namespace {
++
++module_snapshot::Bytes save_decoders(EmuEnvState &emuenv) {
++    snapshot::Writer out;
++    VideodecState *state = emuenv.kernel.obj_store.find<VideodecState>();
++    if (!state)
++        return {};
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    out.put(static_cast<uint32_t>(state->sizes.size()));
++    for (const auto &[handle, size] : state->sizes) {
++        out.put(handle);
++        out.put(size.first);
++        out.put(size.second);
++    }
++    return std::move(out.data);
++}
++
++std::string restore_decoders(EmuEnvState &emuenv, const module_snapshot::Bytes &bytes) {
++    VideodecState *state = emuenv.kernel.obj_store.find<VideodecState>();
++    if (!state) {
++        if (bytes.empty())
++            return {};
++        emuenv.kernel.obj_store.create<VideodecState>();
++        state = emuenv.kernel.obj_store.find<VideodecState>();
++    }
++    const std::lock_guard<std::mutex> lock(state->mutex);
++    state->decoders.clear();
++    state->sizes.clear();
++    if (bytes.empty())
++        return {};
++    snapshot::Reader in(bytes.data(), bytes.size());
++    uint32_t count = 0;
++    if (!in.get(count) || count > 256)
++        return "damaged video decoder state";
++    for (uint32_t i = 0; i < count; ++i) {
++        SceUID handle = 0;
++        uint32_t width = 0, height = 0;
++        if (!in.get(handle) || !in.get(width) || !in.get(height))
++            return "damaged video decoder state";
++        state->decoders[handle] = std::make_shared<H264DecoderState>(width, height);
++        state->sizes[handle] = { width, height };
++    }
++    return {};
++}
++
++const module_snapshot::Registration video_decoders("videodec", save_decoders, restore_decoders);
++
++}
+diff --git a/vita3k/modules/include/modules/snapshot.h b/vita3k/modules/include/modules/snapshot.h
+new file mode 100644
+index 0000000000..130930f79b
+--- /dev/null
++++ b/vita3k/modules/include/modules/snapshot.h
+@@ -0,0 +1,76 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <functional>
++#include <map>
++#include <string>
++#include <vector>
++
++struct EmuEnvState;
++
++namespace module_snapshot {
++
++using Bytes = std::vector<uint8_t>;
++using Check = std::string (*)(EmuEnvState &);
++using Save = Bytes (*)(EmuEnvState &);
++using Restore = std::string (*)(EmuEnvState &, const Bytes &);
++
++struct Part {
++    Save save;
++    Restore restore;
++    Check check;
++};
++
++inline std::map<std::string, Part> &parts() {
++    static std::map<std::string, Part> registered;
++    return registered;
++}
++
++struct Registration {
++    Registration(const char *name, Save save, Restore restore, Check check = nullptr) {
++        parts().emplace(name, Part{ save, restore, check });
++    }
++};
++
++inline std::string check_all(EmuEnvState &emuenv) {
++    for (const auto &[name, part] : parts())
++        if (part.check)
++            if (std::string why = part.check(emuenv); !why.empty())
++                return why;
++    return {};
++}
++
++inline std::map<std::string, Bytes> save_all(EmuEnvState &emuenv) {
++    std::map<std::string, Bytes> saved;
++    for (const auto &[name, part] : parts())
++        saved.emplace(name, part.save(emuenv));
++    return saved;
++}
++
++inline std::string restore_all(EmuEnvState &emuenv, const std::map<std::string, Bytes> &saved) {
++    static const Bytes none;
++    for (const auto &[name, part] : parts()) {
++        const auto it = saved.find(name);
++        if (std::string why = part.restore(emuenv, it == saved.end() ? none : it->second); !why.empty())
++            return why;
++    }
++    return {};
++}
++
++}
+diff --git a/vita3k/ngs/CMakeLists.txt b/vita3k/ngs/CMakeLists.txt
+index f0431f1149..4b05fadca6 100644
+--- a/vita3k/ngs/CMakeLists.txt
++++ b/vita3k/ngs/CMakeLists.txt
+@@ -19,7 +19,8 @@ add_library(
+ 	src/ngs.cpp
+ 	src/rate_resampler.cpp
+ 	src/route.cpp
+-	src/scheduler.cpp)
++	src/scheduler.cpp
++	src/snapshot.cpp)
+ 
+ target_include_directories(ngs PUBLIC include)
+ target_link_libraries(ngs PUBLIC codec)
+diff --git a/vita3k/ngs/include/ngs/snapshot.h b/vita3k/ngs/include/ngs/snapshot.h
+new file mode 100644
+index 0000000000..b3ef17f267
+--- /dev/null
++++ b/vita3k/ngs/include/ngs/snapshot.h
+@@ -0,0 +1,41 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct MemState;
++
++namespace ngs {
++struct State;
++
++namespace snapshot {
++
++std::string check_save(const State &ngs, const MemState &mem);
++std::vector<uint8_t> save(const State &ngs, const MemState &mem);
++
++std::string check_load(const State &ngs, const MemState &mem, const std::vector<uint8_t> &bytes);
++
++void release_all(State &ngs, const MemState &mem);
++
++std::string restore(State &ngs, const MemState &mem, const std::vector<uint8_t> &bytes);
++
++}
++}
+diff --git a/vita3k/ngs/src/snapshot.cpp b/vita3k/ngs/src/snapshot.cpp
+new file mode 100644
+index 0000000000..aa5d83109b
+--- /dev/null
++++ b/vita3k/ngs/src/snapshot.cpp
+@@ -0,0 +1,471 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Antonio Ciccarelli (Nihon-go Wayfinder)
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#include <ngs/snapshot.h>
++
++#include <ngs/modules/atrac9.h>
++#include <ngs/modules/filter.h>
++#include <ngs/modules/player.h>
++#include <ngs/state.h>
++#include <ngs/system.h>
++
++#include <mem/state.h>
++
++#include <cstring>
++#include <type_traits>
++
++namespace ngs::snapshot {
++namespace {
++
++constexpr uint32_t VERSION = 1;
++
++enum class LogicalKind : uint8_t {
++    none,
++    atrac9,
++    player,
++    filter_chain,
++};
++
++struct Out {
++    std::vector<uint8_t> data;
++    void bytes(const void *source, size_t size) {
++        const auto *first = static_cast<const uint8_t *>(source);
++        data.insert(data.end(), first, first + size);
++    }
++    template <typename T>
++    void put(const T &value) {
++        static_assert(std::is_trivially_copyable_v<T>);
++        bytes(&value, sizeof(T));
++    }
++    template <typename T>
++    void put_vector(const std::vector<T> &values) {
++        static_assert(std::is_trivially_copyable_v<T>);
++        put(static_cast<uint32_t>(values.size()));
++        bytes(values.data(), values.size() * sizeof(T));
++    }
++};
++
++struct In {
++    const uint8_t *base;
++    size_t size;
++    size_t pos = 0;
++    bool good = true;
++    bool bytes(void *target, size_t count) {
++        if (!good || count > size - pos)
++            return good = false;
++        std::memcpy(target, base + pos, count);
++        pos += count;
++        return true;
++    }
++    template <typename T>
++    bool get(T &value) {
++        static_assert(std::is_trivially_copyable_v<T>);
++        return bytes(&value, sizeof(T));
++    }
++    template <typename T>
++    bool get_vector(std::vector<T> &values, uint32_t limit = 64u << 20) {
++        static_assert(std::is_trivially_copyable_v<T>);
++        uint32_t count = 0;
++        if (!get(count) || count > limit || size_t(count) * sizeof(T) > size - pos)
++            return good = false;
++        values.resize(count);
++        return bytes(values.data(), size_t(count) * sizeof(T));
++    }
++};
++
++template <typename T>
++Address address_of(const T *object, const MemState &mem) {
++    return object ? Ptr<T>(const_cast<T *>(object), mem).address() : 0;
++}
++
++template <typename T>
++T *object_at(Address address, const MemState &mem) {
++    return address ? Ptr<T>(address).get(mem) : nullptr;
++}
++
++uint32_t pool_size(const MemspaceBlockAllocator &allocator) {
++    uint32_t size = 0;
++    for (const auto &block : allocator.blocks)
++        size += block.size;
++    return size;
++}
++
++void put_queue(Out &out, const PCMFrameQueue &queue) {
++    out.put_vector(queue.samples);
++    out.put(queue.read_offset_frames);
++}
++
++bool get_queue(In &in, PCMFrameQueue &queue) {
++    return in.get_vector(queue.samples) && in.get(queue.read_offset_frames);
++}
++
++void put_resampler(Out &out, const StereoRateResamplerLogicalState &resampler) {
++    put_queue(out, resampler.input_history);
++    out.put(resampler.needs_reset);
++}
++
++bool get_resampler(In &in, StereoRateResamplerLogicalState &resampler) {
++    return get_queue(in, resampler.input_history) && in.get(resampler.needs_reset);
++}
++
++LogicalKind kind_of(const ModuleLogicalState *logical) {
++    if (!logical)
++        return LogicalKind::none;
++    if (dynamic_cast<const Atrac9LogicalState *>(logical))
++        return LogicalKind::atrac9;
++    if (dynamic_cast<const PlayerLogicalState *>(logical))
++        return LogicalKind::player;
++    if (dynamic_cast<const FilterChainState *>(logical))
++        return LogicalKind::filter_chain;
++    return static_cast<LogicalKind>(0xFF);
++}
++
++void put_logical(Out &out, const ModuleLogicalState *logical) {
++    const LogicalKind kind = kind_of(logical);
++    out.put(kind);
++    switch (kind) {
++    case LogicalKind::atrac9: {
++        const auto &at9 = *static_cast<const Atrac9LogicalState *>(logical);
++        put_queue(out, at9.decoded_pcm);
++        put_resampler(out, at9.rate_resampler);
++        out.put_vector(at9.superframe_staging);
++        out.put(at9.current_loop_count);
++        out.put(at9.decoder_config);
++        out.put(at9.saved_state);
++        break;
++    }
++    case LogicalKind::player: {
++        const auto &player = *static_cast<const PlayerLogicalState *>(logical);
++        put_queue(out, player.decoded_pcm);
++        put_resampler(out, player.rate_resampler);
++        out.put_vector(player.adpcm_buffer);
++        out.put(player.current_loop_count);
++        out.put(player.adpcm_history);
++        break;
++    }
++    case LogicalKind::filter_chain: {
++        const auto &chain = *static_cast<const FilterChainState *>(logical);
++        out.put_vector(chain.params);
++        out.put(chain.coefficients);
++        out.put(chain.history);
++        out.put(chain.sample_rate);
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++bool get_logical(In &in, ModuleData &data) {
++    LogicalKind kind{};
++    if (!in.get(kind))
++        return false;
++    if (kind != kind_of(data.logical_state.get()))
++        return false;
++    switch (kind) {
++    case LogicalKind::none:
++        return true;
++    case LogicalKind::atrac9: {
++        auto &at9 = *static_cast<Atrac9LogicalState *>(data.logical_state.get());
++        return get_queue(in, at9.decoded_pcm) && get_resampler(in, at9.rate_resampler) && in.get_vector(at9.superframe_staging)
++            && in.get(at9.current_loop_count) && in.get(at9.decoder_config) && in.get(at9.saved_state);
++    }
++    case LogicalKind::player: {
++        auto &player = *static_cast<PlayerLogicalState *>(data.logical_state.get());
++        return get_queue(in, player.decoded_pcm) && get_resampler(in, player.rate_resampler) && in.get_vector(player.adpcm_buffer)
++            && in.get(player.current_loop_count) && in.get(player.adpcm_history);
++    }
++    case LogicalKind::filter_chain: {
++        auto &chain = *static_cast<FilterChainState *>(data.logical_state.get());
++        return in.get_vector(chain.params) && in.get(chain.coefficients) && in.get(chain.history) && in.get(chain.sample_rate);
++    }
++    default:
++        return false;
++    }
++}
++
++void put_voice(Out &out, const Voice &voice, const MemState &mem) {
++    out.put(static_cast<int32_t>(voice.state));
++    out.put(voice.is_pending);
++    out.put(voice.is_paused);
++    out.put(voice.is_keyed_off);
++    out.put(voice.frame_count);
++    for (const auto &port : voice.patches) {
++        out.put(static_cast<uint32_t>(port.size()));
++        for (const Ptr<Patch> &patch : port)
++            out.put(patch.address());
++    }
++    out.put(voice.finished_callback.address());
++    out.put(voice.finished_callback_user_data.address());
++    out.put(static_cast<uint32_t>(voice.datas.size()));
++    for (const ModuleData &data : voice.datas) {
++        out.put(data.callback.address());
++        out.put(data.user_data.address());
++        out.put(data.is_bypassed);
++        out.put_vector(data.guest_state_data);
++        out.put(data.info.data.address());
++        out.put(data.info.size);
++        out.put_vector(data.last_info);
++        out.put(data.flags);
++        put_logical(out, data.logical_state.get());
++    }
++}
++
++bool get_voice(In &in, Voice &voice) {
++    int32_t state = 0;
++    if (!in.get(state) || !in.get(voice.is_pending) || !in.get(voice.is_paused) || !in.get(voice.is_keyed_off) || !in.get(voice.frame_count))
++        return false;
++    voice.state = static_cast<VoiceState>(state);
++    for (auto &port : voice.patches) {
++        uint32_t count = 0;
++        if (!in.get(count) || count > 4096)
++            return false;
++        port.resize(count);
++        for (Ptr<Patch> &patch : port) {
++            Address address = 0;
++            if (!in.get(address))
++                return false;
++            patch = Ptr<Patch>(address);
++        }
++    }
++    Address callback = 0, user_data = 0;
++    uint32_t modules = 0;
++    if (!in.get(callback) || !in.get(user_data) || !in.get(modules) || modules != voice.datas.size())
++        return false;
++    voice.finished_callback = Ptr<void>(callback);
++    voice.finished_callback_user_data = Ptr<void>(user_data);
++    for (ModuleData &data : voice.datas) {
++        Address module_callback = 0, module_user_data = 0, info = 0;
++        if (!in.get(module_callback) || !in.get(module_user_data) || !in.get(data.is_bypassed) || !in.get_vector(data.guest_state_data)
++            || !in.get(info) || !in.get(data.info.size) || !in.get_vector(data.last_info) || !in.get(data.flags) || !get_logical(in, data))
++            return false;
++        data.callback = Ptr<void>(module_callback);
++        data.user_data = Ptr<void>(module_user_data);
++        data.info.data = Ptr<void>(info);
++    }
++    return true;
++}
++
++struct SavedRack {
++    Address address = 0, memspace = 0, vdef = 0;
++    std::vector<MemspaceBlockAllocator::Block> blocks;
++    int32_t channels_per_voice = 0, max_patches_per_input = 0, patches_per_output = 0;
++    std::vector<Address> voices;
++    std::vector<uint32_t> module_ids;
++    size_t voice_states = 0;
++};
++
++struct SavedSystem {
++    Address address = 0, memspace = 0;
++    std::vector<MemspaceBlockAllocator::Block> blocks;
++    int32_t max_voices = 0, granularity = 0, sample_rate = 0;
++    std::vector<Address> rack_slots;
++    std::vector<Address> queue;
++    std::vector<SavedRack> racks;
++};
++
++struct Saved {
++    Address definitions = 0;
++    std::vector<SavedSystem> systems;
++};
++
++bool parse(const std::vector<uint8_t> &bytes, Saved &saved, In &in) {
++    uint32_t version = 0, systems = 0;
++    if (!in.get(version) || version != VERSION || !in.get(saved.definitions) || !in.get(systems) || systems > 64)
++        return false;
++    saved.systems.resize(systems);
++    for (SavedSystem &system : saved.systems) {
++        uint32_t racks = 0;
++        if (!in.get(system.address) || !in.get(system.memspace) || !in.get_vector(system.blocks) || !in.get(system.max_voices)
++            || !in.get(system.granularity) || !in.get(system.sample_rate) || !in.get_vector(system.rack_slots) || !in.get_vector(system.queue)
++            || !in.get(racks) || racks > 4096)
++            return false;
++        system.racks.resize(racks);
++        for (SavedRack &rack : system.racks) {
++            if (!in.get(rack.address) || !in.get(rack.memspace) || !in.get(rack.vdef) || !in.get_vector(rack.blocks)
++                || !in.get(rack.channels_per_voice) || !in.get(rack.max_patches_per_input) || !in.get(rack.patches_per_output)
++                || !in.get_vector(rack.voices) || !in.get_vector(rack.module_ids))
++                return false;
++            uint64_t length = 0;
++            if (!in.get(length) || length > in.size - in.pos)
++                return false;
++            rack.voice_states = in.pos;
++            in.pos += size_t(length);
++        }
++    }
++    return in.good;
++}
++
++}
++
++std::string check_save(const State &ngs, const MemState &mem) {
++    for (const System *system : ngs.systems) {
++        if (!system->voice_scheduler.operations_pending.empty() || system->voice_scheduler.is_updating)
++            return "NGS is in the middle of an update";
++        for (const Rack *rack : system->racks) {
++            if (!rack)
++                continue;
++            for (const Ptr<Voice> &pointer : rack->voices)
++                for (const ModuleData &data : pointer.get(mem)->datas)
++                    if (kind_of(data.logical_state.get()) == static_cast<LogicalKind>(0xFF))
++                        return "an NGS module state is not covered by states";
++        }
++    }
++    return {};
++}
++
++std::vector<uint8_t> save(const State &ngs, const MemState &mem) {
++    Out out;
++    out.put(VERSION);
++    out.put(ngs.definitions.address());
++    out.put(static_cast<uint32_t>(ngs.systems.size()));
++    for (const System *system : ngs.systems) {
++        out.put(address_of(system, mem));
++        out.put(system->memspace.address());
++        out.put_vector(system->allocator.blocks);
++        out.put(system->max_voices);
++        out.put(system->granularity);
++        out.put(system->sample_rate);
++        std::vector<Address> slots, queue, racks;
++        for (const Rack *rack : system->racks) {
++            slots.push_back(address_of(rack, mem));
++            if (rack)
++                racks.push_back(address_of(rack, mem));
++        }
++        for (const Voice *voice : system->voice_scheduler.queue)
++            queue.push_back(address_of(voice, mem));
++        out.put_vector(slots);
++        out.put_vector(queue);
++        out.put(static_cast<uint32_t>(racks.size()));
++        for (const Rack *rack : system->racks) {
++            if (!rack)
++                continue;
++            out.put(address_of(rack, mem));
++            out.put(rack->memspace.address());
++            out.put(address_of(rack->vdef, mem));
++            out.put_vector(rack->allocator.blocks);
++            out.put(rack->channels_per_voice);
++            out.put(rack->max_patches_per_input);
++            out.put(rack->patches_per_output);
++            std::vector<Address> voices;
++            std::vector<uint32_t> module_ids;
++            for (const Ptr<Voice> &voice : rack->voices)
++                voices.push_back(voice.address());
++            for (const auto &module : rack->modules)
++                module_ids.push_back(module ? module->module_id() : 0);
++            out.put_vector(voices);
++            out.put_vector(module_ids);
++            Out states;
++            for (const Ptr<Voice> &voice : rack->voices)
++                put_voice(states, *voice.get(mem), mem);
++            out.put(static_cast<uint64_t>(states.data.size()));
++            out.bytes(states.data.data(), states.data.size());
++        }
++    }
++    return std::move(out.data);
++}
++
++std::string check_load(const State &ngs, const MemState &mem, const std::vector<uint8_t> &bytes) {
++    Saved saved;
++    In in{ bytes.data(), bytes.size() };
++    if (!parse(bytes, saved, in))
++        return "damaged NGS section";
++    if (!saved.systems.empty() && saved.definitions != ngs.definitions.address())
++        return "the NGS voice definitions moved";
++    for (const SavedSystem &system : saved.systems)
++        for (const SavedRack &rack : system.racks) {
++            if (!rack.vdef)
++                continue;
++            const VoiceDefinition *definition = object_at<VoiceDefinition>(rack.vdef, mem);
++            std::vector<std::unique_ptr<Module>> modules;
++            apply_voice_definition(const_cast<VoiceDefinition *>(definition), modules);
++            if (modules.size() != rack.module_ids.size())
++                return "an NGS rack no longer matches its voice definition";
++            for (size_t i = 0; i < modules.size(); i++)
++                if ((modules[i] ? modules[i]->module_id() : 0) != rack.module_ids[i])
++                    return "an NGS rack no longer matches its voice definition";
++        }
++    return {};
++}
++
++void release_all(State &ngs, const MemState &mem) {
++    const std::vector<System *> systems = ngs.systems;
++    for (System *system : systems) {
++        for (Rack *rack : system->racks) {
++            if (!rack)
++                continue;
++            for (const Ptr<Voice> &pointer : rack->voices) {
++                Voice *voice = pointer.get(mem);
++                for (size_t i = 0; i < rack->modules.size() && i < voice->datas.size(); i++)
++                    if (rack->modules[i])
++                        rack->modules[i]->cleanup_voice_state(voice->datas[i]);
++                voice->~Voice();
++            }
++            rack->~Rack();
++        }
++        system->~System();
++    }
++    ngs.systems.clear();
++}
++
++std::string restore(State &ngs, const MemState &mem, const std::vector<uint8_t> &bytes) {
++    Saved saved;
++    In in{ bytes.data(), bytes.size() };
++    if (!parse(bytes, saved, in))
++        return "damaged NGS section";
++    for (const SavedSystem &saved_system : saved.systems) {
++        System *system = object_at<System>(saved_system.address, mem);
++        new (system) System(Ptr<void>(saved_system.memspace), 0);
++        system->allocator.blocks = saved_system.blocks;
++        system->max_voices = saved_system.max_voices;
++        system->granularity = saved_system.granularity;
++        system->sample_rate = saved_system.sample_rate;
++        for (const SavedRack &saved_rack : saved_system.racks) {
++            Rack *rack = object_at<Rack>(saved_rack.address, mem);
++            new (rack) Rack(system, Ptr<void>(saved_rack.memspace), 0);
++            rack->allocator.blocks = saved_rack.blocks;
++            rack->vdef = object_at<VoiceDefinition>(saved_rack.vdef, mem);
++            if (rack->vdef)
++                apply_voice_definition(rack->vdef, rack->modules);
++            rack->channels_per_voice = saved_rack.channels_per_voice;
++            rack->max_patches_per_input = saved_rack.max_patches_per_input;
++            rack->patches_per_output = saved_rack.patches_per_output;
++            In states{ bytes.data(), bytes.size(), saved_rack.voice_states };
++            for (const Address address : saved_rack.voices) {
++                rack->voices.push_back(Ptr<Voice>(address));
++                Voice *voice = object_at<Voice>(address, mem);
++                new (voice) Voice();
++                voice->init(rack);
++                for (size_t i = 0; i < rack->modules.size(); i++) {
++                    voice->datas[i].parent = voice;
++                    voice->datas[i].index = static_cast<uint32_t>(i);
++                    rack->modules[i]->initialize_voice_data(voice->datas[i]);
++                }
++                if (!get_voice(states, *voice))
++                    return "damaged NGS voice state";
++            }
++        }
++        for (const Address slot : saved_system.rack_slots)
++            system->racks.push_back(object_at<Rack>(slot, mem));
++        for (const Address voice : saved_system.queue)
++            system->voice_scheduler.queue.push_back(object_at<Voice>(voice, mem));
++        ngs.systems.push_back(system);
++    }
++    return {};
++}
++
++}
+diff --git a/vita3k/renderer/include/renderer/gxm_types.h b/vita3k/renderer/include/renderer/gxm_types.h
+index f7fa517d4d..80d1e5702f 100644
+--- a/vita3k/renderer/include/renderer/gxm_types.h
++++ b/vita3k/renderer/include/renderer/gxm_types.h
+@@ -287,6 +287,8 @@ struct SceGxmFragmentProgram {
+     std::atomic<uint32_t> compile_threads_on = 0;
+     bool is_maskupdate;
+     std::unique_ptr<renderer::FragmentProgram> renderer_data;
++    bool has_blend_info = false;
++    SceGxmBlendInfo blend_info{};
+ };
+ 
+ struct SceGxmNotification {

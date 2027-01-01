@@ -1,0 +1,243 @@
+diff --git a/vita3k/io/include/io/functions.h b/vita3k/io/include/io/functions.h
+index a464eaf8cb..4e48f01282 100644
+--- a/vita3k/io/include/io/functions.h
++++ b/vita3k/io/include/io/functions.h
+@@ -79,5 +79,8 @@ int close_dir(IOState &io, SceUID fd, const char *export_name);
+ int remove_dir(IOState &io, const char *dir, const fs::path &vita_fs_path, const char *export_name, const bool recursive = false);
+ 
+ // SceFios functions
+-SceUID create_overlay(IOState &io, SceFiosProcessOverlay *fios_overlay);
++SceUID create_overlay(IOState &io, const SceFiosProcessOverlay &input, SceUID process_id);
++int get_overlay_info(IOState &io, SceUID id, SceFiosProcessOverlay &out);
++int modify_overlay(IOState &io, SceUID id, const SceFiosProcessOverlay &input);
++int remove_overlay(IOState &io, SceUID id);
+ std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_order = 0, const SceUInt32 max_order = 0x7F);
+diff --git a/vita3k/io/include/io/types.h b/vita3k/io/include/io/types.h
+index 96718d68d3..96f8d85a56 100644
+--- a/vita3k/io/include/io/types.h
++++ b/vita3k/io/include/io/types.h
+@@ -135,14 +135,16 @@ enum SceFiosOverlayLimits {
+ struct SceFiosProcessOverlay {
+     SceFiosOverlayType type;
+     uint8_t order;
+-    int16_t src_size;
+-    int16_t dst_size;
++    uint16_t dst_size;
++    uint16_t src_size;
++    uint16_t reserved;
+     SceUID process_id;
+-    uint32_t reserved;
++    SceUID id;
+     char dst[SCE_FIOS_OVERLAY_POINT_MAX];
+     char src[SCE_FIOS_OVERLAY_POINT_MAX];
+ };
+ 
++static_assert(sizeof(SceFiosProcessOverlay) == 0x258);
+ static_assert(offsetof(SceFiosProcessOverlay, src) == 308);
+ 
+ struct FiosOverlay {
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index 83ceae7c0e..a07862caeb 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -38,10 +38,12 @@
+ #include <unistd.h>
+ #endif
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <cerrno>
+ #include <iostream>
+ #include <iterator>
++#include <optional>
+ #include <string>
+ #include <unordered_set>
+ 
+@@ -1126,27 +1128,98 @@ static std::string standardize_path(std::string_view path) {
+         return std::string(path);
+ }
+ 
+-SceUID create_overlay(IOState &io, SceFiosProcessOverlay *fios_overlay) {
+-    std::lock_guard<std::mutex> lock(io.overlay_mutex);
++static constexpr int fios_invalid_argument = static_cast<int>(0x80010016u);
++static std::optional<FiosOverlay> read_overlay(const SceFiosProcessOverlay &input) {
++    const auto end_dst = std::find(std::begin(input.dst), std::end(input.dst), '\0');
++    const auto end_src = std::find(std::begin(input.src), std::end(input.src), '\0');
++    if (input.type > SCE_FIOS_OVERLAY_TYPE_WRITABLE
++        || end_dst == std::end(input.dst) || end_src == std::end(input.src)
++        || end_dst == std::begin(input.dst) || end_src == std::begin(input.src))
++        return std::nullopt;
+ 
+     FiosOverlay overlay{
+-        .id = io.next_overlay_id++,
+-        .type = fios_overlay->type,
+-        .order = fios_overlay->order,
+-        .process_id = fios_overlay->process_id,
+-        .dst = standardize_path(fios_overlay->dst),
+-        .src = standardize_path(fios_overlay->src)
++        .id = 0,
++        .type = input.type,
++        .order = input.order,
++        .process_id = 0,
++        .dst = standardize_path(std::string_view(input.dst, end_dst - input.dst)),
++        .src = standardize_path(std::string_view(input.src, end_src - input.src))
+     };
++    if (overlay.dst.size() >= sizeof(input.dst) || overlay.src.size() >= sizeof(input.src))
++        return std::nullopt;
++    return overlay;
++}
++
++static void insert_overlay(IOState &io, FiosOverlay overlay) {
++    const auto pos = std::lower_bound(io.overlays.begin(), io.overlays.end(), overlay.order,
++        [](const FiosOverlay &entry, uint8_t order) { return entry.order < order; });
++    io.overlays.insert(pos, std::move(overlay));
++}
++
++SceUID create_overlay(IOState &io, const SceFiosProcessOverlay &input, SceUID process_id) {
++    auto overlay = read_overlay(input);
++    if (!overlay)
++        return fios_invalid_argument;
++
++    const std::lock_guard lock(io.overlay_mutex);
++    if (io.overlays.size() >= SCE_FIOS_OVERLAY_MAX_OVERLAYS)
++        return SCE_ERROR_ERRNO_ENOSPC;
++
++    const SceUID id = io.next_overlay_id;
++    overlay->id = id;
++    overlay->process_id = process_id;
++    insert_overlay(io, std::move(*overlay));
++    ++io.next_overlay_id;
++    return id;
++}
++
++int get_overlay_info(IOState &io, SceUID id, SceFiosProcessOverlay &out) {
++    const std::lock_guard lock(io.overlay_mutex);
++    const auto it = std::ranges::find(io.overlays, id, &FiosOverlay::id);
++    if (it == io.overlays.end())
++        return SCE_ERROR_ERRNO_ENOENT;
++
++    SceFiosProcessOverlay info{};
++    info.type = it->type;
++    info.order = it->order;
++    info.dst_size = static_cast<uint16_t>(it->dst.size());
++    info.src_size = static_cast<uint16_t>(it->src.size());
++    info.process_id = it->process_id;
++    info.id = it->id;
++    std::copy(it->dst.begin(), it->dst.end(), info.dst);
++    std::copy(it->src.begin(), it->src.end(), info.src);
++    out = info;
++    return 0;
++}
++
++int modify_overlay(IOState &io, SceUID id, const SceFiosProcessOverlay &input) {
++    auto overlay = read_overlay(input);
++    if (!overlay)
++        return fios_invalid_argument;
+ 
+-    // find location where to put it
+-    size_t overlay_index = 0;
+-    // lower order first and in case of equality, last one inserted first
+-    while (overlay_index < io.overlays.size() && overlay.order < io.overlays[overlay_index].order)
+-        overlay_index++;
+-    auto res = overlay.id;
+-    io.overlays.insert(io.overlays.begin() + overlay_index, std::move(overlay));
++    const std::lock_guard lock(io.overlay_mutex);
++    const auto it = std::ranges::find(io.overlays, id, &FiosOverlay::id);
++    if (it == io.overlays.end())
++        return SCE_ERROR_ERRNO_ENOENT;
++
++    overlay->id = it->id;
++    overlay->process_id = it->process_id;
++    if (overlay->order == it->order) {
++        *it = std::move(*overlay);
++    } else {
++        io.overlays.erase(it);
++        insert_overlay(io, std::move(*overlay));
++    }
++    return 0;
++}
+ 
+-    return res;
++int remove_overlay(IOState &io, SceUID id) {
++    const std::lock_guard lock(io.overlay_mutex);
++    const auto it = std::ranges::find(io.overlays, id, &FiosOverlay::id);
++    if (it == io.overlays.end())
++        return SCE_ERROR_ERRNO_ENOENT;
++    io.overlays.erase(it);
++    return 0;
+ }
+ 
+ std::string resolve_path(IOState &io, const char *input, const SceUInt32 min_order, const SceUInt32 max_order) {
+diff --git a/vita3k/modules/SceDriverUser/SceFios2User.cpp b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+index 6ce25e29d7..c1e76e8cd6 100644
+--- a/vita3k/modules/SceDriverUser/SceFios2User.cpp
++++ b/vita3k/modules/SceDriverUser/SceFios2User.cpp
+@@ -18,6 +18,7 @@
+ #include <module/module.h>
+ 
+ #include "io/functions.h"
++#include "io/io.h"
+ #include <kernel/state.h>
+ #include <kernel/thread/thread_state.h>
+ 
+@@ -46,19 +47,27 @@ std::string to_debug_str<SceFiosOverlayResolveMode>(const MemState &mem, SceFios
+     return std::to_string(type);
+ }
+ 
+-EXPORT(int, sceFiosOverlayAddForProcess02, SceUID processId, SceFiosProcessOverlay *pOverlay, SceFiosOverlayID *pOutID) {
+-    TRACY_FUNC(sceFiosOverlayAddForProcess02, processId, pOverlay, pOutID);
+-    if (pOverlay->type != SCE_FIOS_OVERLAY_TYPE_OPAQUE)
+-        LOG_WARN("Using unimplemented overlay type {}.", fmt::underlying(pOverlay->type));
++static bool current_process(SceUID process_id) {
++    return process_id == 0 || process_id == PROCESS_ID;
++}
+ 
+-    *pOutID = create_overlay(emuenv.io, pOverlay);
++EXPORT(int, sceFiosOverlayAddForProcess02, SceUID processId, const SceFiosProcessOverlay *pOverlay, SceFiosOverlayID *pOutID) {
++    TRACY_FUNC(sceFiosOverlayAddForProcess02, processId, pOverlay, pOutID);
++    if (!current_process(processId) || !pOverlay || !pOutID)
++        return SCE_ERROR_ERRNO_EINVAL;
+ 
++    const auto id = create_overlay(emuenv.io, *pOverlay, PROCESS_ID);
++    if (id < 0)
++        return id;
++    *pOutID = id;
+     return SCE_FIOS_OK;
+ }
+ 
+-EXPORT(int, sceFiosOverlayGetInfoForProcess02) {
+-    TRACY_FUNC(sceFiosOverlayGetInfoForProcess02);
+-    return UNIMPLEMENTED();
++EXPORT(int, sceFiosOverlayGetInfoForProcess02, SceUID processId, SceFiosOverlayID id, SceFiosProcessOverlay *out) {
++    TRACY_FUNC(sceFiosOverlayGetInfoForProcess02, processId, id, out);
++    if (!current_process(processId) || !out)
++        return SCE_ERROR_ERRNO_EINVAL;
++    return get_overlay_info(emuenv.io, id, *out);
+ }
+ 
+ EXPORT(int, sceFiosOverlayGetList02, SceUID processId, uint32_t minOrder, uint32_t maxOrder, SceFiosOverlayID *pOutIDs, SceUInt32 maxIDs, SceUInt32 *pActualIDs) {
+@@ -93,14 +102,18 @@ EXPORT(int, sceFiosOverlayGetRecommendedScheduler02, int param1, const char *pat
+     return memcmp(path, "host", 4) == 0 && path[4] <= '9' && path[5] == ':';
+ }
+ 
+-EXPORT(int, sceFiosOverlayModifyForProcess02) {
+-    TRACY_FUNC(sceFiosOverlayModifyForProcess02);
+-    return UNIMPLEMENTED();
++EXPORT(int, sceFiosOverlayModifyForProcess02, SceUID processId, SceFiosOverlayID id, const SceFiosProcessOverlay *replacement) {
++    TRACY_FUNC(sceFiosOverlayModifyForProcess02, processId, id, replacement);
++    if (!current_process(processId) || !replacement)
++        return SCE_ERROR_ERRNO_EINVAL;
++    return modify_overlay(emuenv.io, id, *replacement);
+ }
+ 
+-EXPORT(int, sceFiosOverlayRemoveForProcess02) {
+-    TRACY_FUNC(sceFiosOverlayRemoveForProcess02);
+-    return UNIMPLEMENTED();
++EXPORT(int, sceFiosOverlayRemoveForProcess02, SceUID processId, SceFiosOverlayID id) {
++    TRACY_FUNC(sceFiosOverlayRemoveForProcess02, processId, id);
++    if (!current_process(processId))
++        return SCE_ERROR_ERRNO_EINVAL;
++    return remove_overlay(emuenv.io, id);
+ }
+ 
+ EXPORT(int, sceFiosOverlayResolveSync02) {

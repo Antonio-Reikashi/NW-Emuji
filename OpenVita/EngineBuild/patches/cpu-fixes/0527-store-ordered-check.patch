@@ -1,0 +1,103 @@
+diff --git a/include/official_cpu/cached_ir.h b/include/official_cpu/cached_ir.h
+index 9422ecbe35..d9dd43d899 100644
+--- a/include/official_cpu/cached_ir.h
++++ b/include/official_cpu/cached_ir.h
+@@ -209,6 +209,9 @@ namespace official_cpu {
+ #ifndef OPENVITA_CPU_OPT_STRICT_MONITOR
+ #define OPENVITA_CPU_OPT_STRICT_MONITOR 0
+ #endif
++#ifndef OPENVITA_CPU_OPT_STORE_ORDERED_CHECK
++#define OPENVITA_CPU_OPT_STORE_ORDERED_CHECK OPENVITA_CPU_OPT_STRICT_MONITOR
++#endif
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+ #pragma GCC visibility push(hidden)
+ struct StoreMonitor {
+@@ -276,6 +279,20 @@ struct StoreMonitor {
+         GranuleGuard(const GranuleGuard &) = delete;
+         GranuleGuard &operator=(const GranuleGuard &) = delete;
+     };
++#if OPENVITA_CPU_OPT_STORE_ORDERED_CHECK
++    [[gnu::always_inline]] static bool armed_for(uint32_t address, unsigned bytes) noexcept {
++        const uint32_t last=address+bytes-1;
++        if(armed[slot(address)].load(std::memory_order_seq_cst))return true;
++        return (last>>5)!=(address>>5)&&armed[slot(last)].load(std::memory_order_seq_cst);
++    }
++    [[gnu::noinline]] static void note_armed(uint32_t address, unsigned bytes) noexcept {
++        const GranuleGuard guard(address, bytes);
++        note(address, bytes);
++    }
++    [[gnu::always_inline]] static void after_store(uint32_t address, unsigned bytes) noexcept {
++        if(__builtin_expect(armed_for(address,bytes),0))note_armed(address,bytes);
++    }
++#endif
+     static void note(uint32_t address, unsigned bytes) noexcept {
+         if(__builtin_expect(active.load(std::memory_order_relaxed)==0,1))return;
+         const uint32_t last=address+bytes-1;
+@@ -531,6 +548,11 @@ public:
+         return __atomic_load_n(reinterpret_cast<const T*>(direct_ram.base+address),__ATOMIC_RELAXED);
+     }
+     template<class T> void direct_store(uint32_t address,uint64_t value) noexcept {
++#if OPENVITA_CPU_OPT_STRICT_MONITOR && OPENVITA_CPU_OPT_STORE_ORDERED_CHECK
++        __atomic_store_n(reinterpret_cast<T*>(direct_ram.base+address),static_cast<T>(value),__ATOMIC_SEQ_CST);
++        StoreMonitor::after_store(address,sizeof(T));
++        return;
++#endif
+ #if OPENVITA_CPU_OPT_STRICT_MONITOR
+         StoreMonitor::GranuleGuard guard(address, sizeof(T));
+ #endif
+diff --git a/src/threaded_ir.inc b/src/threaded_ir.inc
+index e9b73fe66b..3188be28eb 100644
+--- a/src/threaded_ir.inc
++++ b/src/threaded_ir.inc
+@@ -1315,15 +1315,30 @@ template<class T> [[gnu::always_inline]] inline void d_copy_four(T* to,const T*
+ template<class Next> [[gnu::always_inline]] inline void d_store_words(uint8_t* ram,uint32_t address,unsigned words,Next&& next) {
+     while(words) {
+         const unsigned run=std::min(words,(32u-(address&31u))>>2);
++#if OPENVITA_CPU_OPT_STORE_ORDERED_CHECK
++        for(unsigned i=0;i+1<run;i++)__atomic_store_n(reinterpret_cast<uint32_t*>(ram+address+4*i),uint32_t(next()),__ATOMIC_RELAXED);
++        __atomic_store_n(reinterpret_cast<uint32_t*>(ram+address+4*(run-1)),uint32_t(next()),__ATOMIC_SEQ_CST);
++        StoreMonitor::after_store(address,4);
++#else
+         const StoreMonitor::GranuleGuard guard(address,4);
+         for(unsigned i=0;i<run;i++)__atomic_store_n(reinterpret_cast<uint32_t*>(ram+address+4*i),uint32_t(next()),__ATOMIC_RELAXED);
+         StoreMonitor::note(address,4);
++#endif
+         address+=4*run;words-=run;
+     }
+ }
+ [[gnu::always_inline]] inline void d_store_run(uint8_t* ram,uint32_t address,const uint32_t* from,unsigned words) {
+     while(words) {
+         unsigned run=std::min(words,(32u-(address&31u))>>2);
++#if OPENVITA_CPU_OPT_STORE_ORDERED_CHECK
++        uint32_t* p=reinterpret_cast<uint32_t*>(ram+address);
++        const uint32_t granule=address;
++        address+=4*run;words-=run;
++        for(;run>4;run-=4,p+=4,from+=4)d_copy_four(p,from);
++        for(;run>1;run--)__atomic_store_n(p++,*from++,__ATOMIC_RELAXED);
++        __atomic_store_n(p,*from++,__ATOMIC_SEQ_CST);
++        StoreMonitor::after_store(granule,4);
++#else
+         const StoreMonitor::GranuleGuard guard(address,4);
+         uint32_t* p=reinterpret_cast<uint32_t*>(ram+address);
+         const uint32_t granule=address;
+@@ -1331,6 +1346,7 @@ template<class Next> [[gnu::always_inline]] inline void d_store_words(uint8_t* r
+         for(;run>=4;run-=4,p+=4,from+=4)d_copy_four(p,from);
+         for(;run;run--)__atomic_store_n(p++,*from++,__ATOMIC_RELAXED);
+         StoreMonitor::note(granule,4);
++#endif
+     }
+ }
+ #endif
+@@ -1479,7 +1495,11 @@ void Engine::run_direct(DirectChain* chain,const void* const** table_out) {
+ #define D_PAGE(a_,n_) ({const uint32_t pa_=(a_);!(pa_&((n_)-1u))&&uint64_t(uint32_t(pa_-drc_min))<drc_range&& \
+         !((__atomic_load_n(drc_words+(pa_>>17),__ATOMIC_RELAXED)>>(31u-((pa_>>12)&31u)))&1u);})
+ #define D_LD(T_,a_) uint64_t(__atomic_load_n(reinterpret_cast<const T_*>(drc_base+(a_)),__ATOMIC_RELAXED))
+-#if OPENVITA_CPU_OPT_STRICT_MONITOR
++#if OPENVITA_CPU_OPT_STRICT_MONITOR && OPENVITA_CPU_OPT_STORE_ORDERED_CHECK
++#define D_ST(T_,a_,v_) do{const uint32_t sa_=(a_); \
++        __atomic_store_n(reinterpret_cast<T_*>(drc_base+sa_),static_cast<T_>(v_),__ATOMIC_SEQ_CST); \
++        StoreMonitor::after_store(sa_,sizeof(T_));}while(0)
++#elif OPENVITA_CPU_OPT_STRICT_MONITOR
+ #define D_ST(T_,a_,v_) do{const uint32_t sa_=(a_);StoreMonitor::GranuleGuard guard(sa_,sizeof(T_)); \
+         __atomic_store_n(reinterpret_cast<T_*>(drc_base+sa_),static_cast<T_>(v_),__ATOMIC_RELAXED); \
+         StoreMonitor::note(sa_,sizeof(T_));}while(0)

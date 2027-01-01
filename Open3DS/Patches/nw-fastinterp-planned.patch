@@ -1,0 +1,3037 @@
+diff --git a/src/core/arm/fastinterp/fastinterp.cpp b/src/core/arm/fastinterp/fastinterp.cpp
+index 3ed0a6b..fbaee88 100644
+--- a/src/core/arm/fastinterp/fastinterp.cpp
++++ b/src/core/arm/fastinterp/fastinterp.cpp
+@@ -28,6 +28,16 @@ static u8* empty_page_table[1 << (32 - FASTINTERP_PAGE_BITS)];
+ #include "core/arm/fastinterp/fastinterp_arm64.inc"
+ #endif
+ 
++static bool planned_ticks = false;
++
++void SetPlannedTicks(bool enabled) {
++    planned_ticks = enabled;
++}
++
++bool PlannedTicks() {
++    return planned_ticks;
++}
++
+ ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memory, u32 id,
+                                std::shared_ptr<Core::Timing::Timer> timer)
+     : ARM_Interface(id, timer), memory_(memory),
+@@ -100,7 +110,7 @@ void ARM_FastInterp::Run() {
+             DecodeBlockInto(block, pc);
+         }
+ 
+-        u64 executed = ExecuteBlock(block);
++        u64 executed = planned_ticks ? ExecutePlanned(block) : ExecuteBlock(block);
+ 
+         if (executed == 0 && !halted_ && state_.PC() == pc &&
+             block->instructions[0].opcode == Opcode::Invalid) {
+@@ -155,6 +165,9 @@ void ARM_FastInterp::Step() {
+             }
+         }
+         block->instructions[slot].ticks = static_cast<u8>(Core::TicksForInstruction(false, inst));
++        block->instructions[slot].ticks_from = block->instructions[slot].ticks;
++        block->instructions[0].ticks_from = block->instructions[slot].ticks;
++        MarkConditional(block->instructions[slot]);
+         // Append the EndBlock terminator: DISPATCH has no bounds check, so a
+         // non-block-ending instruction must run into the terminator.
+         DecodedInst& term = block->instructions[slot + 1];
+@@ -169,706 +182,17 @@ void ARM_FastInterp::Step() {
+     timer->AddTicks(executed > 0 ? executed : 1);
+ }
+ 
+-// ============================================================================
+-// Computed-Goto Dispatch Loop
+-// ============================================================================
+-// Direct threading via GCC/Clang computed goto: each indirect jump gets its
+-// own branch predictor entry, unlike a switch's single dispatch point.
+-//
+-// Everything below (macros, lambdas, and the #included handlers) must live in
+-// this one function: computed-goto labels have function scope. Its codegen is
+-// fragile - an out-of-line call in a hot handler forces a frame that costs
+-// more than the call itself (measured more than once) - so keep slow paths in
+-// noinline helpers and benchmark any structural change here.
+-
+-u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
+-// Must match Opcode order (the static_assert below checks the count)
+-#define HANDLER(name) &&handle_##name
+-    static const void* dispatch_table[] = {
+-        HANDLER(Invalid),
+-        HANDLER(Nop),
+-        HANDLER(EndBlock),
+-
+-        // Data Processing - ALU (no flags)
+-        HANDLER(And),
+-        HANDLER(Eor),
+-        HANDLER(Sub),
+-        HANDLER(Rsb),
+-        HANDLER(Add),
+-        HANDLER(Adc),
+-        HANDLER(Sbc),
+-        HANDLER(Rsc),
+-        HANDLER(Tst),
+-        HANDLER(Teq),
+-        HANDLER(Cmp),
+-        HANDLER(Cmn),
+-        HANDLER(Orr),
+-        HANDLER(Mov),
+-        HANDLER(Bic),
+-        HANDLER(Mvn),
+-
+-        // Data Processing - ALU (with flags)
+-        HANDLER(AndS),
+-        HANDLER(EorS),
+-        HANDLER(SubS),
+-        HANDLER(RsbS),
+-        HANDLER(AddS),
+-        HANDLER(AdcS),
+-        HANDLER(SbcS),
+-        HANDLER(RscS),
+-        HANDLER(OrrS),
+-        HANDLER(MovS),
+-        HANDLER(BicS),
+-        HANDLER(MvnS),
+-
+-        // Multiply
+-        HANDLER(Mul),
+-        HANDLER(MulS),
+-        HANDLER(Mla),
+-        HANDLER(MlaS),
+-        HANDLER(Umull),
+-        HANDLER(UmullS),
+-        HANDLER(Umlal),
+-        HANDLER(UmlalS),
+-        HANDLER(Smull),
+-        HANDLER(SmullS),
+-        HANDLER(Smlal),
+-        HANDLER(SmlalS),
+-
+-        // Load/Store
+-        HANDLER(Ldr),
+-        HANDLER(LdrB),
+-        HANDLER(LdrH),
+-        HANDLER(LdrSB),
+-        HANDLER(LdrSH),
+-        HANDLER(Str),
+-        HANDLER(StrB),
+-        HANDLER(StrH),
+-
+-        // Load/Store Multiple
+-        HANDLER(Ldm),
+-        HANDLER(Stm),
+-
+-        // Branch
+-        HANDLER(B),
+-        HANDLER(Bl),
+-        HANDLER(Bx),
+-        HANDLER(Blx),
+-
+-        // Miscellaneous
+-        HANDLER(Clz),
+-        HANDLER(Swi),
+-        HANDLER(Mrs),
+-        HANDLER(Msr),
+-
+-        // Extension
+-        HANDLER(Sxtb),
+-        HANDLER(Sxth),
+-        HANDLER(Uxtb),
+-        HANDLER(Uxth),
+-
+-        // Byte reversal
+-        HANDLER(Rev),
+-        HANDLER(Rev16),
+-        HANDLER(Revsh),
+-
+-        // Saturating arithmetic
+-        HANDLER(Qadd),
+-        HANDLER(Qsub),
+-        HANDLER(Qdadd),
+-        HANDLER(Qdsub),
+-        HANDLER(Ssat),
+-        HANDLER(Usat),
+-
+-        // Parallel add/sub
+-        HANDLER(Sadd16),
+-        HANDLER(Ssub16),
+-        HANDLER(Sadd8),
+-        HANDLER(Ssub8),
+-        HANDLER(Uadd16),
+-        HANDLER(Usub16),
+-        HANDLER(Uadd8),
+-        HANDLER(Usub8),
+-
+-        // Unsigned saturating parallel
+-        HANDLER(Uqadd16),
+-        HANDLER(Uqsub16),
+-        HANDLER(Uqadd8),
+-        HANDLER(Uqsub8),
+-
+-        // Signed saturating parallel
+-        HANDLER(Qadd16),
+-        HANDLER(Qsub16),
+-        HANDLER(Qadd8),
+-        HANDLER(Qsub8),
+-
+-        // Signed halving parallel
+-        HANDLER(Shadd16),
+-        HANDLER(Shsub16),
+-        HANDLER(Shadd8),
+-        HANDLER(Shsub8),
+-
+-        // Unsigned halving parallel
+-        HANDLER(Uhadd16),
+-        HANDLER(Uhsub16),
+-        HANDLER(Uhadd8),
+-        HANDLER(Uhsub8),
+-
+-        // Extend with Add
+-        HANDLER(Sxtab),
+-        HANDLER(Sxtab16),
+-        HANDLER(Sxtah),
+-        HANDLER(Uxtab),
+-        HANDLER(Uxtab16),
+-        HANDLER(Uxtah),
+-
+-        // Bit field
+-        HANDLER(Bfc),
+-        HANDLER(Bfi),
+-        HANDLER(Sbfx),
+-        HANDLER(Ubfx),
+-
+-        // Bit reversal
+-        HANDLER(Rbit),
+-
+-        // Move top halfword
+-        HANDLER(Movt),
+-
+-        // SIMD/Packed
+-        HANDLER(Pkhbt),
+-        HANDLER(Pkhtb),
+-        HANDLER(Sel),
+-        HANDLER(Usad8),
+-        HANDLER(Usada8),
+-
+-        // VFP Register Transfer
+-        HANDLER(VmovArmToS),
+-        HANDLER(VmovSToArm),
+-        HANDLER(VmovArmToD),
+-        HANDLER(VmovDToArm),
+-        HANDLER(Vmrs),
+-        HANDLER(Vmsr),
+-
+-        // VFP Data Processing (single precision)
+-        HANDLER(VaddS),
+-        HANDLER(VsubS),
+-        HANDLER(VmulS),
+-        HANDLER(VdivS),
+-        HANDLER(VmlaS),
+-        HANDLER(VmlsS),
+-        HANDLER(VnmlaS),
+-        HANDLER(VnmlsS),
+-        HANDLER(VnmulS),
+-        HANDLER(VabsS),
+-        HANDLER(VnegS),
+-        HANDLER(VsqrtS),
+-        HANDLER(VmovS),
+-        HANDLER(VmovImmS),
+-
+-        // VFP Data Processing (double precision)
+-        HANDLER(VaddD),
+-        HANDLER(VsubD),
+-        HANDLER(VmulD),
+-        HANDLER(VdivD),
+-        HANDLER(VmlaD),
+-        HANDLER(VmlsD),
+-        HANDLER(VnmlaD),
+-        HANDLER(VnmlsD),
+-        HANDLER(VnmulD),
+-        HANDLER(VabsD),
+-        HANDLER(VnegD),
+-        HANDLER(VsqrtD),
+-        HANDLER(VmovD),
+-        HANDLER(VmovImmD),
+-
+-        // VFP Comparison
+-        HANDLER(VcmpS),
+-        HANDLER(VcmpD),
+-        HANDLER(VcmpzS),
+-        HANDLER(VcmpzD),
+-
+-        // VFP Conversion
+-        HANDLER(VcvtSToInt),
+-        HANDLER(VcvtIntToS),
+-        HANDLER(VcvtDToS),
+-        HANDLER(VcvtSToD),
+-        HANDLER(VcvtDToInt),
+-        HANDLER(VcvtIntToD),
+-
+-        // VFP Load/Store
+-        HANDLER(VldrS),
+-        HANDLER(VstrS),
+-        HANDLER(VldrD),
+-        HANDLER(VstrD),
+-
+-        // VFP Load/Store Multiple
+-        HANDLER(VldmS),
+-        HANDLER(VstmS),
+-        HANDLER(VldmD),
+-        HANDLER(VstmD),
+-
+-        // Native Thumb16 handlers
+-        HANDLER(ThumbLslImm),
+-        HANDLER(ThumbLsrImm),
+-        HANDLER(ThumbAsrImm),
+-        HANDLER(ThumbAddReg3),
+-        HANDLER(ThumbSubReg3),
+-        HANDLER(ThumbAddImm3),
+-        HANDLER(ThumbSubImm3),
+-        HANDLER(ThumbMovImm8),
+-        HANDLER(ThumbCmpImm8),
+-        HANDLER(ThumbAddImm8),
+-        HANDLER(ThumbSubImm8),
+-        HANDLER(ThumbAnd),
+-        HANDLER(ThumbEor),
+-        HANDLER(ThumbLslReg),
+-        HANDLER(ThumbLsrReg),
+-        HANDLER(ThumbAsrReg),
+-        HANDLER(ThumbAdc),
+-        HANDLER(ThumbSbc),
+-        HANDLER(ThumbRor),
+-        HANDLER(ThumbTst),
+-        HANDLER(ThumbNeg),
+-        HANDLER(ThumbCmpReg),
+-        HANDLER(ThumbCmn),
+-        HANDLER(ThumbOrr),
+-        HANDLER(ThumbMul),
+-        HANDLER(ThumbBic),
+-        HANDLER(ThumbMvn),
+-        HANDLER(ThumbAddHi),
+-        HANDLER(ThumbCmpHi),
+-        HANDLER(ThumbMovHi),
+-        HANDLER(ThumbBx),
+-        HANDLER(ThumbBlxReg),
+-        HANDLER(ThumbLdrReg),
+-        HANDLER(ThumbStrReg),
+-        HANDLER(ThumbLdrImm5),
+-        HANDLER(ThumbStrImm5),
+-        HANDLER(ThumbLdrbReg),
+-        HANDLER(ThumbStrbReg),
+-        HANDLER(ThumbLdrbImm5),
+-        HANDLER(ThumbStrbImm5),
+-        HANDLER(ThumbLdrhReg),
+-        HANDLER(ThumbStrhReg),
+-        HANDLER(ThumbLdrhImm5),
+-        HANDLER(ThumbStrhImm5),
+-        HANDLER(ThumbLdrsb),
+-        HANDLER(ThumbLdrsh),
+-        HANDLER(ThumbLdrSp),
+-        HANDLER(ThumbStrSp),
+-        HANDLER(ThumbLdrPc),
+-        HANDLER(ThumbAddPcImm),
+-        HANDLER(ThumbAddSpImm),
+-        HANDLER(ThumbAddSpImm7),
+-        HANDLER(ThumbSubSpImm7),
+-        HANDLER(ThumbPush),
+-        HANDLER(ThumbPop),
+-        HANDLER(ThumbLdmia),
+-        HANDLER(ThumbStmia),
+-        HANDLER(ThumbBCond),
+-        HANDLER(ThumbB),
+-        HANDLER(ThumbSwi),
+-        HANDLER(ThumbSxth),
+-        HANDLER(ThumbSxtb),
+-        HANDLER(ThumbUxth),
+-        HANDLER(ThumbUxtb),
+-        HANDLER(ThumbRev),
+-        HANDLER(ThumbRev16),
+-        HANDLER(ThumbRevsh),
+-
+-        // Thumb32 handlers
+-        HANDLER(ThumbBl),
+-        HANDLER(ThumbBlxImm),
+-
+-        // Fused instruction handlers
+-        HANDLER(FusedSubsBcc),
+-        HANDLER(FusedSubsRegBcc),
+-        HANDLER(FusedCmpBcc),
+-        HANDLER(FusedCmpRegBcc),
+-        HANDLER(FusedTstBcc),
+-        HANDLER(FusedTstRegBcc),
+-        HANDLER(FusedTeqBcc),
+-        HANDLER(FusedTeqRegBcc),
+-        HANDLER(ThumbFusedSubsBcc),
+-        HANDLER(ThumbFusedCmpBcc),
+-        HANDLER(ThumbFusedCmpRegBcc),
+-        HANDLER(ThumbFusedTstBcc),
+-        HANDLER(FusedAddCmpBcc),
+-        // Unrolled loop handlers (hot block optimization)
+-        HANDLER(ThumbUnrolledSubsLoop),
+-        HANDLER(ArmUnrolledSubsLoop),
+-        HANDLER(ThumbUnrolledCmpLoop),
+-        // Coprocessor (CP15)
+-        HANDLER(Mrc),
+-        HANDLER(Mcr),
+-        // Exclusive load/store
+-        HANDLER(Ldrex),
+-        HANDLER(Strex),
+-        HANDLER(Ldrexb),
+-        HANDLER(Strexb),
+-        HANDLER(Ldrexh),
+-        HANDLER(Strexh),
+-        HANDLER(Ldrexd),
+-        HANDLER(Strexd),
+-        HANDLER(Clrex),
+-        // Doubleword load/store
+-        HANDLER(Ldrd),
+-        HANDLER(Strd),
+-        // Halfword multiplies
+-        HANDLER(Smulxy),
+-        HANDLER(Smlaxy),
+-        HANDLER(Smulwy),
+-        HANDLER(Smlawy),
+-        HANDLER(Smlalxy),
+-        // Decode-time specialized opcodes
+-        HANDLER(LdrImm),
+-        HANDLER(StrImm),
+-        HANDLER(LdrBImm),
+-        HANDLER(StrBImm),
+-        HANDLER(LdrHImm),
+-        HANDLER(StrHImm),
+-        HANDLER(BlxImm),
+-        // PC-source elimination
+-        HANDLER(LdrLit),
+-        HANDLER(PcSetup),
+-    };
+-#undef HANDLER
+-
+-    static_assert(sizeof(dispatch_table) / sizeof(dispatch_table[0]) ==
+-                      static_cast<size_t>(Opcode::OpcodeCount),
+-                  "Dispatch table size mismatch");
+-
+-    const DecodedInst* inst = block->instructions.data();
+-    const DecodedInst* end = inst + block->inst_count;
+-    u64 executed = 0;
+-
+-    // Block chaining: limit chains to ensure timers/interrupts are checked
+-    constexpr u32 MAX_CHAINS = 16;
+-    u32 chain_count = 0;
+-
+-    // PC lives in this local (register-allocated); state_.regs[15] is not kept
+-    // current inside a block. That's safe because decode guarantees no handler
+-    // reads regs[15] as a source operand (such reads are folded to constants at
+-    // decode time, or preceded by a PcSetup that writes regs[15] first).
+-    // local_pc syncs back to regs[15] at chain/done (SYNC_PC) and before SVC.
+-    u32 local_pc = state_.regs[15];
+-
+-// Macros for PC access through local variable (synced at chain/done)
+-#define GET_PC() local_pc
+-#define SET_PC(val) (local_pc = (val))
+-#define SYNC_PC() (state_.regs[15] = local_pc)
+-
+-// No bounds check: every block ends with an EndBlock terminator.
+-#define DISPATCH()                                                                                 \
+-    do {                                                                                           \
+-        ++inst;                                                                                    \
+-        goto* dispatch_table[static_cast<size_t>(inst->opcode)];                                   \
+-    } while (0)
+-
+-#define CHECK_COND()                                                                               \
+-    do {                                                                                           \
+-        if (inst->cond != 0xE && !CheckCondition(inst->cond)) {                                    \
+-            executed += inst->ticks;                                                               \
+-            SET_PC(GET_PC() + inst->inst_size);                                                    \
+-            DISPATCH();                                                                            \
+-        }                                                                                          \
+-    } while (0)
+-
+-#define ADVANCE_AND_DISPATCH()                                                                     \
+-    do {                                                                                           \
+-        executed += inst->ticks;                                                                   \
+-        SET_PC(GET_PC() + inst->inst_size);                                                        \
+-        DISPATCH();                                                                                \
+-    } while (0)
+-
+-    // Helper to compute shifted operand 2 (with carry computation for flag-setting ops)
+-    auto GetOp2 = [this, &inst](bool& carry) -> u32 {
+-        if (inst->dp.rm == 0xFF) {
+-            // Immediate: flags bit 0 = carry-out is imm bit 31,
+-            // bit 1 = complemented (ORN stores the inverted immediate)
+-            if (inst->dp.flags & 1) {
+-                carry = ((inst->dp.imm >> 31) ^ (inst->dp.flags >> 1)) & 1;
+-            }
+-            return inst->dp.imm;
+-        }
+-        u32 rm_val = state_.regs[inst->dp.rm];
+-        if (inst->dp.rs != 0xFF) {
+-            // Register-specified shift amount
+-            u8 shift_amt = state_.regs[inst->dp.rs] & 0xFF;
+-            return ShiftReg(rm_val, inst->dp.shift_type, shift_amt, carry);
+-        } else {
+-            // Immediate shift amount
+-            return ShiftImm(rm_val, inst->dp.shift_type, inst->dp.shift_imm, carry);
+-        }
+-    };
+-
+-    // Fast helper for non-flag-setting operations (skips carry computation)
+-    auto GetOp2Fast = [this, &inst]() -> u32 {
+-        if (inst->dp.rm == 0xFF) {
+-            return inst->dp.imm;
+-        }
+-        u32 rm_val = state_.regs[inst->dp.rm];
+-        // Fast path: no shift (LSL #0)
+-        if (inst->dp.rs == 0xFF && inst->dp.shift_imm == 0 &&
+-            inst->dp.shift_type == ShiftType::LSL) {
+-            return rm_val;
+-        }
+-        if (inst->dp.rs != 0xFF) {
+-            u8 shift_amt = state_.regs[inst->dp.rs] & 0xFF;
+-            if (shift_amt == 0)
+-                return rm_val;
+-            return ShiftNoCarry(rm_val, inst->dp.shift_type, shift_amt);
+-        } else {
+-            return ShiftNoCarry(rm_val, inst->dp.shift_type, inst->dp.shift_imm);
+-        }
+-    };
+-
+-    // ========================================================================
+-    // Memory Access Macros
+-    // ========================================================================
+-    // Macros rather than lambdas: capturing 'this' costs a closure in tight
+-    // loops like LDM/STM.
+-
+-    u8** const local_page_ptrs = state_.page_pointers;
+-
+-// Fast-path read macros with direct page table access
+-#define MEM_READ8(addr, result)                                                                    \
+-    do {                                                                                           \
+-        const u32 _addr = (addr);                                                                  \
+-        const u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                          \
+-        if (__builtin_expect(_page != nullptr, 1)) {                                               \
+-            (result) = _page[_addr & FASTINTERP_PAGE_MASK];                                        \
+-        } else {                                                                                   \
+-            (result) = memory_.Read8(_addr);                                                       \
+-        }                                                                                          \
+-    } while (0)
+-
+-#define MEM_READ16(addr, result)                                                                   \
+-    do {                                                                                           \
+-        const u32 _addr = (addr);                                                                  \
+-        const u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                          \
+-        if (__builtin_expect(_page != nullptr, 1)) {                                               \
+-            std::memcpy(&(result), &_page[_addr & FASTINTERP_PAGE_MASK], 2);                       \
+-        } else {                                                                                   \
+-            (result) = memory_.Read16(_addr);                                                      \
+-        }                                                                                          \
+-    } while (0)
+-
+-#define MEM_READ32(addr, result)                                                                   \
+-    do {                                                                                           \
+-        const u32 _addr = (addr);                                                                  \
+-        const u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                          \
+-        if (__builtin_expect(_page != nullptr, 1)) {                                               \
+-            std::memcpy(&(result), &_page[_addr & FASTINTERP_PAGE_MASK], 4);                       \
+-        } else {                                                                                   \
+-            (result) = memory_.Read32(_addr);                                                      \
+-        }                                                                                          \
+-    } while (0)
+-
+-// Fast-path write macros with direct page table access
+-#define MEM_WRITE8(addr, value)                                                                    \
+-    do {                                                                                           \
+-        const u32 _addr = (addr);                                                                  \
+-        const u8 _val = (value);                                                                   \
+-        u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                                \
+-        if (__builtin_expect(_page != nullptr, 1)) {                                               \
+-            _page[_addr & FASTINTERP_PAGE_MASK] = _val;                                            \
+-        } else {                                                                                   \
+-            memory_.Write8(_addr, _val);                                                           \
+-        }                                                                                          \
+-    } while (0)
+-
+-#define MEM_WRITE16(addr, value)                                                                   \
+-    do {                                                                                           \
+-        const u32 _addr = (addr);                                                                  \
+-        const u16 _val = (value);                                                                  \
+-        u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                                \
+-        if (__builtin_expect(_page != nullptr, 1)) {                                               \
+-            std::memcpy(&_page[_addr & FASTINTERP_PAGE_MASK], &_val, 2);                           \
+-        } else {                                                                                   \
+-            memory_.Write16(_addr, _val);                                                          \
+-        }                                                                                          \
+-    } while (0)
+-
+-#define MEM_WRITE32(addr, value)                                                                   \
+-    do {                                                                                           \
+-        const u32 _addr = (addr);                                                                  \
+-        const u32 _val = (value);                                                                  \
+-        u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                                \
+-        if (__builtin_expect(_page != nullptr, 1)) {                                               \
+-            std::memcpy(&_page[_addr & FASTINTERP_PAGE_MASK], &_val, 4);                           \
+-        } else {                                                                                   \
+-            memory_.Write32(_addr, _val);                                                          \
+-        }                                                                                          \
+-    } while (0)
+-
+-    // Expression-form counterparts of the statement-form MEM_* macros, used
+-    // inline by the load/store, VFP, and Thumb handlers.
+-    auto MemRead8 = [this, local_page_ptrs](u32 addr) -> u8 {
+-        const u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
+-        if (__builtin_expect(page != nullptr, 1)) {
+-            return page[addr & FASTINTERP_PAGE_MASK];
+-        }
+-        return memory_.Read8(addr);
+-    };
+-
+-    auto MemRead16 = [this, local_page_ptrs](u32 addr) -> u16 {
+-        const u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
+-        if (__builtin_expect(page != nullptr, 1)) {
+-            u16 value;
+-            std::memcpy(&value, &page[addr & FASTINTERP_PAGE_MASK], 2);
+-            return value;
+-        }
+-        return memory_.Read16(addr);
+-    };
+-
+-    auto MemRead32 = [this, local_page_ptrs](u32 addr) -> u32 {
+-        const u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
+-        if (__builtin_expect(page != nullptr, 1)) {
+-            u32 value;
+-            std::memcpy(&value, &page[addr & FASTINTERP_PAGE_MASK], 4);
+-            return value;
+-        }
+-        return memory_.Read32(addr);
+-    };
+-
+-    auto MemWrite8 = [this, local_page_ptrs](u32 addr, u8 value) {
+-        u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
+-        if (__builtin_expect(page != nullptr, 1)) {
+-            page[addr & FASTINTERP_PAGE_MASK] = value;
+-            return;
+-        }
+-        memory_.Write8(addr, value);
+-    };
+-
+-    auto MemWrite16 = [this, local_page_ptrs](u32 addr, u16 value) {
+-        u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
+-        if (__builtin_expect(page != nullptr, 1)) {
+-            std::memcpy(&page[addr & FASTINTERP_PAGE_MASK], &value, 2);
+-            return;
+-        }
+-        memory_.Write16(addr, value);
+-    };
+-
+-    auto MemWrite32 = [this, local_page_ptrs](u32 addr, u32 value) {
+-        u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
+-        if (__builtin_expect(page != nullptr, 1)) {
+-            std::memcpy(&page[addr & FASTINTERP_PAGE_MASK], &value, 4);
+-            return;
+-        }
+-        memory_.Write32(addr, value);
+-    };
+-
+-    // Entry guard: poisoned blocks (inst_count = 0 from InvalidateRange/Clear)
+-    // must not execute their stale instructions.
+-    if (inst >= end)
+-        goto done;
+-    goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+-
+-    // ========================================================================
+-    // Instruction Handlers
+-    // ========================================================================
+-    // Each handlers/*.inc is #included here and becomes part of ExecuteBlock().
+-    // The handler environment: `inst`, `executed`, GET_PC()/SET_PC(), the MEM_*
+-    // macros and MemRead*/MemWrite* lambdas, GetOp2/GetOp2Fast, and the `chain`/
+-    // `done` exit labels. Every handler adds its ticks to `executed` and leaves
+-    // via a DISPATCH macro or `goto chain`/`goto done`; no handler may read
+-    // regs[15] as a source (see PC-source elimination, fastinterp_decode.cpp).
+-
+-    // clang-format off: arm_alu.inc defines ALU_DISPATCH for arm_alu_s.inc,
+-    // so these are not sortable
+-#include "handlers/special.inc"
+-#include "handlers/arm_alu.inc"
+-#include "handlers/arm_alu_s.inc"
+-#include "handlers/arm_multiply.inc"
+-#include "handlers/arm_loadstore.inc"
+-#include "handlers/arm_branch.inc"
+-#include "handlers/arm_misc.inc"
+-#include "handlers/arm_vfp.inc"
+-#include "handlers/thumb16.inc"
+-#include "handlers/thumb32.inc"
+-#include "handlers/fused.inc"
+-    // clang-format on
+-
+-chain:
+-    SYNC_PC();
+-
+-    // Try to chain to the next block instead of returning to Run()
+-    if (chain_count < MAX_CHAINS) {
+-        u32 next_pc = local_pc;
+-
+-        // Self-loop fast path: branch back to the same block (tight loops)
+-        if (next_pc == block->start_pc) {
+-            chain_count++;
+-            block->exec_count++;
+-            inst = block->instructions.data();
+-            end = inst + block->inst_count;
+-            if (inst < end) {
+-                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+-            }
+-        }
+-
+-        // Fast path: use cached chain target if it matches
+-        BasicBlock* next = block->chain_target;
+-        if (next && next->start_pc == next_pc && next->IsThumb() == state_.thumb_mode) {
+-            chain_count++;
+-            block->exec_count++;
+-            block = next;
+-            inst = block->instructions.data();
+-            end = inst + block->inst_count;
+-            if (inst < end) {
+-                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+-            }
+-        }
+-
+-        // Slow path: look up next block
+-        // Only cache if we don't already have a chain_target (don't thrash on alternating branches)
+-        next = cache_.Lookup(next_pc);
+-        if (next && next->IsThumb() == state_.thumb_mode) {
+-            if (!block->chain_target) {
+-                block->chain_target = next; // Cache for next time
+-            }
+-            chain_count++;
+-            block->exec_count++;
+-            block = next;
+-            inst = block->instructions.data();
+-            end = inst + block->inst_count;
+-            if (inst < end) {
+-                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+-            }
+-        }
+-    }
+-
+-done:
+-    SYNC_PC();
+-    block->exec_count++;
+-    // Track and reoptimize hot block when threshold is first reached. The chain
+-    // paths increment exec_count without this check, so a self-chaining block
+-    // strides past the exact threshold - compare with >= (IsHot() prevents
+-    // repeat triggers).
+-    if (block->exec_count >= HOT_BLOCK_THRESHOLD && !block->IsHot()) {
+-        block->SetHot();
+-        fusion_stats_.hot_blocks_detected++;
+-        if (!disable_reoptimization_) {
+-            ReoptimizeHotBlock(block);
+-        }
+-    }
+-
+-#undef GET_PC
+-#undef SET_PC
+-#undef SYNC_PC
+-#undef DISPATCH
+-#undef CHECK_COND
+-#undef ADVANCE_AND_DISPATCH
+-#undef MEM_READ8
+-#undef MEM_READ16
+-#undef MEM_READ32
+-#undef MEM_WRITE8
+-#undef MEM_WRITE16
+-#undef MEM_WRITE32
+-
+-    return executed;
+-}
++#define FASTINTERP_PLANNED 0
++#define FASTINTERP_EXECUTE ExecuteBlock
++#include "core/arm/fastinterp/fastinterp_execute.inc"
++#undef FASTINTERP_EXECUTE
++#undef FASTINTERP_PLANNED
++
++#define FASTINTERP_PLANNED 1
++#define FASTINTERP_EXECUTE ExecutePlanned
++#include "core/arm/fastinterp/fastinterp_execute.inc"
++#undef FASTINTERP_EXECUTE
++#undef FASTINTERP_PLANNED
+ 
+ // ============================================================================
+ // Condition Check
+diff --git a/src/core/arm/fastinterp/fastinterp.h b/src/core/arm/fastinterp/fastinterp.h
+index db92a61..c2fbe52 100644
+--- a/src/core/arm/fastinterp/fastinterp.h
++++ b/src/core/arm/fastinterp/fastinterp.h
+@@ -30,6 +30,9 @@ struct UnsupportedInstructionDiagnostics {
+     bool last_thumb = false;
+ };
+ 
++void SetPlannedTicks(bool enabled);
++bool PlannedTicks();
++
+ class ARM_FastInterp final : public ARM_Interface {
+ private:
+     UnsupportedInstructionDiagnostics unsupported_diagnostics_{};
+@@ -81,6 +84,7 @@ protected:
+ private:
+     /// Execute a single basic block, returns number of instructions executed
+     u64 ExecuteBlock(BasicBlock* block);
++    u64 ExecutePlanned(BasicBlock* block);
+ 
+     /// Decode a basic block into a pre-allocated block
+     void DecodeBlockInto(BasicBlock* block, u32 pc);
+diff --git a/src/core/arm/fastinterp/fastinterp_decode.cpp b/src/core/arm/fastinterp/fastinterp_decode.cpp
+index 6804f00..ab8e11e 100644
+--- a/src/core/arm/fastinterp/fastinterp_decode.cpp
++++ b/src/core/arm/fastinterp/fastinterp_decode.cpp
+@@ -1438,8 +1438,28 @@ void ARM_FastInterp::DecodeBlockInto(BasicBlock* block, u32 pc) {
+         tick_addr += inst.inst_size;
+     }
+ 
++    u16 ticks_from = 0;
++    for (u16 i = block->inst_count; i-- > 0;) {
++        ticks_from = static_cast<u16>(ticks_from + block->instructions[i].ticks);
++        block->instructions[i].ticks_from = ticks_from;
++    }
++
+     fusion_stats_.dead_flags_eliminated += EliminateDeadFlags(block);
+ 
++    for (u16 i = 0; i < block->inst_count; i++) {
++        MarkConditional(block->instructions[i]);
++    }
++    for (u16 i = 0; i + 1 < block->inst_count; i++) {
++        DecodedInst& first = block->instructions[i];
++        const DecodedInst& second = block->instructions[i + 1];
++        const Opcode pair = PairOpcode(first.opcode);
++        if (pair != first.opcode && second.opcode == first.opcode && first.rd != 15 &&
++            second.rd != 15) {
++            first.opcode = pair;
++            i++;
++        }
++    }
++
+     // Append the EndBlock terminator. Every block gets one - conditional
+     // block-enders (Bcc, fused not-taken paths, conditional Bx, ...) DISPATCH on
+     // their not-taken path, and DISPATCH has no bounds check. The terminator
+diff --git a/src/core/arm/fastinterp/fastinterp_execute.inc b/src/core/arm/fastinterp/fastinterp_execute.inc
+new file mode 100644
+index 0000000..498103b
+--- /dev/null
++++ b/src/core/arm/fastinterp/fastinterp_execute.inc
+@@ -0,0 +1,491 @@
++// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++// ============================================================================
++// Computed-Goto Dispatch Loop
++// ============================================================================
++// Direct threading via GCC/Clang computed goto: each indirect jump gets its
++// own branch predictor entry, unlike a switch's single dispatch point.
++//
++// Everything below (macros, lambdas, and the #included handlers) must live in
++// this one function: computed-goto labels have function scope. Its codegen is
++// fragile - an out-of-line call in a hot handler forces a frame that costs
++// more than the call itself (measured more than once) - so keep slow paths in
++// noinline helpers and benchmark any structural change here.
++
++u64 ARM_FastInterp::FASTINTERP_EXECUTE(BasicBlock* block) {
++// Must match Opcode order (the static_assert below checks the count)
++#define HANDLER(name) &&handle_##name
++#if FASTINTERP_PLANNED
++#define GATED(name) &&handle_CondGate
++#define PAIR(name) &&handle_Pair##name
++#else
++#define GATED(name) &&handle_##name
++#define PAIR(name) &&handle_##name
++#endif
++    static const void* dispatch_table[] = {
++#include "core/arm/fastinterp/fastinterp_handlers.inc"
++#undef HANDLER
++#undef PAIR
++#define HANDLER(name) GATED(name)
++#define PAIR(name) GATED(name)
++#include "core/arm/fastinterp/fastinterp_handlers.inc"
++    };
++#undef HANDLER
++#undef PAIR
++#undef GATED
++
++    static_assert(sizeof(dispatch_table) / sizeof(dispatch_table[0]) ==
++                      2 * static_cast<size_t>(Opcode::OpcodeCount),
++                  "Dispatch table size mismatch");
++
++    const DecodedInst* inst = block->instructions.data();
++    const DecodedInst* end = inst + block->inst_count;
++    u64 executed = 0;
++
++    // Block chaining: limit chains to ensure timers/interrupts are checked
++    constexpr u32 MAX_CHAINS = 16;
++    u32 chain_count = 0;
++
++    // PC lives in this local (register-allocated); state_.regs[15] is not kept
++    // current inside a block. That's safe because decode guarantees no handler
++    // reads regs[15] as a source operand (such reads are folded to constants at
++    // decode time, or preceded by a PcSetup that writes regs[15] first).
++    // local_pc syncs back to regs[15] at chain/done (SYNC_PC) and before SVC.
++    u32 local_pc = state_.regs[15];
++
++// Macros for PC access through local variable (synced at chain/done)
++#if FASTINTERP_PLANNED
++#define GET_PC() (block->end_pc - inst->inst_size)
++#define ADVANCE_PC(size) ((void)0)
++#define ADD_TICKS() ((void)0)
++#define ADD_LOOP_TICKS(count) (executed += static_cast<u64>((count) - 1) * inst->ticks)
++#define ENTER_TICKS() (executed += inst->ticks_from)
++#define EXIT_TICKS() (executed -= inst->ticks_from - inst->ticks)
++#define INVALID_EXIT() (executed -= inst->ticks_from, local_pc = block->end_pc - inst->inst_size)
++#define END_BLOCK_PC() (local_pc = block->end_pc)
++#else
++#define GET_PC() local_pc
++#define ADVANCE_PC(size) SET_PC(GET_PC() + (size))
++#define ADD_TICKS() executed += inst->ticks
++#define ADD_LOOP_TICKS(count) executed += count * inst->ticks
++#define ENTER_TICKS()
++#define EXIT_TICKS()
++#define INVALID_EXIT()
++#define END_BLOCK_PC()
++#endif
++#define SET_PC(val) (local_pc = (val))
++#define SYNC_PC() (state_.regs[15] = local_pc)
++
++// No bounds check: every block ends with an EndBlock terminator.
++#define DISPATCH()                                                                                 \
++    do {                                                                                           \
++        ++inst;                                                                                    \
++        goto* dispatch_table[static_cast<size_t>(inst->opcode)];                                   \
++    } while (0)
++
++#if FASTINTERP_PLANNED
++#define CHECK_COND() ((void)0)
++#else
++#define CHECK_COND()                                                                               \
++    do {                                                                                           \
++        if (inst->cond != 0xE && !CheckCondition(inst->cond)) {                                    \
++            ADD_TICKS();                                                                           \
++            ADVANCE_PC(inst->inst_size);                                                           \
++            DISPATCH();                                                                            \
++        }                                                                                          \
++    } while (0)
++#endif
++
++#define ADVANCE_AND_DISPATCH()                                                                     \
++    do {                                                                                           \
++        ADD_TICKS();                                                                               \
++        ADVANCE_PC(inst->inst_size);                                                               \
++        DISPATCH();                                                                                \
++    } while (0)
++
++    // Helper to compute shifted operand 2 (with carry computation for flag-setting ops)
++    auto GetOp2 = [this, &inst](bool& carry) -> u32 {
++        if (inst->dp.rm == 0xFF) {
++            // Immediate: flags bit 0 = carry-out is imm bit 31,
++            // bit 1 = complemented (ORN stores the inverted immediate)
++            if (inst->dp.flags & 1) {
++                carry = ((inst->dp.imm >> 31) ^ (inst->dp.flags >> 1)) & 1;
++            }
++            return inst->dp.imm;
++        }
++        u32 rm_val = state_.regs[inst->dp.rm];
++        if (inst->dp.rs != 0xFF) {
++            // Register-specified shift amount
++            u8 shift_amt = state_.regs[inst->dp.rs] & 0xFF;
++            return ShiftReg(rm_val, inst->dp.shift_type, shift_amt, carry);
++        } else {
++            // Immediate shift amount
++            return ShiftImm(rm_val, inst->dp.shift_type, inst->dp.shift_imm, carry);
++        }
++    };
++
++    // Fast helper for non-flag-setting operations (skips carry computation)
++    auto GetOp2Fast = [this, &inst]() -> u32 {
++        if (inst->dp.rm == 0xFF) {
++            return inst->dp.imm;
++        }
++        u32 rm_val = state_.regs[inst->dp.rm];
++        // Fast path: no shift (LSL #0)
++        if (inst->dp.rs == 0xFF && inst->dp.shift_imm == 0 &&
++            inst->dp.shift_type == ShiftType::LSL) {
++            return rm_val;
++        }
++        if (inst->dp.rs != 0xFF) {
++            u8 shift_amt = state_.regs[inst->dp.rs] & 0xFF;
++            if (shift_amt == 0)
++                return rm_val;
++            return ShiftNoCarry(rm_val, inst->dp.shift_type, shift_amt);
++        } else {
++            return ShiftNoCarry(rm_val, inst->dp.shift_type, inst->dp.shift_imm);
++        }
++    };
++
++    // ========================================================================
++    // Memory Access Macros
++    // ========================================================================
++    // Macros rather than lambdas: capturing 'this' costs a closure in tight
++    // loops like LDM/STM.
++
++    u8** const local_page_ptrs = state_.page_pointers;
++
++// Fast-path read macros with direct page table access
++#define MEM_READ8(addr, result)                                                                    \
++    do {                                                                                           \
++        const u32 _addr = (addr);                                                                  \
++        const u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                          \
++        if (__builtin_expect(_page != nullptr, 1)) {                                               \
++            (result) = _page[_addr & FASTINTERP_PAGE_MASK];                                        \
++        } else {                                                                                   \
++            (result) = memory_.Read8(_addr);                                                       \
++        }                                                                                          \
++    } while (0)
++
++#define MEM_READ16(addr, result)                                                                   \
++    do {                                                                                           \
++        const u32 _addr = (addr);                                                                  \
++        const u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                          \
++        if (__builtin_expect(_page != nullptr, 1)) {                                               \
++            std::memcpy(&(result), &_page[_addr & FASTINTERP_PAGE_MASK], 2);                       \
++        } else {                                                                                   \
++            (result) = memory_.Read16(_addr);                                                      \
++        }                                                                                          \
++    } while (0)
++
++#define MEM_READ32(addr, result)                                                                   \
++    do {                                                                                           \
++        const u32 _addr = (addr);                                                                  \
++        const u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                          \
++        if (__builtin_expect(_page != nullptr, 1)) {                                               \
++            std::memcpy(&(result), &_page[_addr & FASTINTERP_PAGE_MASK], 4);                       \
++        } else {                                                                                   \
++            (result) = memory_.Read32(_addr);                                                      \
++        }                                                                                          \
++    } while (0)
++
++// Fast-path write macros with direct page table access
++#define MEM_WRITE8(addr, value)                                                                    \
++    do {                                                                                           \
++        const u32 _addr = (addr);                                                                  \
++        const u8 _val = (value);                                                                   \
++        u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                                \
++        if (__builtin_expect(_page != nullptr, 1)) {                                               \
++            _page[_addr & FASTINTERP_PAGE_MASK] = _val;                                            \
++        } else {                                                                                   \
++            memory_.Write8(_addr, _val);                                                           \
++        }                                                                                          \
++    } while (0)
++
++#define MEM_WRITE16(addr, value)                                                                   \
++    do {                                                                                           \
++        const u32 _addr = (addr);                                                                  \
++        const u16 _val = (value);                                                                  \
++        u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                                \
++        if (__builtin_expect(_page != nullptr, 1)) {                                               \
++            std::memcpy(&_page[_addr & FASTINTERP_PAGE_MASK], &_val, 2);                           \
++        } else {                                                                                   \
++            memory_.Write16(_addr, _val);                                                          \
++        }                                                                                          \
++    } while (0)
++
++#define MEM_WRITE32(addr, value)                                                                   \
++    do {                                                                                           \
++        const u32 _addr = (addr);                                                                  \
++        const u32 _val = (value);                                                                  \
++        u8* _page = local_page_ptrs[_addr >> FASTINTERP_PAGE_BITS];                                \
++        if (__builtin_expect(_page != nullptr, 1)) {                                               \
++            std::memcpy(&_page[_addr & FASTINTERP_PAGE_MASK], &_val, 4);                           \
++        } else {                                                                                   \
++            memory_.Write32(_addr, _val);                                                          \
++        }                                                                                          \
++    } while (0)
++
++    // Expression-form counterparts of the statement-form MEM_* macros, used
++    // inline by the load/store, VFP, and Thumb handlers.
++    auto MemRead8 = [this, local_page_ptrs](u32 addr) -> u8 {
++        const u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
++        if (__builtin_expect(page != nullptr, 1)) {
++            return page[addr & FASTINTERP_PAGE_MASK];
++        }
++        return memory_.Read8(addr);
++    };
++
++    auto MemRead16 = [this, local_page_ptrs](u32 addr) -> u16 {
++        const u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
++        if (__builtin_expect(page != nullptr, 1)) {
++            u16 value;
++            std::memcpy(&value, &page[addr & FASTINTERP_PAGE_MASK], 2);
++            return value;
++        }
++        return memory_.Read16(addr);
++    };
++
++    auto MemRead32 = [this, local_page_ptrs](u32 addr) -> u32 {
++        const u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
++        if (__builtin_expect(page != nullptr, 1)) {
++            u32 value;
++            std::memcpy(&value, &page[addr & FASTINTERP_PAGE_MASK], 4);
++            return value;
++        }
++        return memory_.Read32(addr);
++    };
++
++    auto MemWrite8 = [this, local_page_ptrs](u32 addr, u8 value) {
++        u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
++        if (__builtin_expect(page != nullptr, 1)) {
++            page[addr & FASTINTERP_PAGE_MASK] = value;
++            return;
++        }
++        memory_.Write8(addr, value);
++    };
++
++    auto MemWrite16 = [this, local_page_ptrs](u32 addr, u16 value) {
++        u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
++        if (__builtin_expect(page != nullptr, 1)) {
++            std::memcpy(&page[addr & FASTINTERP_PAGE_MASK], &value, 2);
++            return;
++        }
++        memory_.Write16(addr, value);
++    };
++
++    auto MemWrite32 = [this, local_page_ptrs](u32 addr, u32 value) {
++        u8* page = local_page_ptrs[addr >> FASTINTERP_PAGE_BITS];
++        if (__builtin_expect(page != nullptr, 1)) {
++            std::memcpy(&page[addr & FASTINTERP_PAGE_MASK], &value, 4);
++            return;
++        }
++        memory_.Write32(addr, value);
++    };
++
++    // Entry guard: poisoned blocks (inst_count = 0 from InvalidateRange/Clear)
++    // must not execute their stale instructions.
++    if (inst >= end)
++        goto done;
++    ENTER_TICKS();
++    goto* dispatch_table[static_cast<size_t>(inst->opcode)];
++
++    // ========================================================================
++    // Instruction Handlers
++    // ========================================================================
++    // Each handlers/*.inc is #included here and becomes part of ExecuteBlock().
++    // The handler environment: `inst`, `executed`, GET_PC()/SET_PC(), the MEM_*
++    // macros and MemRead*/MemWrite* lambdas, GetOp2/GetOp2Fast, and the `chain`/
++    // `done` exit labels. Every handler adds its ticks to `executed` and leaves
++    // via a DISPATCH macro or `goto chain`/`goto done`; no handler may read
++    // regs[15] as a source (see PC-source elimination, fastinterp_decode.cpp).
++
++    // clang-format off: arm_alu.inc defines ALU_DISPATCH for arm_alu_s.inc,
++    // so these are not sortable
++#include "handlers/special.inc"
++#include "handlers/arm_alu.inc"
++#include "handlers/arm_alu_s.inc"
++#include "handlers/arm_multiply.inc"
++#include "handlers/arm_loadstore.inc"
++#include "handlers/arm_branch.inc"
++#include "handlers/arm_misc.inc"
++#include "handlers/arm_vfp.inc"
++#include "handlers/thumb16.inc"
++#include "handlers/thumb32.inc"
++#include "handlers/fused.inc"
++    // clang-format on
++
++#if FASTINTERP_PLANNED
++#define VFP_S_READ(idx) (std::bit_cast<float>(state_.vfp_regs[(idx)]))
++#define VFP_S_WRITE(idx, val) \
++    (state_.vfp_regs[(idx)] = std::bit_cast<u32>(static_cast<float>(val)))
++#define VFP_S_READ_U32(idx) (state_.vfp_regs[(idx)])
++#define VFP_S_WRITE_U32(idx, val) (state_.vfp_regs[(idx)] = (val))
++
++handle_PairMov:
++    state_.regs[inst->rd] = GetOp2Fast();
++    ++inst;
++    state_.regs[inst->rd] = GetOp2Fast();
++    DISPATCH();
++
++handle_PairAdd: {
++    u32 op2 = GetOp2Fast();
++    state_.regs[inst->rd] = state_.regs[inst->dp.rn] + op2;
++    ++inst;
++    op2 = GetOp2Fast();
++    state_.regs[inst->rd] = state_.regs[inst->dp.rn] + op2;
++    DISPATCH();
++}
++
++handle_PairLdrImm:
++    MEM_READ32(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
++    ++inst;
++    MEM_READ32(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
++    DISPATCH();
++
++handle_PairStrImm:
++    MEM_WRITE32(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
++    ++inst;
++    MEM_WRITE32(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
++    DISPATCH();
++
++handle_PairVldrS:
++    VFP_S_WRITE_U32(inst->vfp.sd, MemRead32(state_.regs[inst->vfp.rn] + inst->vfp.offset));
++    ++inst;
++    VFP_S_WRITE_U32(inst->vfp.sd, MemRead32(state_.regs[inst->vfp.rn] + inst->vfp.offset));
++    DISPATCH();
++
++handle_PairVstrS:
++    MemWrite32(state_.regs[inst->vfp.rn] + inst->vfp.offset, VFP_S_READ_U32(inst->vfp.sd));
++    ++inst;
++    MemWrite32(state_.regs[inst->vfp.rn] + inst->vfp.offset, VFP_S_READ_U32(inst->vfp.sd));
++    DISPATCH();
++
++handle_PairVmlaS:
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sd) + VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
++    ++inst;
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sd) + VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
++    DISPATCH();
++
++handle_PairVmulS:
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
++    ++inst;
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
++    DISPATCH();
++
++handle_PairVaddS:
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) + VFP_S_READ(inst->vfp.sm));
++    ++inst;
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) + VFP_S_READ(inst->vfp.sm));
++    DISPATCH();
++
++handle_PairVsubS:
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) - VFP_S_READ(inst->vfp.sm));
++    ++inst;
++    VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) - VFP_S_READ(inst->vfp.sm));
++    DISPATCH();
++
++#undef VFP_S_READ
++#undef VFP_S_WRITE
++#undef VFP_S_READ_U32
++#undef VFP_S_WRITE_U32
++
++handle_CondGate:
++    if (!CheckCondition(inst->cond)) {
++        DISPATCH();
++    }
++    goto* dispatch_table[static_cast<size_t>(inst->opcode) -
++                        static_cast<size_t>(Opcode::OpcodeCount)];
++#endif
++
++chain:
++    EXIT_TICKS();
++    SYNC_PC();
++
++    // Try to chain to the next block instead of returning to Run()
++    if (chain_count < MAX_CHAINS) {
++        u32 next_pc = local_pc;
++
++        // Self-loop fast path: branch back to the same block (tight loops)
++        if (next_pc == block->start_pc) {
++            chain_count++;
++            block->exec_count++;
++            inst = block->instructions.data();
++            end = inst + block->inst_count;
++            if (inst < end) {
++                ENTER_TICKS();
++                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
++            }
++        }
++
++        // Fast path: use cached chain target if it matches
++        BasicBlock* next = block->chain_target;
++        if (next && next->start_pc == next_pc && next->IsThumb() == state_.thumb_mode) {
++            chain_count++;
++            block->exec_count++;
++            block = next;
++            inst = block->instructions.data();
++            end = inst + block->inst_count;
++            if (inst < end) {
++                ENTER_TICKS();
++                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
++            }
++        }
++
++        // Slow path: look up next block
++        // Only cache if we don't already have a chain_target (don't thrash on alternating branches)
++        next = cache_.Lookup(next_pc);
++        if (next && next->IsThumb() == state_.thumb_mode) {
++            if (!block->chain_target) {
++                block->chain_target = next; // Cache for next time
++            }
++            chain_count++;
++            block->exec_count++;
++            block = next;
++            inst = block->instructions.data();
++            end = inst + block->inst_count;
++            if (inst < end) {
++                ENTER_TICKS();
++                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
++            }
++        }
++    }
++
++done:
++    SYNC_PC();
++    block->exec_count++;
++    // Track and reoptimize hot block when threshold is first reached. The chain
++    // paths increment exec_count without this check, so a self-chaining block
++    // strides past the exact threshold - compare with >= (IsHot() prevents
++    // repeat triggers).
++    if (block->exec_count >= HOT_BLOCK_THRESHOLD && !block->IsHot()) {
++        block->SetHot();
++        fusion_stats_.hot_blocks_detected++;
++        if (!disable_reoptimization_) {
++            ReoptimizeHotBlock(block);
++        }
++    }
++
++#undef GET_PC
++#undef SET_PC
++#undef SYNC_PC
++#undef DISPATCH
++#undef CHECK_COND
++#undef ADVANCE_AND_DISPATCH
++#undef ADVANCE_PC
++#undef ADD_TICKS
++#undef ADD_LOOP_TICKS
++#undef ENTER_TICKS
++#undef EXIT_TICKS
++#undef INVALID_EXIT
++#undef END_BLOCK_PC
++#undef MEM_READ8
++#undef MEM_READ16
++#undef MEM_READ32
++#undef MEM_WRITE8
++#undef MEM_WRITE16
++#undef MEM_WRITE32
++
++    return executed;
++}
++
+diff --git a/src/core/arm/fastinterp/fastinterp_handlers.inc b/src/core/arm/fastinterp/fastinterp_handlers.inc
+new file mode 100644
+index 0000000..5973254
+--- /dev/null
++++ b/src/core/arm/fastinterp/fastinterp_handlers.inc
+@@ -0,0 +1,360 @@
++// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++        HANDLER(Invalid),
++        HANDLER(Nop),
++        HANDLER(EndBlock),
++
++        // Data Processing - ALU (no flags)
++        HANDLER(And),
++        HANDLER(Eor),
++        HANDLER(Sub),
++        HANDLER(Rsb),
++        HANDLER(Add),
++        HANDLER(Adc),
++        HANDLER(Sbc),
++        HANDLER(Rsc),
++        HANDLER(Tst),
++        HANDLER(Teq),
++        HANDLER(Cmp),
++        HANDLER(Cmn),
++        HANDLER(Orr),
++        HANDLER(Mov),
++        HANDLER(Bic),
++        HANDLER(Mvn),
++
++        // Data Processing - ALU (with flags)
++        HANDLER(AndS),
++        HANDLER(EorS),
++        HANDLER(SubS),
++        HANDLER(RsbS),
++        HANDLER(AddS),
++        HANDLER(AdcS),
++        HANDLER(SbcS),
++        HANDLER(RscS),
++        HANDLER(OrrS),
++        HANDLER(MovS),
++        HANDLER(BicS),
++        HANDLER(MvnS),
++
++        // Multiply
++        HANDLER(Mul),
++        HANDLER(MulS),
++        HANDLER(Mla),
++        HANDLER(MlaS),
++        HANDLER(Umull),
++        HANDLER(UmullS),
++        HANDLER(Umlal),
++        HANDLER(UmlalS),
++        HANDLER(Smull),
++        HANDLER(SmullS),
++        HANDLER(Smlal),
++        HANDLER(SmlalS),
++
++        // Load/Store
++        HANDLER(Ldr),
++        HANDLER(LdrB),
++        HANDLER(LdrH),
++        HANDLER(LdrSB),
++        HANDLER(LdrSH),
++        HANDLER(Str),
++        HANDLER(StrB),
++        HANDLER(StrH),
++
++        // Load/Store Multiple
++        HANDLER(Ldm),
++        HANDLER(Stm),
++
++        // Branch
++        HANDLER(B),
++        HANDLER(Bl),
++        HANDLER(Bx),
++        HANDLER(Blx),
++
++        // Miscellaneous
++        HANDLER(Clz),
++        HANDLER(Swi),
++        HANDLER(Mrs),
++        HANDLER(Msr),
++
++        // Extension
++        HANDLER(Sxtb),
++        HANDLER(Sxth),
++        HANDLER(Uxtb),
++        HANDLER(Uxth),
++
++        // Byte reversal
++        HANDLER(Rev),
++        HANDLER(Rev16),
++        HANDLER(Revsh),
++
++        // Saturating arithmetic
++        HANDLER(Qadd),
++        HANDLER(Qsub),
++        HANDLER(Qdadd),
++        HANDLER(Qdsub),
++        HANDLER(Ssat),
++        HANDLER(Usat),
++
++        // Parallel add/sub
++        HANDLER(Sadd16),
++        HANDLER(Ssub16),
++        HANDLER(Sadd8),
++        HANDLER(Ssub8),
++        HANDLER(Uadd16),
++        HANDLER(Usub16),
++        HANDLER(Uadd8),
++        HANDLER(Usub8),
++
++        // Unsigned saturating parallel
++        HANDLER(Uqadd16),
++        HANDLER(Uqsub16),
++        HANDLER(Uqadd8),
++        HANDLER(Uqsub8),
++
++        // Signed saturating parallel
++        HANDLER(Qadd16),
++        HANDLER(Qsub16),
++        HANDLER(Qadd8),
++        HANDLER(Qsub8),
++
++        // Signed halving parallel
++        HANDLER(Shadd16),
++        HANDLER(Shsub16),
++        HANDLER(Shadd8),
++        HANDLER(Shsub8),
++
++        // Unsigned halving parallel
++        HANDLER(Uhadd16),
++        HANDLER(Uhsub16),
++        HANDLER(Uhadd8),
++        HANDLER(Uhsub8),
++
++        // Extend with Add
++        HANDLER(Sxtab),
++        HANDLER(Sxtab16),
++        HANDLER(Sxtah),
++        HANDLER(Uxtab),
++        HANDLER(Uxtab16),
++        HANDLER(Uxtah),
++
++        // Bit field
++        HANDLER(Bfc),
++        HANDLER(Bfi),
++        HANDLER(Sbfx),
++        HANDLER(Ubfx),
++
++        // Bit reversal
++        HANDLER(Rbit),
++
++        // Move top halfword
++        HANDLER(Movt),
++
++        // SIMD/Packed
++        HANDLER(Pkhbt),
++        HANDLER(Pkhtb),
++        HANDLER(Sel),
++        HANDLER(Usad8),
++        HANDLER(Usada8),
++
++        // VFP Register Transfer
++        HANDLER(VmovArmToS),
++        HANDLER(VmovSToArm),
++        HANDLER(VmovArmToD),
++        HANDLER(VmovDToArm),
++        HANDLER(Vmrs),
++        HANDLER(Vmsr),
++
++        // VFP Data Processing (single precision)
++        HANDLER(VaddS),
++        HANDLER(VsubS),
++        HANDLER(VmulS),
++        HANDLER(VdivS),
++        HANDLER(VmlaS),
++        HANDLER(VmlsS),
++        HANDLER(VnmlaS),
++        HANDLER(VnmlsS),
++        HANDLER(VnmulS),
++        HANDLER(VabsS),
++        HANDLER(VnegS),
++        HANDLER(VsqrtS),
++        HANDLER(VmovS),
++        HANDLER(VmovImmS),
++
++        // VFP Data Processing (double precision)
++        HANDLER(VaddD),
++        HANDLER(VsubD),
++        HANDLER(VmulD),
++        HANDLER(VdivD),
++        HANDLER(VmlaD),
++        HANDLER(VmlsD),
++        HANDLER(VnmlaD),
++        HANDLER(VnmlsD),
++        HANDLER(VnmulD),
++        HANDLER(VabsD),
++        HANDLER(VnegD),
++        HANDLER(VsqrtD),
++        HANDLER(VmovD),
++        HANDLER(VmovImmD),
++
++        // VFP Comparison
++        HANDLER(VcmpS),
++        HANDLER(VcmpD),
++        HANDLER(VcmpzS),
++        HANDLER(VcmpzD),
++
++        // VFP Conversion
++        HANDLER(VcvtSToInt),
++        HANDLER(VcvtIntToS),
++        HANDLER(VcvtDToS),
++        HANDLER(VcvtSToD),
++        HANDLER(VcvtDToInt),
++        HANDLER(VcvtIntToD),
++
++        // VFP Load/Store
++        HANDLER(VldrS),
++        HANDLER(VstrS),
++        HANDLER(VldrD),
++        HANDLER(VstrD),
++
++        // VFP Load/Store Multiple
++        HANDLER(VldmS),
++        HANDLER(VstmS),
++        HANDLER(VldmD),
++        HANDLER(VstmD),
++
++        // Native Thumb16 handlers
++        HANDLER(ThumbLslImm),
++        HANDLER(ThumbLsrImm),
++        HANDLER(ThumbAsrImm),
++        HANDLER(ThumbAddReg3),
++        HANDLER(ThumbSubReg3),
++        HANDLER(ThumbAddImm3),
++        HANDLER(ThumbSubImm3),
++        HANDLER(ThumbMovImm8),
++        HANDLER(ThumbCmpImm8),
++        HANDLER(ThumbAddImm8),
++        HANDLER(ThumbSubImm8),
++        HANDLER(ThumbAnd),
++        HANDLER(ThumbEor),
++        HANDLER(ThumbLslReg),
++        HANDLER(ThumbLsrReg),
++        HANDLER(ThumbAsrReg),
++        HANDLER(ThumbAdc),
++        HANDLER(ThumbSbc),
++        HANDLER(ThumbRor),
++        HANDLER(ThumbTst),
++        HANDLER(ThumbNeg),
++        HANDLER(ThumbCmpReg),
++        HANDLER(ThumbCmn),
++        HANDLER(ThumbOrr),
++        HANDLER(ThumbMul),
++        HANDLER(ThumbBic),
++        HANDLER(ThumbMvn),
++        HANDLER(ThumbAddHi),
++        HANDLER(ThumbCmpHi),
++        HANDLER(ThumbMovHi),
++        HANDLER(ThumbBx),
++        HANDLER(ThumbBlxReg),
++        HANDLER(ThumbLdrReg),
++        HANDLER(ThumbStrReg),
++        HANDLER(ThumbLdrImm5),
++        HANDLER(ThumbStrImm5),
++        HANDLER(ThumbLdrbReg),
++        HANDLER(ThumbStrbReg),
++        HANDLER(ThumbLdrbImm5),
++        HANDLER(ThumbStrbImm5),
++        HANDLER(ThumbLdrhReg),
++        HANDLER(ThumbStrhReg),
++        HANDLER(ThumbLdrhImm5),
++        HANDLER(ThumbStrhImm5),
++        HANDLER(ThumbLdrsb),
++        HANDLER(ThumbLdrsh),
++        HANDLER(ThumbLdrSp),
++        HANDLER(ThumbStrSp),
++        HANDLER(ThumbLdrPc),
++        HANDLER(ThumbAddPcImm),
++        HANDLER(ThumbAddSpImm),
++        HANDLER(ThumbAddSpImm7),
++        HANDLER(ThumbSubSpImm7),
++        HANDLER(ThumbPush),
++        HANDLER(ThumbPop),
++        HANDLER(ThumbLdmia),
++        HANDLER(ThumbStmia),
++        HANDLER(ThumbBCond),
++        HANDLER(ThumbB),
++        HANDLER(ThumbSwi),
++        HANDLER(ThumbSxth),
++        HANDLER(ThumbSxtb),
++        HANDLER(ThumbUxth),
++        HANDLER(ThumbUxtb),
++        HANDLER(ThumbRev),
++        HANDLER(ThumbRev16),
++        HANDLER(ThumbRevsh),
++
++        // Thumb32 handlers
++        HANDLER(ThumbBl),
++        HANDLER(ThumbBlxImm),
++
++        // Fused instruction handlers
++        HANDLER(FusedSubsBcc),
++        HANDLER(FusedSubsRegBcc),
++        HANDLER(FusedCmpBcc),
++        HANDLER(FusedCmpRegBcc),
++        HANDLER(FusedTstBcc),
++        HANDLER(FusedTstRegBcc),
++        HANDLER(FusedTeqBcc),
++        HANDLER(FusedTeqRegBcc),
++        HANDLER(ThumbFusedSubsBcc),
++        HANDLER(ThumbFusedCmpBcc),
++        HANDLER(ThumbFusedCmpRegBcc),
++        HANDLER(ThumbFusedTstBcc),
++        HANDLER(FusedAddCmpBcc),
++        // Unrolled loop handlers (hot block optimization)
++        HANDLER(ThumbUnrolledSubsLoop),
++        HANDLER(ArmUnrolledSubsLoop),
++        HANDLER(ThumbUnrolledCmpLoop),
++        // Coprocessor (CP15)
++        HANDLER(Mrc),
++        HANDLER(Mcr),
++        // Exclusive load/store
++        HANDLER(Ldrex),
++        HANDLER(Strex),
++        HANDLER(Ldrexb),
++        HANDLER(Strexb),
++        HANDLER(Ldrexh),
++        HANDLER(Strexh),
++        HANDLER(Ldrexd),
++        HANDLER(Strexd),
++        HANDLER(Clrex),
++        // Doubleword load/store
++        HANDLER(Ldrd),
++        HANDLER(Strd),
++        // Halfword multiplies
++        HANDLER(Smulxy),
++        HANDLER(Smlaxy),
++        HANDLER(Smulwy),
++        HANDLER(Smlawy),
++        HANDLER(Smlalxy),
++        // Decode-time specialized opcodes
++        HANDLER(LdrImm),
++        HANDLER(StrImm),
++        HANDLER(LdrBImm),
++        HANDLER(StrBImm),
++        HANDLER(LdrHImm),
++        HANDLER(StrHImm),
++        HANDLER(BlxImm),
++        // PC-source elimination
++        HANDLER(LdrLit),
++        HANDLER(PcSetup),
++        PAIR(Mov),
++        PAIR(Add),
++        PAIR(LdrImm),
++        PAIR(StrImm),
++        PAIR(VldrS),
++        PAIR(VstrS),
++        PAIR(VmlaS),
++        PAIR(VmulS),
++        PAIR(VaddS),
++        PAIR(VsubS),
+diff --git a/src/core/arm/fastinterp/fastinterp_types.h b/src/core/arm/fastinterp/fastinterp_types.h
+index 18a6de5..3bb0120 100644
+--- a/src/core/arm/fastinterp/fastinterp_types.h
++++ b/src/core/arm/fastinterp/fastinterp_types.h
+@@ -452,6 +452,17 @@ enum class Opcode : u16 {
+     // inst_size and ticks are 0 (the following real instruction carries both).
+     PcSetup,
+ 
++    PairMov,
++    PairAdd,
++    PairLdrImm,
++    PairStrImm,
++    PairVldrS,
++    PairVstrS,
++    PairVmlaS,
++    PairVmulS,
++    PairVaddS,
++    PairVsubS,
++
+     OpcodeCount
+ };
+ 
+@@ -573,10 +584,46 @@ struct DecodedInst {
+ 
+     // Tick cost for this instruction (matches Dynarmic's variable tick model)
+     u8 ticks;
++
++    u16 ticks_from;
+ };
+ 
+ static_assert(sizeof(DecodedInst) == 20, "DecodedInst should be 20 bytes");
+ 
++constexpr Opcode PairOpcode(Opcode op) {
++    switch (op) {
++    case Opcode::Mov:
++        return Opcode::PairMov;
++    case Opcode::Add:
++        return Opcode::PairAdd;
++    case Opcode::LdrImm:
++        return Opcode::PairLdrImm;
++    case Opcode::StrImm:
++        return Opcode::PairStrImm;
++    case Opcode::VldrS:
++        return Opcode::PairVldrS;
++    case Opcode::VstrS:
++        return Opcode::PairVstrS;
++    case Opcode::VmlaS:
++        return Opcode::PairVmlaS;
++    case Opcode::VmulS:
++        return Opcode::PairVmulS;
++    case Opcode::VaddS:
++        return Opcode::PairVaddS;
++    case Opcode::VsubS:
++        return Opcode::PairVsubS;
++    default:
++        return op;
++    }
++}
++
++inline void MarkConditional(DecodedInst& inst) {
++    if (inst.cond != 0xE && inst.opcode != Opcode::Invalid) {
++        inst.opcode = static_cast<Opcode>(static_cast<u16>(inst.opcode) +
++                                          static_cast<u16>(Opcode::OpcodeCount));
++    }
++}
++
+ // ============================================================================
+ // Basic Block Structure
+ // ============================================================================
+diff --git a/src/core/arm/fastinterp/handlers/arm_alu.inc b/src/core/arm/fastinterp/handlers/arm_alu.inc
+index 40078b7..bc1e156 100644
+--- a/src/core/arm/fastinterp/handlers/arm_alu.inc
++++ b/src/core/arm/fastinterp/handlers/arm_alu.inc
+@@ -12,7 +12,7 @@
+         u32 new_pc = state_.regs[15]; \
+         state_.thumb_mode = new_pc & 1; \
+         SET_PC(new_pc & ~1u); \
+-        executed += inst->ticks; \
++        ADD_TICKS(); \
+         goto chain; \
+     } \
+     ADVANCE_AND_DISPATCH(); \
+diff --git a/src/core/arm/fastinterp/handlers/arm_branch.inc b/src/core/arm/fastinterp/handlers/arm_branch.inc
+index 0916f3c..4c58fdc 100644
+--- a/src/core/arm/fastinterp/handlers/arm_branch.inc
++++ b/src/core/arm/fastinterp/handlers/arm_branch.inc
+@@ -7,7 +7,7 @@
+ handle_B: {
+     CHECK_COND();
+     SET_PC(inst->branch.target); // Absolute target precomputed at decode
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -15,7 +15,7 @@ handle_Bl: {
+     CHECK_COND();
+     state_.regs[14] = inst->branch.lr; // Precomputed at decode
+     SET_PC(inst->branch.target);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -24,7 +24,7 @@ handle_Bx: {
+     u32 target = state_.regs[inst->branch.rm];
+     state_.thumb_mode = (target & 1) != 0;
+     SET_PC(target & ~1u);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -36,7 +36,7 @@ handle_Blx: {
+     u32 target = state_.regs[inst->branch.rm];
+     state_.thumb_mode = (target & 1) != 0;
+     SET_PC(target & ~1u);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -46,6 +46,6 @@ handle_BlxImm: {
+     state_.regs[14] = inst->branch.lr;
+     state_.thumb_mode = inst->branch.rm != 0;
+     SET_PC(inst->branch.target);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+diff --git a/src/core/arm/fastinterp/handlers/arm_loadstore.inc b/src/core/arm/fastinterp/handlers/arm_loadstore.inc
+index 9d4156d..0d2a052 100644
+--- a/src/core/arm/fastinterp/handlers/arm_loadstore.inc
++++ b/src/core/arm/fastinterp/handlers/arm_loadstore.inc
+@@ -38,7 +38,7 @@ handle_Ldr: {
+     }
+ 
+     state_.regs[inst->rd] = MemRead32(effective_addr);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     // If destination is PC, it's a branch
+     if (inst->rd == 15) {
+@@ -48,7 +48,7 @@ handle_Ldr: {
+         goto chain;
+     }
+ 
+-    SET_PC(GET_PC() + inst->inst_size);
++    ADVANCE_PC(inst->inst_size);
+     DISPATCH();
+ }
+ 
+@@ -314,13 +314,13 @@ handle_LdrLit: {
+     u32 value;
+     MEM_READ32(static_cast<u32>(inst->ls.offset), value);
+     state_.regs[inst->rd] = value;
+-    executed += inst->ticks;
++    ADD_TICKS();
+     if (inst->rd == 15) {
+         state_.thumb_mode = value & 1;
+         SET_PC(value & ~1u);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->inst_size);
++    ADVANCE_PC(inst->inst_size);
+     DISPATCH();
+ }
+ 
+@@ -356,7 +356,7 @@ handle_Ldrd: {
+     }
+     state_.regs[inst->rd] = MemRead32(effective_addr);
+     state_.regs[inst->ls.rt2] = MemRead32(effective_addr + 4);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     // If Rt2 == PC it's a branch (decode rejects this; kept for safety)
+     if (inst->ls.rt2 == 15) {
+         u32 new_pc = state_.regs[15];
+@@ -364,7 +364,7 @@ handle_Ldrd: {
+         SET_PC(new_pc & ~1u);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->inst_size);
++    ADVANCE_PC(inst->inst_size);
+     DISPATCH();
+ }
+ 
+@@ -440,7 +440,7 @@ handle_Ldm: {
+         state_.regs[inst->lsm.rn] = addr + inst->lsm.wb_delta;
+     }
+ 
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     // If PC was loaded, it's a branch - don't advance PC, end block
+     if (reg_list & (1 << 15)) {
+@@ -451,7 +451,7 @@ handle_Ldm: {
+         goto chain;
+     }
+ 
+-    SET_PC(GET_PC() + inst->inst_size);
++    ADVANCE_PC(inst->inst_size);
+     DISPATCH();
+ }
+ 
+diff --git a/src/core/arm/fastinterp/handlers/arm_misc.inc b/src/core/arm/fastinterp/handlers/arm_misc.inc
+index 0b2d082..b5d96c2 100644
+--- a/src/core/arm/fastinterp/handlers/arm_misc.inc
++++ b/src/core/arm/fastinterp/handlers/arm_misc.inc
+@@ -25,7 +25,8 @@ handle_Swi: {
+         u32 svc_num = inst->imm32 & 0xFF;
+         // Flush accumulated ticks to timer before kernel call so the
+         // kernel sees correct time state for scheduling decisions.
+-        executed += inst->ticks;
++        ADD_TICKS();
++        EXIT_TICKS();
+         timer->AddTicks(executed);
+         executed = 0;
+ 
+diff --git a/src/core/arm/fastinterp/handlers/fused.inc b/src/core/arm/fastinterp/handlers/fused.inc
+index de0965a..f6759c5 100644
+--- a/src/core/arm/fastinterp/handlers/fused.inc
++++ b/src/core/arm/fastinterp/handlers/fused.inc
+@@ -13,7 +13,7 @@ handle_FusedSubsBcc: {
+     u32 op2 = inst->fused.imm;
+     u32 result = op1 - op2;
+     state_.regs[inst->rd] = result;
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     // Fast path for NE (most common loop condition) - avoid flag computation
+     if (inst->fused.branch_cond == 1) {
+@@ -26,7 +26,7 @@ handle_FusedSubsBcc: {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -42,7 +42,7 @@ handle_FusedSubsBcc: {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -52,7 +52,7 @@ handle_FusedSubsRegBcc: {
+     u32 op2 = state_.regs[inst->fused.rm];
+     u32 result = op1 - op2;
+     state_.regs[inst->rd] = result;
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (inst->fused.branch_cond == 1) {
+         state_.lazy_flags.op = FlagOp::Sub;
+@@ -63,7 +63,7 @@ handle_FusedSubsRegBcc: {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -79,7 +79,7 @@ handle_FusedSubsRegBcc: {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -107,13 +107,13 @@ handle_FusedCmpBcc: {
+     const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
+ #endif
+ 
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (take_branch) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -141,13 +141,13 @@ handle_FusedCmpRegBcc: {
+     const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
+ #endif
+ 
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (take_branch) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -157,7 +157,7 @@ handle_ThumbFusedSubsBcc: {
+     u32 op2 = inst->fused.imm;
+     u32 result = op1 - op2;
+     state_.regs[inst->rd] = result;
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (inst->fused.branch_cond == 1) {
+         state_.lazy_flags.op = FlagOp::Sub;
+@@ -168,7 +168,7 @@ handle_ThumbFusedSubsBcc: {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -184,7 +184,7 @@ handle_ThumbFusedSubsBcc: {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -212,13 +212,13 @@ handle_ThumbFusedCmpBcc: {
+     const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
+ #endif
+ 
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (take_branch) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -232,7 +232,7 @@ handle_ThumbFusedCmpRegBcc: {
+     u32 take_branch, nzcv;
+     ARM64_CMP_COND(op1, op2, inst->fused.branch_cond, take_branch, nzcv);
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ #else
+     u32 result = op1 - op2;
+ 
+@@ -242,12 +242,12 @@ handle_ThumbFusedCmpRegBcc: {
+         state_.lazy_flags.result = result;
+         state_.lazy_flags.operand1 = op1;
+         state_.lazy_flags.operand2 = op2;
+-        executed += inst->ticks;
++        ADD_TICKS();
+         if (result != 0) {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -258,7 +258,7 @@ handle_ThumbFusedCmpRegBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
+ #endif
+@@ -267,7 +267,7 @@ handle_ThumbFusedCmpRegBcc: {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -287,13 +287,13 @@ handle_FusedTstBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (old_nzcv & (1u << 28));
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (CondPassed(inst->fused.branch_cond, nzcv)) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -309,13 +309,13 @@ handle_FusedTstRegBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (old_nzcv & 0x30000000u);
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (CondPassed(inst->fused.branch_cond, nzcv)) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -333,13 +333,13 @@ handle_FusedTeqBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (old_nzcv & (1u << 28));
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (CondPassed(inst->fused.branch_cond, nzcv)) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -355,13 +355,13 @@ handle_FusedTeqRegBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (old_nzcv & 0x30000000u);
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (CondPassed(inst->fused.branch_cond, nzcv)) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -377,7 +377,7 @@ handle_ThumbFusedTstBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (old_nzcv & 0x30000000u);
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     // Fast path for EQ (common for bit testing)
+     if (inst->fused.branch_cond == 0) {
+@@ -385,7 +385,7 @@ handle_ThumbFusedTstBcc: {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -394,7 +394,7 @@ handle_ThumbFusedTstBcc: {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -402,7 +402,7 @@ handle_ThumbFusedTstBcc: {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -425,12 +425,12 @@ handle_FusedAddCmpBcc: {
+         state_.lazy_flags.result = cmp_result;
+         state_.lazy_flags.operand1 = op1;
+         state_.lazy_flags.operand2 = op2;
+-        executed += inst->ticks;
++        ADD_TICKS();
+         if (n != v) {
+             SET_PC(inst->fused.branch_target);
+             goto chain;
+         }
+-        SET_PC(GET_PC() + inst->fused.combined_size);
++        ADVANCE_PC(inst->fused.combined_size);
+         DISPATCH();
+     }
+ 
+@@ -441,13 +441,13 @@ handle_FusedAddCmpBcc: {
+     const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
+ 
+     state_.lazy_flags.SetPacked(nzcv);
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (CondPassed(inst->fused.branch_cond, nzcv)) {
+         SET_PC(inst->fused.branch_target);
+         goto chain;
+     }
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -487,7 +487,7 @@ handle_ThumbUnrolledSubsLoop: {
+     }
+ 
+     state_.regs[rd] = value;
+-    executed += iterations * inst->ticks;  // inst->ticks = per-iteration tick cost
++    ADD_LOOP_TICKS(iterations);  // inst->ticks = per-iteration tick cost
+ 
+     state_.lazy_flags.op = FlagOp::Sub;
+     state_.lazy_flags.result = value;
+@@ -500,7 +500,7 @@ handle_ThumbUnrolledSubsLoop: {
+     }
+ 
+     // Loop finished - advance past the fused instruction
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -542,7 +542,7 @@ handle_ArmUnrolledSubsLoop: {
+         iterations = 1;
+     }
+ 
+-    executed += iterations * inst->ticks;
++    ADD_LOOP_TICKS(iterations);
+ 
+     state_.lazy_flags.op = FlagOp::Sub;
+     state_.lazy_flags.result = value;
+@@ -554,7 +554,7 @@ handle_ArmUnrolledSubsLoop: {
+         goto chain;
+     }
+ 
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+ 
+@@ -573,13 +573,13 @@ handle_ThumbUnrolledCmpLoop: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = op2;
+ 
+-    executed += inst->ticks;
++    ADD_TICKS();
+ 
+     if (result != 0) {
+         // Still not equal: re-enter this block via chain, skipping Run()
+         goto chain;
+     }
+ 
+-    SET_PC(GET_PC() + inst->fused.combined_size);
++    ADVANCE_PC(inst->fused.combined_size);
+     DISPATCH();
+ }
+diff --git a/src/core/arm/fastinterp/handlers/special.inc b/src/core/arm/fastinterp/handlers/special.inc
+index fab4939..febeb4e 100644
+--- a/src/core/arm/fastinterp/handlers/special.inc
++++ b/src/core/arm/fastinterp/handlers/special.inc
+@@ -6,6 +6,7 @@
+ 
+ handle_Invalid:
+     // Invalid instruction - stop execution
++    INVALID_EXIT();
+     goto done;
+ 
+ handle_Nop:
+@@ -14,6 +15,7 @@ handle_Nop:
+ handle_EndBlock:
+     // Synthetic block terminator (zero ticks): chain straight to the next block
+     // instead of returning to Run().
++    END_BLOCK_PC();
+     goto chain;
+ 
+ handle_PcSetup:
+diff --git a/src/core/arm/fastinterp/handlers/thumb16.inc b/src/core/arm/fastinterp/handlers/thumb16.inc
+index 1b577ea..97629ee 100644
+--- a/src/core/arm/fastinterp/handlers/thumb16.inc
++++ b/src/core/arm/fastinterp/handlers/thumb16.inc
+@@ -26,8 +26,8 @@ handle_ThumbLslImm: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = val;
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -44,8 +44,8 @@ handle_ThumbLsrImm: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = val;
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -62,8 +62,8 @@ handle_ThumbAsrImm: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = static_cast<u32>(val);
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -86,8 +86,8 @@ handle_ThumbAddReg3: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = op2;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -110,8 +110,8 @@ handle_ThumbSubReg3: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = op2;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -133,8 +133,8 @@ handle_ThumbAddImm3: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = imm3;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -156,8 +156,8 @@ handle_ThumbSubImm3: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = imm3;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -175,8 +175,8 @@ handle_ThumbMovImm8: {
+     state_.lazy_flags.result = imm8;
+     state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -195,8 +195,8 @@ handle_ThumbCmpImm8: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = imm8;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -217,8 +217,8 @@ handle_ThumbAddImm8: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = imm8;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -239,8 +239,8 @@ handle_ThumbSubImm8: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = imm8;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -262,8 +262,8 @@ handle_ThumbAnd: {
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -285,8 +285,8 @@ handle_ThumbEor: {
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -312,8 +312,8 @@ handle_ThumbLslReg: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = val;
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -339,8 +339,8 @@ handle_ThumbLsrReg: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = val;
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -363,8 +363,8 @@ handle_ThumbAsrReg: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = static_cast<u32>(val);
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -388,8 +388,8 @@ handle_ThumbAdc: {
+     state_.lazy_flags.operand2 = op2;
+     state_.lazy_flags.shifter_carry = carry_in;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -413,8 +413,8 @@ handle_ThumbSbc: {
+     state_.lazy_flags.operand2 = op2;
+     state_.lazy_flags.shifter_carry = carry_in;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -437,8 +437,8 @@ handle_ThumbRor: {
+     state_.lazy_flags.op = FlagOp::Mov;
+     state_.lazy_flags.result = val;
+     state_.lazy_flags.shifter_carry = carry;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -458,8 +458,8 @@ handle_ThumbTst: {
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -480,8 +480,8 @@ handle_ThumbNeg: {
+     state_.lazy_flags.operand1 = op2;
+     state_.lazy_flags.operand2 = 0;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -501,8 +501,8 @@ handle_ThumbCmpReg: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = op2;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -522,8 +522,8 @@ handle_ThumbCmn: {
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = op2;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -545,8 +545,8 @@ handle_ThumbOrr: {
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
+ #endif
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -558,8 +558,8 @@ handle_ThumbMul: {
+     state_.lazy_flags.Materialize();
+     state_.lazy_flags.op = FlagOp::Mul;
+     state_.lazy_flags.result = result;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -572,8 +572,8 @@ handle_ThumbBic: {
+     state_.lazy_flags.op = FlagOp::Bic;
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.shifter_carry = old_c;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -586,8 +586,8 @@ handle_ThumbMvn: {
+     state_.lazy_flags.op = FlagOp::Mvn;
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.shifter_carry = old_c;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -601,11 +601,11 @@ handle_ThumbAddHi: {
+         // Branch to the just-computed value (bit 0 ignored, no mode switch)
+         u32 new_pc = state_.regs[15];
+         SET_PC(new_pc & ~1u);
+-        executed += inst->ticks;
++        ADD_TICKS();
+         goto chain;
+     }
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -619,8 +619,8 @@ handle_ThumbCmpHi: {
+     state_.lazy_flags.result = result;
+     state_.lazy_flags.operand1 = op1;
+     state_.lazy_flags.operand2 = op2;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -633,11 +633,11 @@ handle_ThumbMovHi: {
+         // Branch to the just-written value (bit 0 ignored, no mode switch)
+         u32 new_pc = state_.regs[15];
+         SET_PC(new_pc & ~1u);
+-        executed += inst->ticks;
++        ADD_TICKS();
+         goto chain;
+     }
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -646,7 +646,7 @@ handle_ThumbBx: {
+     u32 addr = state_.regs[rm];
+     state_.thumb_mode = addr & 1;
+     SET_PC(addr & ~1u);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -656,7 +656,7 @@ handle_ThumbBlxReg: {
+     state_.regs[14] = (GET_PC() + 2) | 1;
+     state_.thumb_mode = addr & 1;
+     SET_PC(addr & ~1u);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -666,8 +666,8 @@ handle_ThumbLdrReg: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     state_.regs[rd] = MemRead32(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -677,8 +677,8 @@ handle_ThumbStrReg: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     MemWrite32(addr, state_.regs[rd]);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -688,8 +688,8 @@ handle_ThumbLdrImm5: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*4)
+     u32 addr = state_.regs[rn] + imm;
+     state_.regs[rd] = MemRead32(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -699,8 +699,8 @@ handle_ThumbStrImm5: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*4)
+     u32 addr = state_.regs[rn] + imm;
+     MemWrite32(addr, state_.regs[rd]);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -710,8 +710,8 @@ handle_ThumbLdrbReg: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     state_.regs[rd] = MemRead8(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -721,8 +721,8 @@ handle_ThumbStrbReg: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     MemWrite8(addr, static_cast<u8>(state_.regs[rd]));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -732,8 +732,8 @@ handle_ThumbLdrbImm5: {
+     const u32 imm = inst->dp.imm;  // Pre-decoded (byte offset, no scaling)
+     u32 addr = state_.regs[rn] + imm;
+     state_.regs[rd] = MemRead8(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -743,8 +743,8 @@ handle_ThumbStrbImm5: {
+     const u32 imm = inst->dp.imm;  // Pre-decoded (byte offset, no scaling)
+     u32 addr = state_.regs[rn] + imm;
+     MemWrite8(addr, static_cast<u8>(state_.regs[rd]));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -754,8 +754,8 @@ handle_ThumbLdrhReg: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     state_.regs[rd] = MemRead16(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -765,8 +765,8 @@ handle_ThumbStrhReg: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     MemWrite16(addr, static_cast<u16>(state_.regs[rd]));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -776,8 +776,8 @@ handle_ThumbLdrhImm5: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*2)
+     u32 addr = state_.regs[rn] + imm;
+     state_.regs[rd] = MemRead16(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -787,8 +787,8 @@ handle_ThumbStrhImm5: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*2)
+     u32 addr = state_.regs[rn] + imm;
+     MemWrite16(addr, static_cast<u16>(state_.regs[rd]));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -798,8 +798,8 @@ handle_ThumbLdrsb: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     state_.regs[rd] = static_cast<u32>(static_cast<s8>(MemRead8(addr)));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -809,8 +809,8 @@ handle_ThumbLdrsh: {
+     const u8 rm = inst->dp.rm;
+     u32 addr = state_.regs[rn] + state_.regs[rm];
+     state_.regs[rd] = static_cast<u32>(static_cast<s16>(MemRead16(addr)));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -819,8 +819,8 @@ handle_ThumbLdrSp: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
+     u32 addr = state_.regs[13] + imm;
+     state_.regs[rd] = MemRead32(addr);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -829,8 +829,8 @@ handle_ThumbStrSp: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
+     u32 addr = state_.regs[13] + imm;
+     MemWrite32(addr, state_.regs[rd]);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -838,8 +838,8 @@ handle_ThumbLdrPc: {
+     const u8 rd = inst->rd;
+     // dp.imm holds the absolute literal-pool address (precomputed at decode)
+     state_.regs[rd] = MemRead32(inst->dp.imm);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -847,8 +847,8 @@ handle_ThumbAddPcImm: {
+     const u8 rd = inst->rd;
+     // dp.imm holds the final ADR value (precomputed at decode)
+     state_.regs[rd] = inst->dp.imm;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -856,24 +856,24 @@ handle_ThumbAddSpImm: {
+     const u8 rd = inst->rd;
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
+     state_.regs[rd] = state_.regs[13] + imm;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+ handle_ThumbAddSpImm7: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm7*4)
+     state_.regs[13] = state_.regs[13] + imm;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+ handle_ThumbSubSpImm7: {
+     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm7*4)
+     state_.regs[13] = state_.regs[13] - imm;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -904,8 +904,8 @@ handle_ThumbPush: {
+             }
+         }
+     }
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -942,11 +942,11 @@ handle_ThumbPop: {
+         u32 new_pc = state_.regs[15];
+         state_.thumb_mode = new_pc & 1;
+         SET_PC(new_pc & ~1u);
+-        executed += inst->ticks;
++        ADD_TICKS();
+         goto chain;
+     }
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -983,8 +983,8 @@ handle_ThumbLdmia: {
+     if (!(reglist & (1 << rn))) {
+         state_.regs[rn] = base + inst->lsm.wb_delta;
+     }
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1017,25 +1017,25 @@ handle_ThumbStmia: {
+         }
+     }
+     state_.regs[rn] = base + inst->lsm.wb_delta;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+ handle_ThumbBCond: {
+     if (!CheckCondition(inst->cond)) {
+-        executed += inst->ticks;
+-        SET_PC(GET_PC() + 2);
++        ADD_TICKS();
++        ADVANCE_PC(2);
+         DISPATCH();
+     }
+     SET_PC(inst->branch.target); // Absolute target precomputed at decode
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+ handle_ThumbB: {
+     SET_PC(inst->branch.target); // Absolute target precomputed at decode
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -1045,7 +1045,8 @@ handle_ThumbSwi: {
+     SYNC_PC();
+     {
+         u32 svc_num = inst->imm32 & 0xFF;
+-        executed += inst->ticks;
++        ADD_TICKS();
++        EXIT_TICKS();
+         timer->AddTicks(executed);
+         executed = 0;
+ 
+@@ -1059,8 +1060,8 @@ handle_ThumbSxth: {
+     const u8 rd = inst->rd;
+     const u8 rm = inst->dp.rm;
+     state_.regs[rd] = static_cast<u32>(static_cast<s16>(state_.regs[rm] & 0xFFFF));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1068,8 +1069,8 @@ handle_ThumbSxtb: {
+     const u8 rd = inst->rd;
+     const u8 rm = inst->dp.rm;
+     state_.regs[rd] = static_cast<u32>(static_cast<s8>(state_.regs[rm] & 0xFF));
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1077,8 +1078,8 @@ handle_ThumbUxth: {
+     const u8 rd = inst->rd;
+     const u8 rm = inst->dp.rm;
+     state_.regs[rd] = state_.regs[rm] & 0xFFFF;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1086,8 +1087,8 @@ handle_ThumbUxtb: {
+     const u8 rd = inst->rd;
+     const u8 rm = inst->dp.rm;
+     state_.regs[rd] = state_.regs[rm] & 0xFF;
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1097,8 +1098,8 @@ handle_ThumbRev: {
+     u32 val = state_.regs[rm];
+     state_.regs[rd] = ((val & 0xFF) << 24) | ((val & 0xFF00) << 8) |
+                       ((val >> 8) & 0xFF00) | ((val >> 24) & 0xFF);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1107,8 +1108,8 @@ handle_ThumbRev16: {
+     const u8 rm = inst->dp.rm;
+     u32 val = state_.regs[rm];
+     state_.regs[rd] = ((val & 0x00FF00FF) << 8) | ((val >> 8) & 0x00FF00FF);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+ 
+@@ -1118,7 +1119,7 @@ handle_ThumbRevsh: {
+     u32 val = state_.regs[rm];
+     s16 result = static_cast<s16>(((val & 0xFF) << 8) | ((val >> 8) & 0xFF));
+     state_.regs[rd] = static_cast<u32>(result);
+-    executed += inst->ticks;
+-    SET_PC(GET_PC() + 2);
++    ADD_TICKS();
++    ADVANCE_PC(2);
+     DISPATCH();
+ }
+diff --git a/src/core/arm/fastinterp/handlers/thumb32.inc b/src/core/arm/fastinterp/handlers/thumb32.inc
+index cc64fcb..987b110 100644
+--- a/src/core/arm/fastinterp/handlers/thumb32.inc
++++ b/src/core/arm/fastinterp/handlers/thumb32.inc
+@@ -7,7 +7,7 @@
+ handle_ThumbBl: {
+     state_.regs[14] = inst->branch.lr;   // Precomputed at decode: (PC+4)|1
+     SET_PC(inst->branch.target);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }
+ 
+@@ -15,6 +15,6 @@ handle_ThumbBlxImm: {
+     state_.regs[14] = inst->branch.lr;   // Precomputed at decode: (PC+4)|1
+     state_.thumb_mode = false;  // Switch to ARM mode
+     SET_PC(inst->branch.target);
+-    executed += inst->ticks;
++    ADD_TICKS();
+     goto chain;
+ }

@@ -1,0 +1,313 @@
+diff --git a/vita3k/codec/include/codec/atrac9_history.h b/vita3k/codec/include/codec/atrac9_history.h
+new file mode 100644
+index 0000000..6321052
+--- /dev/null
++++ b/vita3k/codec/include/codec/atrac9_history.h
+@@ -0,0 +1,133 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++#pragma once
++
++extern "C" {
++#include <libatrac9.h>
++#include <structures.h>
++}
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <utility>
++#include <vector>
++
++namespace atrac9 {
++
++struct Position {
++    int32_t frame = 0;
++    int32_t used = 0;
++};
++
++inline Atrac9Handle &internals(void *handle) {
++    return *static_cast<Atrac9Handle *>(handle);
++}
++
++template <typename Visit>
++void visit_history(Atrac9Handle &decoder, Visit &&visit) {
++    visit(decoder.Frame.IndexInSuperframe);
++    for (int i = 0; i < decoder.Config.ChannelConfig.BlockCount; ++i) {
++        Block &block = decoder.Frame.Blocks[i];
++        visit(block.BandCount);
++        visit(block.StereoBand);
++        visit(block.ExtensionBand);
++        visit(block.QuantizationUnitCount);
++        visit(block.StereoQuantizationUnit);
++        visit(block.ExtensionUnit);
++        visit(block.QuantizationUnitsPrev);
++        visit(block.BandExtensionEnabled);
++        visit(block.HasExtensionData);
++        visit(block.BexDataLength);
++        visit(block.BexMode);
++        for (int c = 0; c < block.ChannelCount; ++c) {
++            Channel &channel = block.Channels[c];
++            visit(channel.Mdct.ImdctPrevious);
++            visit(channel.ScaleFactorsPrev);
++            visit(channel.BexMode);
++            visit(channel.BexValueCount);
++            visit(channel.BexValues);
++            visit(channel.Rng);
++        }
++    }
++}
++
++inline std::vector<uint8_t> save_history(void *handle) {
++    std::vector<uint8_t> saved;
++    visit_history(internals(handle), [&](const auto &field) {
++        const auto *first = reinterpret_cast<const uint8_t *>(&field);
++        saved.insert(saved.end(), first, first + sizeof(field));
++    });
++    return saved;
++}
++
++inline bool load_history(void *handle, const uint8_t *saved, size_t size) {
++    size_t expected = 0;
++    visit_history(internals(handle), [&](const auto &field) { expected += sizeof(field); });
++    if (size != expected)
++        return false;
++    visit_history(internals(handle), [&](auto &field) {
++        std::memcpy(&field, saved, sizeof(field));
++        saved += sizeof(field);
++    });
++    return true;
++}
++
++inline void clear_history(void *handle) {
++    visit_history(internals(handle), [](auto &field) { std::memset(&field, 0, sizeof(field)); });
++}
++
++inline std::optional<Position> find_position(void *handle, const uint8_t *data, size_t readable_before) {
++    const ConfigData &config = internals(handle).Config;
++    std::vector<short> pcm(static_cast<size_t>(config.FrameSamples) * config.ChannelCount);
++    const auto starts_superframe = [](const uint8_t *at) { return (*at & 0x80) == 0; };
++    const auto advance = [&](const uint8_t *first, Position &position) {
++        int used = 0;
++        if (starts_superframe(first + position.used) != (position.frame == 0)
++            || Atrac9Decode(handle, first + position.used, pcm.data(), &used) != 0 || used <= 0 || position.used + used > config.SuperframeBytes)
++            return false;
++        position.used += used;
++        position.frame++;
++        return true;
++    };
++    clear_history(handle);
++    if (starts_superframe(data))
++        return Position{};
++    for (int32_t back = 1; back < config.SuperframeBytes && static_cast<size_t>(back) <= readable_before; ++back) {
++        const uint8_t *first = data - back;
++        clear_history(handle);
++        Position position;
++        while (position.used < back && position.frame < config.FramesPerSuperframe - 1 && advance(first, position)) {
++        }
++        if (position.used != back)
++            continue;
++        const std::vector<uint8_t> history = save_history(handle);
++        Position ahead = position;
++        while (ahead.frame < config.FramesPerSuperframe && advance(first, ahead)) {
++        }
++        if (ahead.frame == config.FramesPerSuperframe) {
++            load_history(handle, history.data(), history.size());
++            return position;
++        }
++    }
++    clear_history(handle);
++    return std::nullopt;
++}
++
++}
+diff --git a/vita3k/codec/include/codec/state.h b/vita3k/codec/include/codec/state.h
+index d1893b9..6bcc764 100644
+--- a/vita3k/codec/include/codec/state.h
++++ b/vita3k/codec/include/codec/state.h
+@@ -175,6 +175,7 @@ struct Atrac9DecoderState : public DecoderState {
+     std::vector<uint8_t> result;
+     int superframe_frame_idx;
+     int superframe_data_left;
++    bool position_unknown = false;
+ 
+     uint32_t get(DecoderQuery query) override;
+     uint32_t get_es_size() override;
+@@ -185,6 +186,9 @@ struct Atrac9DecoderState : public DecoderState {
+ 
+     void export_state(Atrac9DecoderSavedState *dest);
+     void load_state(const Atrac9DecoderSavedState *src);
++    std::vector<uint8_t> export_history();
++    bool load_history(const std::vector<uint8_t> &saved);
++    void find_position(const uint8_t *data, size_t readable_before);
+ 
+     explicit Atrac9DecoderState(uint32_t config_data);
+     ~Atrac9DecoderState() override;
+diff --git a/vita3k/codec/src/atrac9.cpp b/vita3k/codec/src/atrac9.cpp
+index cea885a..4d51e3e 100644
+--- a/vita3k/codec/src/atrac9.cpp
++++ b/vita3k/codec/src/atrac9.cpp
+@@ -15,6 +15,7 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <codec/atrac9_history.h>
+ #include <codec/state.h>
+ 
+ extern "C" {
+@@ -30,6 +31,8 @@ extern "C" {
+ #include <util/log.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <cstring>
+ 
+ struct FFMPEGAtrac9Info {
+     uint32_t version;
+@@ -61,6 +64,7 @@ void Atrac9DecoderState::flush() {
+     Atrac9CodecInfo *info = static_cast<Atrac9CodecInfo *>(atrac9_info);
+     superframe_frame_idx = 0;
+     superframe_data_left = info->superframeSize;
++    position_unknown = false;
+ 
+     Frame &frame = static_cast<Atrac9Handle *>(decoder_handle)->Frame;
+     frame.IndexInSuperframe = 0;
+@@ -86,6 +90,37 @@ void Atrac9DecoderState::load_state(const Atrac9DecoderSavedState *src) {
+         std::copy_n(src->prev_values[1], 256, frame.Channels[1]->Mdct.ImdctPrevious);
+ }
+ 
++std::vector<uint8_t> Atrac9DecoderState::export_history() {
++    std::vector<uint8_t> saved = atrac9::save_history(decoder_handle);
++    const std::array<int32_t, 2> place{ superframe_frame_idx, superframe_data_left };
++    const auto *first = reinterpret_cast<const uint8_t *>(place.data());
++    saved.insert(saved.end(), first, first + sizeof(place));
++    return saved;
++}
++
++bool Atrac9DecoderState::load_history(const std::vector<uint8_t> &saved) {
++    const Atrac9CodecInfo *info = static_cast<Atrac9CodecInfo *>(atrac9_info);
++    std::array<int32_t, 2> place;
++    if (saved.size() < sizeof(place))
++        return false;
++    const size_t history = saved.size() - sizeof(place);
++    std::memcpy(place.data(), saved.data() + history, sizeof(place));
++    if (place[0] < 0 || place[0] >= info->framesInSuperframe || place[1] < 0 || place[1] > info->superframeSize
++        || !atrac9::load_history(decoder_handle, saved.data(), history))
++        return false;
++    superframe_frame_idx = place[0];
++    superframe_data_left = place[1];
++    return true;
++}
++
++void Atrac9DecoderState::find_position(const uint8_t *data, size_t readable_before) {
++    const Atrac9CodecInfo *info = static_cast<Atrac9CodecInfo *>(atrac9_info);
++    position_unknown = false;
++    const auto position = atrac9::find_position(decoder_handle, data, readable_before).value_or(atrac9::Position{});
++    superframe_frame_idx = position.frame;
++    superframe_data_left = info->superframeSize - position.used;
++}
++
+ bool Atrac9DecoderState::send(const uint8_t *data, uint32_t size) {
+     Atrac9CodecInfo *info = static_cast<Atrac9CodecInfo *>(atrac9_info);
+ 
+diff --git a/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp b/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
+index f36c319..c6b9a9e 100644
+--- a/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
++++ b/vita3k/modules/SceAudiodec/SceAudiodecUser.cpp
+@@ -167,6 +167,17 @@ EXPORT(int, sceAudiodecClearContext, SceAudiodecCtrl *ctrl) {
+     return 0;
+ }
+ 
++static void find_position(const MemState &mem, DecoderState *decoder, Ptr<uint8_t> data) {
++    auto *atrac9 = dynamic_cast<Atrac9DecoderState *>(decoder);
++    if (!atrac9 || !atrac9->position_unknown)
++        return;
++    const uint32_t wanted = atrac9->get(DecoderQuery::AT9_SUPERFRAME_SIZE);
++    uint32_t readable = 0;
++    while (readable < wanted && data.address() > readable && is_valid_addr(mem, data.address() - readable - 1))
++        ++readable;
++    atrac9->find_position(data.get(mem), readable);
++}
++
+ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiodecCodec codec) {
+     if (!ctrl)
+         return SCE_AUDIODEC_ERROR_INVALID_PTR;
+@@ -283,6 +294,7 @@ static int decode_audio_frames(EmuEnvState &emuenv, const char *export_name, Sce
+ 
+     ctrl->es_size_used = 0;
+     ctrl->pcm_size_given = 0;
++    find_position(emuenv.mem, decoder.get(), ctrl->es_data);
+ 
+     for (uint32_t frame = 0; frame < nb_frames; frame++) {
+         DecoderSize size;
+@@ -440,6 +452,7 @@ EXPORT(int, sceAudiodecPartlyDecode, SceAudiodecCtrl *ctrl, SceUInt32 samples_of
+     const uint32_t bytes_per_sample = decoder->get(DecoderQuery::CHANNELS) * sizeof(int16_t);
+     ctrl->es_size_used = 0;
+     ctrl->pcm_size_given = 0;
++    find_position(emuenv.mem, decoder.get(), ctrl->es_data);
+     std::vector<uint8_t> temp_storage;
+     temp_storage.reserve((samples_offset + samples_to_decode) * bytes_per_sample);
+ 
+@@ -504,6 +517,15 @@ module_snapshot::Bytes save_decoders(EmuEnvState &emuenv) {
+             out.put(it->second);
+         }
+     }
++    for (const auto &[handle, decoder] : state->decoders) {
++        auto *atrac9 = dynamic_cast<Atrac9DecoderState *>(decoder.get());
++        if (!atrac9 || atrac9->position_unknown || !made_decoders().contains(handle))
++            continue;
++        out.put(handle);
++        const std::vector<uint8_t> history = atrac9->export_history();
++        out.put(static_cast<uint32_t>(history.size()));
++        out.bytes(history.data(), history.size());
++    }
+     return std::move(out.data);
+ }
+ 
+@@ -548,6 +570,9 @@ std::string restore_decoders(EmuEnvState &emuenv, const module_snapshot::Bytes &
+         switch (made.codec) {
+         case SCE_AUDIODEC_TYPE_AT9:
+             decoder = std::make_shared<Atrac9DecoderState>(info.at9.config_data);
++            if (decoder->get(DecoderQuery::AT9_SAMPLE_PER_SUPERFRAME) == 0)
++                return "damaged audio decoder state";
++            static_cast<Atrac9DecoderState &>(*decoder).position_unknown = true;
+             break;
+         case SCE_AUDIODEC_TYPE_AAC:
+             decoder = std::make_shared<AacDecoderState>(info.aac.sample_rate, info.aac.channels, info.aac.is_sbr != 0);
+@@ -561,6 +586,20 @@ std::string restore_decoders(EmuEnvState &emuenv, const module_snapshot::Bytes &
+         state->decoders[handle] = decoder;
+         made_decoders()[handle] = made;
+     }
++    while (!in.finished()) {
++        SceUID handle = 0;
++        uint32_t size = 0;
++        if (!in.get(handle) || !in.get(size))
++            return "damaged audio decoder state";
++        const uint8_t *history = in.view(size);
++        if (!history)
++            return "damaged audio decoder state";
++        const auto it = state->decoders.find(handle);
++        auto *atrac9 = it == state->decoders.end() ? nullptr : dynamic_cast<Atrac9DecoderState *>(it->second.get());
++        if (!atrac9 || !atrac9->load_history({ history, history + size }))
++            return "damaged audio decoder state";
++        atrac9->position_unknown = false;
++    }
+     return {};
+ }
+ 

@@ -1,0 +1,46 @@
+--- a/vice/src/mainc64cpu.c
++++ b/vice/src/mainc64cpu.c
+@@ -831,6 +831,8 @@
+ }
+ 
+ #else /* __LIBRETRO__ */
++
++extern volatile int nw_frame_done;
+ 
+ void maincpu_mainloop(void)
+ {
+@@ -854,11 +856,22 @@
+      * this is where the local stack var had its address copied to
+      * the global.
+      */
+-    bank_base_ready = true;
+-
+-    machine_trigger_reset(MACHINE_RESET_MODE_RESET_CPU);
++    if (!bank_base_ready) {
++        bank_base_ready = true;
++        machine_trigger_reset(MACHINE_RESET_MODE_RESET_CPU);
++    } else {
++        reg_a = MOS6510_REGS_GET_A(&maincpu_regs);
++        reg_x = MOS6510_REGS_GET_X(&maincpu_regs);
++        reg_y = MOS6510_REGS_GET_Y(&maincpu_regs);
++        reg_sp = MOS6510_REGS_GET_SP(&maincpu_regs);
++        reg_p = maincpu_regs.p;
++        flag_n = maincpu_regs.n;
++        flag_z = maincpu_regs.z;
++        reg_pc = maincpu_regs.pc;
++        maincpu_resync_limits();
++    }
+ 
+-    while (1) {
++    while (!nw_frame_done) {
+ #define CPU_LOG_ID maincpu_log
+ #define ANE_LOG_LEVEL ane_log_level
+ #define LXA_LOG_LEVEL lxa_log_level
+@@ -926,6 +939,7 @@
+         }
+ #endif
+     }
++    EXPORT_REGISTERS();
+ }
+ #endif /* __LIBRETRO__ */
+ 

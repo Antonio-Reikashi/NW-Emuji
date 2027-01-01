@@ -1,0 +1,80 @@
+diff --git a/Source/Core/NWDolphin/NWDolphin.cpp b/Source/Core/NWDolphin/NWDolphin.cpp
+index f0512aeaa7..fad011484a 100644
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -61,6 +61,7 @@
+ #include "InputCommon/ControllerInterface/NW/NWInput.h"
+ #include "UICommon/GameFile.h"
+ #include "UICommon/UICommon.h"
++#include "VideoCommon/Fifo.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/PerformanceMetrics.h"
+ #include "VideoCommon/Present.h"
+@@ -852,6 +853,11 @@ void nwd_set_option(int option, int value)
+   case NWD_OPT_THREAD_QOS:
+     NWThreadQoS::g_enabled.store(value != 0, std::memory_order_relaxed);
+     break;
++  case NWD_OPT_GPU_IDLE_SPIN_US:
++    Fifo::g_nw_gpu_idle_spin_us.store(
++        std::clamp(value, Fifo::GPU_IDLE_SPIN_MIN_US, Fifo::GPU_IDLE_SPIN_MAX_US),
++        std::memory_order_relaxed);
++    break;
+   case NWD_OPT_IDLE_SKIP_EXT:
+ #if NW_CI_IDLE_EXT
+     g_nw_idle_ext_enabled = value != 0;
+diff --git a/Source/Core/NWDolphin/NWDolphin.h b/Source/Core/NWDolphin/NWDolphin.h
+index 620881296f..fd68c8b137 100644
+--- a/Source/Core/NWDolphin/NWDolphin.h
++++ b/Source/Core/NWDolphin/NWDolphin.h
+@@ -51,6 +51,7 @@ typedef enum nwd_option : int32_t
+   NWD_OPT_PREPARE_CAP_SECONDS = 19,
+   NWD_OPT_FRAME_INTERPOLATION = 20,
+   NWD_OPT_THREAD_QOS = 21,
++  NWD_OPT_GPU_IDLE_SPIN_US = 22,
+ } nwd_option;
+ 
+ typedef struct nwd_disc_info
+diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
+index a433a5d756..048391a7ca 100644
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -36,6 +36,8 @@
+ 
+ namespace Fifo
+ {
++std::atomic<int> g_nw_gpu_idle_spin_us{5};
++
+ static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+ 
+ FifoManager::FifoManager(Core::System& system) : m_system{system}
+@@ -294,10 +296,11 @@ void FifoManager::ResetVideoBuffer()
+ // Purpose: Keep the Core HW updated about the CPU-GPU distance
+ void FifoManager::RunGpuLoop()
+ {
+-  static const int idle_spin_us = [] {
+-    const char* value = std::getenv("NW_GPU_SPIN_US");
+-    return value ? std::max(0, std::atoi(value)) : 50;
+-  }();
++  const char* spin_env = std::getenv("NW_GPU_SPIN_US");
++  const int idle_spin_us =
++      spin_env ? std::max(0, std::atoi(spin_env)) :
++                 std::clamp(g_nw_gpu_idle_spin_us.load(std::memory_order_relaxed),
++                            GPU_IDLE_SPIN_MIN_US, GPU_IDLE_SPIN_MAX_US);
+   m_gpu_mainloop.SetIdleSpin(std::chrono::microseconds{idle_spin_us});
+   m_gpu_mainloop.Run(
+       [this] {
+diff --git a/Source/Core/VideoCommon/Fifo.h b/Source/Core/VideoCommon/Fifo.h
+index 2afa110532..a35a3a3a83 100644
+--- a/Source/Core/VideoCommon/Fifo.h
++++ b/Source/Core/VideoCommon/Fifo.h
+@@ -26,6 +26,10 @@ struct EventType;
+ 
+ namespace Fifo
+ {
++inline constexpr int GPU_IDLE_SPIN_MIN_US = 1;
++inline constexpr int GPU_IDLE_SPIN_MAX_US = 1000;
++extern std::atomic<int> g_nw_gpu_idle_spin_us;
++
+ // Used for diagnostics.
+ enum class SyncGPUReason
+ {

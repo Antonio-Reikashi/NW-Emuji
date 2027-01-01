@@ -1,0 +1,420 @@
+diff --git a/vita3k/display/src/display.cpp b/vita3k/display/src/display.cpp
+index d05fa29e02..29617c867d 100644
+--- a/vita3k/display/src/display.cpp
++++ b/vita3k/display/src/display.cpp
+@@ -16,6 +16,7 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include <display/functions.h>
++#include <util/thread_name.h>
+ 
+ #include <cheat/functions.h>
+ #include <ctrl/functions.h>
+@@ -41,6 +42,7 @@ static constexpr int max_expected_swapchain_size = 6;
+ static constexpr SceUInt32 VBLANK_EVENT_BIT = 0x1;
+ 
+ static void vblank_sync_thread(EmuEnvState &emuenv) {
++    set_current_thread_name("Display vblank");
+     DisplayState &display = emuenv.display;
+ 
+     const cheat::JitInvalidate invalidate_jit = [&emuenv](uint32_t address, size_t size) {
+diff --git a/vita3k/kernel/src/snapshot.cpp b/vita3k/kernel/src/snapshot.cpp
+index 3e74a1951e..a3818a9d59 100644
+--- a/vita3k/kernel/src/snapshot.cpp
++++ b/vita3k/kernel/src/snapshot.cpp
+@@ -16,6 +16,7 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include <kernel/snapshot.h>
++#include <util/thread_name.h>
+ 
+ #include <cpu/arm.h>
+ #include <cpu/state.h>
+@@ -281,6 +282,7 @@ void in_parallel(size_t count, Fn fn) {
+     const size_t workers = std::min<size_t>(count, std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 4));
+     std::atomic<size_t> next{ 0 };
+     const auto work = [&] {
++        set_current_thread_name("State snapshot");
+         for (size_t i = next++; i < count; i = next++)
+             fn(i);
+     };
+diff --git a/vita3k/kernel/src/sync_primitives.cpp b/vita3k/kernel/src/sync_primitives.cpp
+index 08274887f2..64f7ebc6c1 100644
+--- a/vita3k/kernel/src/sync_primitives.cpp
++++ b/vita3k/kernel/src/sync_primitives.cpp
+@@ -19,6 +19,7 @@
+ #include <kernel/sync_primitives.h>
+ 
+ #include <kernel/types.h>
++#include <util/thread_name.h>
+ #include <util/align.h>
+ #include <util/log.h>
+ 
+@@ -647,6 +648,7 @@ void TimerService::unlink(Timer &timer) {
+ }
+ 
+ void TimerService::run() {
++    set_current_thread_name("Kernel timers");
+     std::unique_lock<std::mutex> lock(mutex);
+     while (!stopping) {
+         if (timers.empty() || GuestClock::stopped()) {
+diff --git a/vita3k/modules/SceGxm/SceGxm.cpp b/vita3k/modules/SceGxm/SceGxm.cpp
+index 116ced43d6..51cd724215 100644
+--- a/vita3k/modules/SceGxm/SceGxm.cpp
++++ b/vita3k/modules/SceGxm/SceGxm.cpp
+@@ -44,6 +44,8 @@
+ #include <NWOfficialRuntimeHooks.h>
+ #include <renderer/state.h>
+ #include <renderer/types.h>
++#include <NWOfficialGraphics.h>
++#include <util/thread_name.h>
+ #include <util/align.h>
+ #include <util/bytes.h>
+ #include <util/log.h>
+@@ -896,6 +898,7 @@ std::string to_debug_str<SceGxmTransferFlags>(const MemState &mem, SceGxmTransfe
+ }
+ 
+ static void display_entry_thread(EmuEnvState &emuenv) {
++    set_current_thread_name("Display queue");
+     auto &display_queue = emuenv.gxm.display_queue;
+     const ThreadStateRef display_thread = emuenv.kernel.get_thread(emuenv.gxm.display_queue_thread);
+     if (!display_thread) {
+@@ -3077,6 +3080,7 @@ EXPORT(int, sceGxmNotificationWait, const SceGxmNotification *notification) {
+ 
+     const ThreadState::HostWait waiting(*emuenv.kernel.get_thread(thread_id));
+     std::unique_lock<std::mutex> lock(emuenv.renderer->notification_mutex);
++    const nwvita::graphics::ScopedWait gpu_wait(nwvita::graphics::frame_times.guest_gpu_wait_us);
+     if (*value != target_value) {
+         emuenv.renderer->notification_ready.wait(lock, [&]() { return *value == target_value || emuenv.display.abort.load(); });
+     }
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index 8a5df6ac52..5f1ec0a440 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -33,6 +33,7 @@
+ #include <config/state.h>
+ #include <display/state.h>
+ #include <functional>
++#include <util/thread_name.h>
+ #include <util/log.h>
+ 
+ #include <memory>
+@@ -197,6 +198,7 @@ void reset_command_list(CommandList &command_list) {
+ }
+ 
+ static void render_loop(renderer::State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
++    set_current_thread_name("GPU commands");
+ #if defined(NWVITA_DIAGNOSTIC_GPU_TRANSFERS) && NWVITA_DIAGNOSTIC_GPU_TRANSFERS
+     if (state.current_backend == Backend::Vulkan)
+         vulkan::diagnostic_gpu_transfers_begin();
+diff --git a/vita3k/renderer/src/sync.cpp b/vita3k/renderer/src/sync.cpp
+index 4064eb3231..d1b1a18b18 100644
+--- a/vita3k/renderer/src/sync.cpp
++++ b/vita3k/renderer/src/sync.cpp
+@@ -29,6 +29,7 @@
+ #include <renderer/vulkan/types.h>
+ 
+ #include <renderer/functions.h>
++#include <NWOfficialGraphics.h>
+ #include <util/tracy.h>
+ 
+ namespace renderer {
+@@ -124,6 +125,8 @@ void finish(State &state, Context *context) {
+             promise.set_value();
+         };
+         vk_state.request_queue.push(vulkan::CallbackRequest{ new vulkan::CallbackRequestFunction(callback) });
++        nwvita::graphics::frame_times.gpu_sync_waits.fetch_add(1, std::memory_order_relaxed);
++        const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.gpu_sync_wait_us);
+         promise.get_future().wait();
+     }
+ }
+diff --git a/vita3k/renderer/src/vulkan/context.cpp b/vita3k/renderer/src/vulkan/context.cpp
+index 96fe34ca18..2adc6eb30c 100644
+--- a/vita3k/renderer/src/vulkan/context.cpp
++++ b/vita3k/renderer/src/vulkan/context.cpp
+@@ -26,12 +26,19 @@
+ #include <renderer/functions.h>
+ #include <shader/spirv_recompiler.h>
+ 
++#include <util/thread_name.h>
+ #include <util/log.h>
+ #include <util/overloaded.h>
+ 
++#ifdef __APPLE__
++#include <MoltenVK/mvk_vulkan.h>
++#include <MoltenVK/mvk_private_api.h>
++#endif
++
+ namespace renderer::vulkan {
+ 
+ void VKState::wait_thread_function(const MemState &mem) {
++    set_current_thread_name("GPU fence wait");
+     // try to wait for multiple fences at the same time if possible
+     std::vector<vk::Fence> fences;
+ 
+@@ -154,6 +161,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
+     rt->height=static_cast<uint16_t>(rt->guest_height*view_scale);
+     context.render_target = rt;
+     context.scene_timestamp++;
++    nwvita::graphics::frame_times.scenes.fetch_add(1, std::memory_order_relaxed);
+     context.gxm_scene_id++;
+     context.state.texture_cache.current_scene_timestamp = context.scene_timestamp;
+ 
+@@ -433,6 +441,7 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
+     if (!maskupdate)
+         curr_renderpass_info.setClearValues(curr_clear_values);
+     render_cmd.beginRenderPass(curr_renderpass_info, vk::SubpassContents::eInline);
++    nwvita::graphics::frame_times.render_passes.fetch_add(1, std::memory_order_relaxed);
+     if (macroblock_clear && curr_renderpass_info.renderArea.extent.width && curr_renderpass_info.renderArea.extent.height) {
+         const vk::ClearAttachment clear{ .aspectMask = macroblock_clear, .clearValue = curr_clear_values[1] };
+         const vk::ClearRect rect{ .rect = curr_renderpass_info.renderArea, .layerCount = 1 };
+@@ -751,8 +760,41 @@ void VKContext::check_for_macroblock_change(bool is_draw) {
+     }
+ }
+ 
++#ifdef __APPLE__
++extern "C" VkResult vkGetPerformanceStatisticsMVK(VkDevice, MVKPerformanceStatistics *, size_t *);
++#endif
++
++static void sample_command_buffer_times(VKState &state) {
++#ifdef __APPLE__
++    static uint32_t counted = 0;
++    static double counted_ms = 0;
++    if (state.frame_timestamp % 30)
++        return;
++    MVKPerformanceStatistics statistics{};
++    size_t size = sizeof(statistics);
++    if (vkGetPerformanceStatisticsMVK(state.device, &statistics, &size) != VK_SUCCESS)
++        return;
++    const auto &execution = statistics.queue.mtlCommandBufferExecution;
++    const double total_ms = execution.average * execution.count;
++    if (execution.count < counted) {
++        counted = 0;
++        counted_ms = 0;
++    }
++    auto &times = nwvita::graphics::frame_times;
++    times.command_buffers.fetch_add(execution.count - counted, std::memory_order_relaxed);
++    if (total_ms > counted_ms)
++        times.command_buffer_us.fetch_add(static_cast<uint64_t>((total_ms - counted_ms) * 1000.0), std::memory_order_relaxed);
++    counted = execution.count;
++    counted_ms = total_ms;
++#else
++    (void)state;
++#endif
++}
++
+ void new_frame(VKContext &context) {
+     VKState &state = context.state;
++    nwvita::graphics::frame_times.frames.fetch_add(1, std::memory_order_relaxed);
++    sample_command_buffer_times(state);
+     if (state.features.enable_memory_mapping) {
+         FrameDoneRequest request = { state.frame_timestamp };
+         state.request_queue.push(request);
+@@ -776,11 +818,13 @@ void new_frame(VKContext &context) {
+             uint64_t previous_frame_timestamp = state.frame_timestamp - MAX_FRAMES_RENDERING;
+ 
+             // the wait is done by the wait thread
++            const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.frame_slot_wait_us, &nwvita::graphics::frame_times.frame_slot_wait_max_us);
+             std::unique_lock<std::mutex> lock(state.new_frame_mutex);
+             state.new_frame_condv.wait(lock, [&]() {
+                 return state.last_frame_waited >= previous_frame_timestamp;
+             });
+         } else {
++            const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.frame_slot_wait_us, &nwvita::graphics::frame_times.frame_slot_wait_max_us);
+             auto result = device.waitForFences(frame.rendered_fences, VK_TRUE, std::numeric_limits<uint64_t>::max());
+             if (result != vk::Result::eSuccess) {
+                 LOG_ERROR("Could not wait for fences.");
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index de955057d1..5c3599450b 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -27,6 +27,7 @@
+ #include <renderer/shaders.h>
+ #include <shader/spirv_recompiler.h>
+ 
++#include <util/thread_name.h>
+ #include <util/fs.h>
+ #include <util/log.h>
+ 
+@@ -963,6 +964,7 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
+ }
+ 
+ void PipelineCache::compiler_thread(MemState &mem) {
++    set_current_thread_name("Pipeline compiler");
+     nwvita::graphics::utility_thread();
+     moodycamel::ConsumerToken consumer_token(pipeline_compile_queue);
+ 
+@@ -1327,6 +1329,7 @@ void PipelineCache::replay_warm_pipelines() {
+     progress.total.fetch_add(records.size(),std::memory_order_relaxed);
+     std::atomic<size_t> next{0};
+     auto work=[&] {
++        set_current_thread_name("Pipeline preparation");
+         nwvita::graphics::utility_thread();
+         for(;;) {
+             if(state.render_abort || !nwvita::graphics::can_compile())break;
+diff --git a/vita3k/renderer/src/vulkan/renderer.cpp b/vita3k/renderer/src/vulkan/renderer.cpp
+index 3666d68ce0..507353af9b 100644
+--- a/vita3k/renderer/src/vulkan/renderer.cpp
++++ b/vita3k/renderer/src/vulkan/renderer.cpp
+@@ -580,6 +580,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
+ #ifdef __APPLE__
+         const VkBool32 full_image_swizzle = VK_TRUE;
+         const VkBool32 resume_lost_device = VK_TRUE;
++        const VkBool32 performance_tracking = VK_TRUE;
+ #if defined(NWVITA_LIGHT_RENDER_LIGHT) && NWVITA_LIGHT_RENDER_LIGHT
+         const VkBool32 use_argument_buffers = std::getenv("NWVITA_LIGHT_ARGBUF_ON") ? VK_TRUE : VK_FALSE;
+ #endif
+@@ -592,6 +593,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
+                 &full_image_swizzle },
+             { kMVKMoltenVKDriverLayerName, "MVK_CONFIG_RESUME_LOST_DEVICE", vk::LayerSettingTypeEXT::eBool32, 1,
+                 &resume_lost_device },
++            { kMVKMoltenVKDriverLayerName, "MVK_CONFIG_PERFORMANCE_TRACKING", vk::LayerSettingTypeEXT::eBool32, 1,
++                &performance_tracking },
+ #if defined(NWVITA_LIGHT_RENDER_LIGHT) && NWVITA_LIGHT_RENDER_LIGHT
+             { kMVKMoltenVKDriverLayerName, "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", vk::LayerSettingTypeEXT::eBool32, 1,
+                 &use_argument_buffers },
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index 49169a1266..c6fc0abce3 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -547,6 +547,7 @@ static void submit_rewritten_indices(VKContext &context, const std::optional<Ord
+ }
+ 
+ static void framebuffer_fetch_barrier(VKContext &context) {
++    nwvita::graphics::frame_times.pass_splits.fetch_add(1, std::memory_order_relaxed);
+     const vk::MemoryBarrier barrier{
+         .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+         .dstAccessMask = vk::AccessFlagBits::eInputAttachmentRead
+diff --git a/vita3k/renderer/src/vulkan/screen_renderer.cpp b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+index a637199e34..95f257a723 100644
+--- a/vita3k/renderer/src/vulkan/screen_renderer.cpp
++++ b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+@@ -16,6 +16,7 @@
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
+ #include "renderer/vulkan/screen_renderer.h"
++#include <NWOfficialGraphics.h>
+ #ifdef NWVITA_IOS_NATIVE
+ #include <NativeFrameObserver.h>
+ #endif
+@@ -442,9 +443,11 @@ bool ScreenRenderer::acquire_swapchain_image() {
+         return false;
+     }
+ 
+-    if (swapchain)
++    if (swapchain) {
++        const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.drawable_wait_us);
+         acquire_result = state.device.acquireNextImageKHR(swapchain,
+             next_image_timeout, image_acquired_semaphores[current_frame], vk::Fence(), &swapchain_image_idx);
++    }
+ 
+     const bool has_acquired_image = acquire_result == vk::Result::eSuccess || acquire_result == vk::Result::eSuboptimalKHR;
+     if (!has_acquired_image) {
+@@ -470,7 +473,10 @@ bool ScreenRenderer::acquire_swapchain_image() {
+         need_rebuild = !surface_matches_window_size();
+ 
+     // wait for the previous frame using this image to finish
+-    auto result = state.device.waitForFences(fences[swapchain_image_idx], VK_TRUE, next_image_timeout);
++    auto result = [&] {
++        const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.frame_slot_wait_us, &nwvita::graphics::frame_times.frame_slot_wait_max_us);
++        return state.device.waitForFences(fences[swapchain_image_idx], VK_TRUE, next_image_timeout);
++    }();
+     if (result != vk::Result::eSuccess) {
+         LOG_ERROR("Could not wait for fences.");
+         return false;
+@@ -593,6 +599,7 @@ void ScreenRenderer::swap_window() {
+         nwvita::finish_capture(native_capture.get(), static_cast<VkFence>(fences[swapchain_image_idx]));
+         present_in_between();
+ #endif
++        const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.drawable_wait_us);
+         result = state.general_queue.presentKHR(&present_info);
+     }
+     if (result == vk::Result::eSuboptimalKHR) {
+diff --git a/vita3k/renderer/src/vulkan/surface_cache.cpp b/vita3k/renderer/src/vulkan/surface_cache.cpp
+index 407c021e79..7bca970ba0 100644
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -34,6 +34,7 @@
+ #include <array>
+ #include <limits>
+ #include <stdexcept>
++#include <NWOfficialGraphics.h>
+ #include <util/align.h>
+ #include <util/log.h>
+ #include <util/vector_utils.h>
+@@ -243,6 +244,8 @@ static void nwvita_surface_readback_wait(VKState &state, MemState &mem, Address
+         done->second.notify_all();
+     };
+     renderer::send_single_command(state, nullptr, renderer::CommandOpcode::NWReadbackSurface, false, address, new CallbackRequestFunction(std::move(signal)));
++    nwvita::graphics::frame_times.gpu_sync_waits.fetch_add(1, std::memory_order_relaxed);
++    const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.gpu_sync_wait_us);
+     std::unique_lock<std::mutex> lock(done->first);
+     while (!done->second.wait_for(lock, std::chrono::milliseconds(50), [&] { return *finished; }))
+         if (state.render_abort.load(std::memory_order_relaxed))
+@@ -1611,7 +1614,11 @@ void VKSurfaceCache::readback_surface(MemState &mem, Address address, CallbackRe
+         std::lock_guard<std::mutex> lock(state.queue_mutex);
+         state.general_queue.submit(submit_info, fence);
+     }
+-    const bool ok = state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max()) == vk::Result::eSuccess;
++    nwvita::graphics::frame_times.gpu_sync_waits.fetch_add(1, std::memory_order_relaxed);
++    const bool ok = [&] {
++        const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.gpu_sync_wait_us);
++        return state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max()) == vk::Result::eSuccess;
++    }();
+     state.device.destroyFence(fence);
+     state.device.freeCommandBuffers(state.general_command_pool, cmd);
+     if (ok) {
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index 2cccdfb8ff..db6e4d189d 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -25,6 +25,7 @@
+ #include <config/state.h>
+ #include <gxm/types.h>
+ #include <renderer/functions.h>
++#include <NWOfficialGraphics.h>
+ #include <util/align.h>
+ #include <limits>
+ #include <stdexcept>
+@@ -207,6 +208,8 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+             }
+             context->cmdbuffers_to_submit.clear();
+ 
++            nwvita::graphics::frame_times.gpu_sync_waits.fetch_add(1, std::memory_order_relaxed);
++            const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.gpu_sync_wait_us);
+             auto result = state.device.waitForFences(current_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+             if (result != vk::Result::eSuccess) {
+                 LOG_ERROR("Could not wait for fences.");
+@@ -228,6 +231,8 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+             }
+         } else {
+             // wait for the fence, but don't reset it
++            nwvita::graphics::frame_times.gpu_sync_waits.fetch_add(1, std::memory_order_relaxed);
++            const nwvita::graphics::ScopedWait waiting(nwvita::graphics::frame_times.gpu_sync_wait_us);
+             auto result = state.device.waitForFences(staging_buffer->waiting_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+             if (result != vk::Result::eSuccess) {
+                 LOG_ERROR("Could not wait for fences.");
+diff --git a/vita3k/util/include/util/thread_name.h b/vita3k/util/include/util/thread_name.h
+new file mode 100644
+index 0000000000..c1bb4aea5d
+--- /dev/null
++++ b/vita3k/util/include/util/thread_name.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#if defined(__APPLE__) || defined(__linux__)
++#include <pthread.h>
++#endif
++
++inline void set_current_thread_name(const char *name) {
++#if defined(__APPLE__)
++    pthread_setname_np(name);
++#elif defined(__linux__)
++    char shortened[16] = {};
++    for (int i = 0; i < 15 && name[i]; ++i)
++        shortened[i] = name[i];
++    pthread_setname_np(pthread_self(), shortened);
++#else
++    (void)name;
++#endif
++}

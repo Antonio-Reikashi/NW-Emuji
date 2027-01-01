@@ -1,0 +1,19 @@
+--- a/Source/Core/NWDolphin/NWDolphin.cpp
++++ b/Source/Core/NWDolphin/NWDolphin.cpp
+@@ -40,6 +40,7 @@
+ #include "DiscIO/VolumeWii.h"
+ #include "Core/PowerPC/NWSprintConfig.h"
+ #include "Core/Config/GraphicsSettings.h"
++#include "Common/MsgHandler.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
+ #include "Core/Host.h"
+@@ -263,6 +264,8 @@
+ 
+ void ApplyFixedConfig()
+ {
++  Config::SetBase(Config::MAIN_USE_PANIC_HANDLERS, false);
++  Common::SetEnableAlert(false);
+   Config::SetCurrent(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
+   Config::SetCurrent(Config::MAIN_FASTMEM, false);
+   Config::SetCurrent(Config::MAIN_FASTMEM_ARENA, false);
